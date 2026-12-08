@@ -17,7 +17,11 @@ class AnchorContract(unittest.TestCase):
         crop.headers=headers if headers is not None else {'Cache-Control':'no-store','X-Frame-Time':str(time.time())}
         crop.content=cv2.imencode('.jpg',np.zeros((25,25,3),np.uint8))[1].tobytes()
         api=SimpleNamespace(request=Mock(side_effect=[resp(before,active),crop,resp(200,after or active)]))
+        self.api=api
         return FrigateAPI.association_frame_result(api,'event','front')
+    def test_anchor_requests_original_resolution(self):
+        self.assertEqual(self.read()[1],'ready')
+        self.assertEqual(self.api.request.call_args_list[1].kwargs['params']['height'],0)
     def test_ready_and_db_not_ready(self):
         self.assertEqual(self.read()[1],'ready')
         self.assertEqual(self.read(before=404),(None,'metadata_not_ready'))

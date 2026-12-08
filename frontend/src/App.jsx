@@ -18,7 +18,7 @@ import { AdvancedPage, CalibrationPage, LearningPage, SettingsPage } from "./pag
 import { SetupPage } from "./pages/Setup.jsx";
 import { ResourceDial, ResourcesPage } from "./pages/Resources.jsx";
 
-const VERSION = "6.10.4";
+const VERSION = "6.10.5";
 const pages = {
   home: { title: "מבט כללי", subtitle: "אירועים ומיקומים אחרונים", icon: Home, component: DashboardPage },
   review: { title: "דורש טיפול", subtitle: "אישור מהיר של אירועים לא ודאיים", icon: ClipboardCheck, component: ReviewPage },

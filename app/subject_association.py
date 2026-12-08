@@ -30,6 +30,8 @@ def usable_faces(image, faces, profile, *, min_face_px, min_quality,
     height, width = image.shape[:2]
     result = []
     candidate_count = roi_rejected_count = quality_rejected_count = 0
+    size_rejected_count = detection_rejected_count = score_rejected_count = 0
+    largest_face_px = 0
     for face in faces:
         candidate_count += 1
         if apply_roi and profile.get('mode') == 'intercom':
@@ -39,14 +41,22 @@ def usable_faces(image, faces, profile, *, min_face_px, min_quality,
                     and top <= y / max(height, 1) <= bottom):
                 roi_rejected_count += 1
                 continue
+        gates = {}
         quality = measure_face_quality(image, face, min_face_px=minimum,
-                                       min_quality=min_quality)
+                                       min_quality=min_quality, diagnostics=gates)
+        largest_face_px = max(largest_face_px, getattr(quality, 'face_px', 0))
         if quality.usable:
             result.append((face, quality))
         else:
             quality_rejected_count += 1
+            size_rejected_count += int(gates.get('size_rejected', False))
+            detection_rejected_count += int(gates.get('detection_rejected', False))
+            score_rejected_count += int(gates.get('score_rejected', False))
     _diagnostics(diagnostics, candidate_count=candidate_count, usable_count=len(result),
-                 roi_rejected_count=roi_rejected_count, quality_rejected_count=quality_rejected_count)
+                 roi_rejected_count=roi_rejected_count, quality_rejected_count=quality_rejected_count,
+                 size_rejected_count=size_rejected_count, detection_rejected_count=detection_rejected_count,
+                 score_rejected_count=score_rejected_count, largest_face_px=largest_face_px,
+                 minimum_face_px=minimum, minimum_quality=min_quality, image_width=width, image_height=height)
     return result
 
 

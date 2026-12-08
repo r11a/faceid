@@ -1,3 +1,12 @@
+## 6.10.5 — 2026-12-08 (testing)
+
+- Keep rejected reference crops retryable within the original 30-second observation window; four early bad crops no longer permanently discard an active event. Back off after repeated rejections and preserve all event, identity, liveness and access guards.
+- Skip repeated inference for an unchanged rejected reference crop and separate transport retries from image-quality retries.
+- Request original-resolution Frigate reference crops explicitly instead of inheriting snapshot resizing.
+- Capture exact size, detection-score and quality-score rejection counts, effective thresholds and input dimensions without exporting images or identities.
+- Correct the diagnostic page's stale claim that Access1 is disabled. Manual diagnostics still never authorize access.
+- Field validation required: existing captures show association failures, not a proven gallery or Access1 failure. No identity thresholds have been lowered.
+
 ## 6.10.4 — 2026-12-08
 - Automatic recognition can use a native Intel OpenVINO GPU when the installed ONNX Runtime exposes only CPU. FaceID compiles and warms both recognition models on the selected device before activating it. CPU fallbacks remain available.
 - Automatic CPU tuning derives its thread setting from the process affinity and visible container quotas. Recognition and liveness use the same setting. Explicit backend, thread, spinning and camera decoder choices retain their meaning.
