@@ -171,7 +171,7 @@ def addon_config():
     return yaml.safe_load((ADDON / "config.yaml").read_text(encoding="utf-8"))
 
 
-def test_short_options_page_keeps_every_6_9_2_default():
+def test_short_options_page_preserves_defaults_except_connection_and_automatic_cpu_tuning():
     old = json.loads((ROOT / "tests/fixtures/addon-options-6.9.2.json").read_text())
     config = addon_config()
     assert set(config["schema"]) == set(old)
@@ -179,8 +179,12 @@ def test_short_options_page_keeps_every_6_9_2_default():
     assert all(key in old for key in config["options"])
     previous, current = run_sh_config(old), run_sh_config(config["options"])
     differences = {key for key in previous if previous[key] != current[key]}
-    assert differences == {"url"}  # the Frigate address no longer defaults to the test rig
+    assert differences == {"url", "cpu_threads", "cpu_allow_spinning"}
     assert current["url"] == ""
+    assert (current["cpu_threads"], current["cpu_allow_spinning"]) == (None, None)
+    assert (previous["cpu_threads"], previous["cpu_allow_spinning"]) == (0, True)
+    explicit = run_sh_config({"cpu_threads": 4, "cpu_allow_spinning": False})
+    assert (explicit["cpu_threads"], explicit["cpu_allow_spinning"]) == (4, False)
 
 
 def test_saved_options_read_exactly_as_saved():

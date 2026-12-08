@@ -1,4 +1,16 @@
-# FaceID 6.10.3
+# FaceID 6.10.4
+
+With the Home Assistant add-on backend set to `auto`, FaceID uses an available
+accelerated ONNX Runtime provider or tests the native OpenVINO devices it can see.
+On a compatible Intel NUC, the detector and embedder must compile and complete
+inference on the GPU before FaceID activates it. If the GPU is unavailable,
+FaceID can use OpenVINO CPU or ONNX Runtime CPU. In System Health, check the
+selected backend, detected devices and any fallback reason.
+
+When CPU tuning is omitted in automatic mode, FaceID uses half the effective
+CPU budget rounded down, from one to eight inference threads, and disables
+ORT thread spinning. This limits competition with Frigate and video decoding.
+Explicit tuning takes precedence. The limit applies to inference threads. Stream decode is selected independently and retains per-camera choices.
 
 Update FaceID through the existing r11a/faceid Home Assistant add-on repository.
 Frigate remains the default trigger. In Setup, up to two cameras can use native face

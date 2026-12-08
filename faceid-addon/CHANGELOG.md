@@ -1,3 +1,9 @@
+## 6.10.4 — 2026-12-08
+- Automatic recognition can use a native Intel OpenVINO GPU when the installed ONNX Runtime exposes only CPU. FaceID compiles and warms both recognition models on the selected device before activating it. CPU fallbacks remain available.
+- Automatic CPU tuning derives its thread setting from the process affinity and visible container quotas. Recognition and liveness use the same setting. Explicit backend, thread, spinning and camera decoder choices retain their meaning.
+- VAAPI video decoding independently selects an accessible Intel render node, including on systems with more than one GPU. A decoder reports GPU activity after it delivers a frame.
+- System Health reports the requested and active backend, visible OpenVINO devices, effective CPU budget, configured inference threads and the reason for a fallback.
+
 ## 6.10.3 — 2026-12-08
 - Frigate remains the default event source. Setup adds opt-in native face detection, shadow comparison, direct RTSP cameras, restream selection and geometry diagnostics.
 - Up to two cameras can reserve a native or shadow watcher. A camera-wide pause after recognition is configurable per camera and defaults to zero, allowing the next arrival to wake recognition immediately.

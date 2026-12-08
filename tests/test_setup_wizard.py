@@ -358,7 +358,7 @@ class TransactionTests(unittest.TestCase):
 class ReaderDecodeTests(unittest.TestCase):
     def test_camera_without_override_uses_the_global_options(self):
         with patch.object(live_frames, "GPU_DECODE", True), patch.object(live_frames, "DECODE_WIDTH", 1920), \
-                patch.object(live_frames, "DECODE_STEP", 3), patch.object(live_frames.os.path, "exists", return_value=True), \
+                patch.object(live_frames, "DECODE_STEP", 3), patch.object(live_frames, "render_device", return_value="/dev/dri/renderD128"), \
                 patch.object(live_frames, "VaapiCapture") as capture:
             live_frames.open_capture(URL)
             self.assertEqual((capture.call_args.kwargs["width"], capture.call_args.kwargs["step"]), (1920, 3))

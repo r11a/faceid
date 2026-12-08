@@ -68,7 +68,7 @@ class EngineStageTests(unittest.TestCase):
         app=SimpleNamespace(prepare=lambda **kw:None,get=get,det_model=detection,models={'detection':detection,'recognition':recognition})
         with patch.dict(sys.modules,{'insightface.app':SimpleNamespace(FaceAnalysis=lambda **kw:app),
                                     'onnxruntime':SimpleNamespace(get_available_providers=lambda:['CPUExecutionProvider'])}):
-            engine=FaceEngine()
+            engine=FaceEngine(backend='cpu')
         return engine,output
 
     def test_wrappers_preserve_results_and_separate_stages(self):

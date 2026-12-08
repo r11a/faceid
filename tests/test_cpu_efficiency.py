@@ -26,11 +26,12 @@ class CpuEfficiencyTests(unittest.TestCase):
         app.get = lambda image: FaceAnalysis.get(app, image)
         factory = Mock(return_value=app)
         with patch('insightface.app.FaceAnalysis', factory), patch('onnxruntime.get_available_providers', return_value=['CPUExecutionProvider']):
-            engine = FaceEngine(**kwargs)
+            with patch('app.native_openvino.discover_devices', return_value=([], 'openvino_unavailable')):
+                engine = FaceEngine(**kwargs)
         return engine, factory, detect, embed_mock
 
-    def test_default_runtime_options_unchanged(self):
-        engine, factory, _, _ = self.engine()
+    def test_explicit_cpu_default_runtime_options_unchanged(self):
+        engine, factory, _, _ = self.engine(backend="cpu")
         self.assertNotIn('sess_options', factory.call_args.kwargs)
         self.assertFalse(engine.health()['cpu_tuning']['applied'])
 

@@ -100,8 +100,27 @@ class GpuFallbackTests(unittest.TestCase):
         self.addCleanup(live_frames._gpu.update, self.saved)
         live_frames._gpu.update(failures=0, retry_at=0.0, checksum=None, active_logged=False)
 
+    def test_intel_decoder_discovery_prefers_identified_accessible_node(self):
+        from app import vaapi_source
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev, sysfs = root / "dev", root / "sys"
+            dev.mkdir()
+            for name, vendor in (("renderD128", "0x10de"), ("renderD129", "0x8086")):
+                (dev / name).touch()
+                device = sysfs / name / "device"
+                device.mkdir(parents=True)
+                (device / "vendor").write_text(vendor)
+            self.assertEqual(vaapi_source.render_device(dev, sysfs), str(dev / "renderD129"))
+            (dev / "renderD129").unlink()
+            self.assertIsNone(vaapi_source.render_device(dev, sysfs))
+            (sysfs / "renderD128" / "device" / "vendor").unlink()
+            self.assertEqual(vaapi_source.render_device(dev, sysfs), str(dev / "renderD128"))
+            with patch.object(vaapi_source.os, "access", return_value=False):
+                self.assertIsNone(vaapi_source.render_device(dev, sysfs))
+
     def test_gpu_source_is_used_and_alternates_the_showinfo_variant(self):
-        with patch.object(live_frames, 'GPU_DECODE', True),                 patch.object(live_frames.os.path, 'exists', return_value=True),                 patch.object(live_frames, 'VaapiCapture') as gpu,                 patch.object(live_frames.cv2, 'VideoCapture') as cpu:
+        with patch.object(live_frames, 'GPU_DECODE', True),                 patch.object(live_frames, "render_device", return_value="/dev/dri/renderD128"),                 patch.object(live_frames, 'VaapiCapture') as gpu,                 patch.object(live_frames.cv2, 'VideoCapture') as cpu:
             live_frames.open_capture('rtsp://x')
             live_frames._gpu['failures'] = 1
             live_frames.open_capture('rtsp://x')
@@ -109,25 +128,25 @@ class GpuFallbackTests(unittest.TestCase):
         cpu.assert_not_called()
 
     def test_repeated_gpu_failures_fall_back_to_cpu_for_a_while(self):
-        failed = SimpleNamespace(device=live_frames.VAAPI_DEVICE, frames=0, checksum_option=True)
+        failed = SimpleNamespace(device="/dev/dri/renderD128", frames=0, checksum_option=True)
         with patch.object(live_frames, 'VaapiCapture', SimpleNamespace):
             for _ in range(3):
                 live_frames._gpu_result(failed)
         self.assertGreater(live_frames._gpu['retry_at'], time.monotonic() + 60)
-        with patch.object(live_frames, 'GPU_DECODE', True),                 patch.object(live_frames.os.path, 'exists', return_value=True),                 patch.object(live_frames, 'VaapiCapture') as gpu,                 patch.object(live_frames.cv2, 'VideoCapture') as cpu:
+        with patch.object(live_frames, 'GPU_DECODE', True),                 patch.object(live_frames, "render_device", return_value="/dev/dri/renderD128"),                 patch.object(live_frames, 'VaapiCapture') as gpu,                 patch.object(live_frames.cv2, 'VideoCapture') as cpu:
             live_frames.open_capture('rtsp://x')
         gpu.assert_not_called()
         cpu.assert_called_once()
 
     def test_success_keeps_gpu_and_remembers_the_working_command(self):
-        ok = SimpleNamespace(device=live_frames.VAAPI_DEVICE, frames=5, checksum_option=False)
+        ok = SimpleNamespace(device="/dev/dri/renderD128", frames=5, checksum_option=False)
         with patch.object(live_frames, 'VaapiCapture', SimpleNamespace):
             live_frames._gpu_result(ok)
         self.assertEqual(live_frames._gpu['failures'], 0)
         self.assertIs(live_frames._gpu['checksum'], False)
 
     def test_custom_factory_counts_only_hardware_failures(self):
-        for device in (None, live_frames.VAAPI_DEVICE):
+        for device in (None, "/dev/dri/renderD128"):
             reader = live_frames.LiveFrameReader("rtsp://fixture/front")
             capture = VaapiCapture("rtsp://fixture/front", device=device,
                                    popen=lambda *a, **k: FakeProcess(frames=0))

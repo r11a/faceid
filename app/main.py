@@ -96,8 +96,8 @@ def main():
     engine = FaceEngine(
         det_size=int(cfg["faceid"].get("det_size", 640)),
         backend=str(cfg["faceid"].get("backend", "auto")),
-        cpu_threads=cfg["faceid"].get("cpu_threads", 0),
-        cpu_allow_spinning=cfg["faceid"].get("cpu_allow_spinning", True),
+        cpu_threads=cfg["faceid"].get("cpu_threads"),
+        cpu_allow_spinning=cfg["faceid"].get("cpu_allow_spinning"),
         native_cache_dir=Path.home() / "openvino-cache",
     )
     gallery = Gallery(data_dir,
@@ -243,8 +243,8 @@ def main():
         enabled=bool(f.get("liveness_enabled", True)),
         threshold=float(f.get("liveness_threshold", 0.5)),
         required_frames=int(f.get("liveness_required_frames", 3)),
-        cpu_threads=f.get("cpu_threads", 0),
-        cpu_allow_spinning=f.get("cpu_allow_spinning", True),
+        cpu_threads=engine.cpu_threads,
+        cpu_allow_spinning=engine.cpu_allow_spinning,
     )
     if processor.liveness.enabled and not processor.liveness.prepare():
         log.warning("Liveness runtime unavailable at startup; required liveness remains blocking")

@@ -89,12 +89,21 @@ class InferenceLock:
 class FaceEngine:
     supports_embedding_timing = True
     def __init__(self, det_size: int = 640, providers=None, backend: str = "auto",
-                 cpu_threads: int = 0, cpu_allow_spinning: bool = True, native_cache_dir=None):
+                 cpu_threads: int | None = None, cpu_allow_spinning: bool | None = None, native_cache_dir=None):
         from insightface.app import FaceAnalysis
         import onnxruntime as ort
 
         available = ort.get_available_providers()
-        from .native_openvino import NATIVE_BACKENDS
+        from .hardware import auto_cpu_threads, cpu_budget
+        from .native_openvino import NATIVE_BACKENDS, discover_devices
+        automatic = backend == "auto" and providers is None
+        self.cpu_budget = cpu_budget()
+        self.openvino_devices = []
+        self.fallback_reason = None
+        if cpu_threads is None:
+            cpu_threads = auto_cpu_threads(self.cpu_budget) if automatic else 0
+        if cpu_allow_spinning is None:
+            cpu_allow_spinning = not automatic
         native_devices = NATIVE_BACKENDS.get(backend) if providers is None else None
         providers = providers or self.providers_for_backend("cpu" if native_devices else backend, available)
         self.backend_generation = 0
@@ -109,26 +118,46 @@ class FaceEngine:
             raise ValueError("cpu_allow_spinning must be boolean")
         self.cpu_threads = cpu_threads
         self.cpu_allow_spinning = cpu_allow_spinning
-        session_kwargs = {}
-        self.cpu_tuning_applied = providers == ["CPUExecutionProvider"] and (cpu_threads != 0 or not cpu_allow_spinning)
-        if self.cpu_tuning_applied:
-            options = ort.SessionOptions()
-            options.intra_op_num_threads = cpu_threads
-            options.add_session_config_entry("session.intra_op.allow_spinning", "1" if cpu_allow_spinning else "0")
-            options.add_session_config_entry("session.inter_op.allow_spinning", "1" if cpu_allow_spinning else "0")
-            session_kwargs["sess_options"] = options
-        log.info("InsightFace CPU tuning threads=%s allow_spinning=%s applied=%s",
-                 cpu_threads, cpu_allow_spinning, self.cpu_tuning_applied)
+
+        def load_analysis(selected):
+            session_kwargs = {}
+            self.cpu_tuning_applied = selected == ["CPUExecutionProvider"] and (cpu_threads != 0 or not cpu_allow_spinning)
+            if self.cpu_tuning_applied:
+                options = ort.SessionOptions()
+                options.intra_op_num_threads = cpu_threads
+                options.add_session_config_entry("session.intra_op.allow_spinning", "1" if cpu_allow_spinning else "0")
+                options.add_session_config_entry("session.inter_op.allow_spinning", "1" if cpu_allow_spinning else "0")
+                session_kwargs["sess_options"] = options
+            analysis = FaceAnalysis(name="buffalo_l", providers=selected,
+                                    allowed_modules=["detection", "recognition"], addons=[], **session_kwargs)
+            analysis.prepare(ctx_id=0, det_size=(det_size, det_size))
+            return analysis
+
         started = time.perf_counter()
-        self.app = FaceAnalysis(
-            name="buffalo_l",
-            providers=providers,
-            allowed_modules=["detection", "recognition"],
-            addons=[],
-            **session_kwargs,
-        )
-        self.app.prepare(ctx_id=0, det_size=(det_size, det_size))
-        self.startup_seconds = time.perf_counter() - started
+        if automatic and providers != ["CPUExecutionProvider"]:
+            try:
+                self.app = load_analysis(providers)
+                if all(model.session.get_providers() == ["CPUExecutionProvider"]
+                       for model in self.app.models.values()):
+                    self.fallback_reason = "ort_accelerator_unavailable"
+                    del self.app  # Release CPU-only sessions before applying the CPU budget.
+            except Exception as error:
+                self.fallback_reason = "ort_accelerator_setup_failed"
+                log.warning("ORT accelerator initialization failed (%s)", type(error).__name__)
+            if self.fallback_reason:
+                self.providers = providers = ["CPUExecutionProvider"]
+                self.app = load_analysis(providers)
+        else:
+            self.app = load_analysis(providers)
+        if automatic and providers == ["CPUExecutionProvider"]:
+            self.openvino_devices, discovery_error = discover_devices()
+            self.fallback_reason = self.fallback_reason or discovery_error
+            gpus = [device for device in self.openvino_devices if device.split(".")[0] == "GPU"]
+            cpus = [device for device in self.openvino_devices if device.split(".")[0] == "CPU"]
+            native_devices = (*gpus, *cpus)
+            if not gpus and not self.fallback_reason:
+                self.fallback_reason = "openvino_gpu_unavailable" if cpus else "openvino_no_supported_devices"
+        self._native_cpu_devices = tuple(device for device in (native_devices or ()) if device.split(".")[0] == "CPU")
         self.det_size = det_size
         self.runtime = {}
         for package in ("insightface", "onnxruntime"):
@@ -143,10 +172,6 @@ class FaceEngine:
             }
             for task, model in self.app.models.items()
         }
-        log.info(
-            "recognition backend %s, providers=%s, available=%s, startup=%.2fs",
-            backend, providers, available, self.startup_seconds,
-        )
         # onnxruntime-Sessions sind nicht garantiert threadsafe bei parallelem run()
         self._lock = InferenceLock()
         self._metrics_lock = threading.Lock()
@@ -174,6 +199,9 @@ class FaceEngine:
             self._select_native(native_devices)
         if self.native_device is None:
             self._prepare_embedding()
+        self.startup_seconds = time.perf_counter() - started
+        log.info("Recognition backend requested=%s active=%s providers=%s fallback=%s startup=%.2fs",
+                 backend, self.active_backend, self.providers, self.fallback_reason, self.startup_seconds)
 
     def _select_native(self, devices):
         from .native_openvino import PROVIDER, prepare_sessions
@@ -184,6 +212,7 @@ class FaceEngine:
                     self.app.models, device, self.det_size, self._native_cache_dir,
                     cpu_threads=self.cpu_threads)
             except Exception as error:
+                self.fallback_reason = f"openvino_{device.split('.')[0].lower()}_setup_failed"
                 log.warning("Native OpenVINO %s startup failed (%s)", device, type(error).__name__)
                 continue
             self.native_device = sessions["detection"].device
@@ -205,17 +234,22 @@ class FaceEngine:
     def _native_failed(self):
         # Called under the inference scheduler. Never retry the failed call.
         failed_device = self.native_device
+        if failed_device is None:
+            return
         self.backend_generation += 1
         self.native_device = None
         self.providers = ["CPUExecutionProvider"]
         if hasattr(self, "_native_detector_static_shapes"):
             self.app.models["detection"].static_shape_sessions = self._native_detector_static_shapes
         for task, session in self._native_originals.items():
+            self.app.models[task].session.on_failure = None
             self.app.models[task].session = session
             self.models[task]["providers"] = session.get_providers()
         log.error("OpenVINO device=%s failed; invalidated recognition evidence", failed_device)
-        if failed_device and failed_device.startswith("GPU"):
-            self._select_native(("CPU",))
+        self.embedding_warmup = {"state": "not_run_after_fallback", "elapsed_ms": None}
+        if failed_device.startswith("GPU") and self._native_cpu_devices:
+            self._select_native(self._native_cpu_devices)
+        self.fallback_reason = f"openvino_{failed_device.split('.')[0].lower()}_runtime_failed"
         self.backend_generation += 1
         log.info("Recognition fallback device=%s generation=%s",
                  self.native_device or "ONNX Runtime CPU", self.backend_generation)
@@ -274,7 +308,10 @@ class FaceEngine:
     def active_backend(self):
         if self.native_device:
             return "openvino_gpu" if self.native_device.startswith("GPU") else "openvino_cpu"
-        return "cpu" if self.providers == ["CPUExecutionProvider"] else self.backend
+        active = {model["providers"][0] for model in self.models.values() if model.get("providers")}
+        if len(active) != 1:
+            return "mixed" if active else "unknown"
+        return active.pop().removesuffix("ExecutionProvider").lower()
 
     def health(self):
         with self._metrics_lock:
@@ -291,6 +328,9 @@ class FaceEngine:
         return {
             "backend": self.backend,
             "active_backend": self.active_backend,
+            "hardware": {"cpu_budget": self.cpu_budget, "effective_cpu_threads": self.cpu_threads if self.cpu_tuning_applied else 0,
+                         "openvino_devices": list(self.openvino_devices), "fallback_reason": self.fallback_reason,
+                         "requested_backend": self.backend, "active_backend": self.active_backend},
             "native_device": self.native_device,
             "backend_generation": self.backend_generation,
             "cpu_tuning": {"threads": self.cpu_threads, "allow_spinning": self.cpu_allow_spinning,

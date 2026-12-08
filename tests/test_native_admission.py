@@ -72,7 +72,7 @@ def test_native_gpu_backoff_and_cpu_mode_honor_requested_decode(monkeypatch):
     from app import live_frames, native_source
     software = Mock()
     monkeypatch.setattr(native_source, "VaapiCapture", software)
-    monkeypatch.setattr(live_frames.os.path, "exists", lambda _: True)
+    monkeypatch.setattr(live_frames, "render_device", lambda: "/dev/dri/renderD128")
     monkeypatch.setitem(live_frames._gpu, "retry_at", time.monotonic() + 30)
     generic = Mock()
     monkeypatch.setattr(live_frames.cv2, "VideoCapture", generic)

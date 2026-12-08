@@ -31,14 +31,15 @@ ENTERANCE = {"observation_source": "frigate_restream", "trust_local_video_networ
              "roi": [0.0, 0.0, 1.0, 1.0]}
 
 
-def start(root, *, processor_start=None):
+def start(root, *, processor_start=None, engine_factory=None):
     """One add-on start through the real main(); returns (effective config, served app, start mock)."""
-    engine = SimpleNamespace(faces=lambda image: [], active_backend="openvino_gpu", native_device="GPU")
+    engine = SimpleNamespace(faces=lambda image: [], active_backend="openvino_gpu", native_device="GPU",
+                             cpu_threads=2, cpu_allow_spinning=False)
     with patch("app.diagnostic_mode.DIAGNOSTIC_ONLY", False), \
             patch.object(main_module, "DIAGNOSTIC_ONLY", False), \
             patch.object(main_module, "OPENVINO_TEST_BUILD", False), \
             patch.object(main_module, "BASE", root), \
-            patch.object(main_module, "FaceEngine", return_value=engine), \
+            patch.object(main_module, "FaceEngine", return_value=engine, side_effect=engine_factory), \
             patch.object(main_module.EventProcessor, "start") as started, \
             patch("app.access1.Access1Integration") as connector, \
             patch.object(setup.GeometryMonitor, "start"), \
@@ -62,6 +63,28 @@ class UpgradeParityTests(unittest.TestCase):
         (data / "camera_profiles.json").write_text(json.dumps({"Enterance": ENTERANCE}), encoding="utf-8")
         (data / "settings.json").write_text(json.dumps({"match_threshold": 0.5}), encoding="utf-8")
         return data
+
+    def test_liveness_uses_resolved_engine_cpu_settings(self):
+        for options, resolved in (({}, (3, False)),
+                                  ({"cpu_threads": 0, "cpu_allow_spinning": True}, (0, True))):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.make_687_install(root)
+                config = yaml.safe_load((root / "config.yaml").read_text())
+                config["faceid"].update(options)
+                (root / "config.yaml").write_text(yaml.safe_dump(config))
+
+                def engine_factory(**settings):
+                    self.assertEqual(settings["cpu_threads"], options.get("cpu_threads"))
+                    self.assertIs(settings["cpu_allow_spinning"], options.get("cpu_allow_spinning"))
+                    return SimpleNamespace(faces=lambda image: [], active_backend="openvino_gpu",
+                                           native_device="GPU", cpu_threads=resolved[0],
+                                           cpu_allow_spinning=resolved[1])
+
+                with patch.object(main_module, "LivenessDetector", wraps=main_module.LivenessDetector) as detector:
+                    start(root, engine_factory=engine_factory)
+                self.assertEqual(detector.call_args.kwargs["cpu_threads"], resolved[0])
+                self.assertIs(detector.call_args.kwargs["cpu_allow_spinning"], resolved[1])
 
     def test_672_configuration_upgrades_and_restarts_with_saved_data(self):
         with tempfile.TemporaryDirectory() as tmp:

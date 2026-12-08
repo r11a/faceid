@@ -42,7 +42,7 @@ class StartupConfigTests(unittest.TestCase):
             with patch('app.diagnostic_mode.DIAGNOSTIC_ONLY',False), \
                  patch.object(main_module,'DIAGNOSTIC_ONLY',False), \
                  patch.object(main_module, 'BASE', root), \
-                 patch.object(main_module, 'FaceEngine', return_value=SimpleNamespace(faces=lambda image: [])), \
+                 patch.object(main_module, 'FaceEngine', return_value=SimpleNamespace(faces=lambda image: [], cpu_threads=2, cpu_allow_spinning=False)), \
                  patch.object(main_module.EventProcessor, 'start', autospec=True, side_effect=verify_start), \
                  patch.object(main_module, 'build_app', side_effect=verify_build), \
                  patch.object(main_module, 'start_auto_backup'), \
@@ -64,7 +64,7 @@ class StartupConfigTests(unittest.TestCase):
                          patch.object(main_module,'DIAGNOSTIC_ONLY',False), \
                          patch.object(main_module,'OPENVINO_TEST_BUILD',test_build), \
                          patch.object(main_module,'BASE',root), \
-                         patch.object(main_module,'FaceEngine',return_value=SimpleNamespace(faces=lambda image:[])), \
+                         patch.object(main_module,'FaceEngine',return_value=SimpleNamespace(faces=lambda image:[], cpu_threads=2, cpu_allow_spinning=False)), \
                          patch.object(main_module.EventProcessor,'start') as start, \
                          patch('app.access1.Access1Integration') as connector, \
                          patch.object(main_module,'start_auto_backup'), \

@@ -1,5 +1,6 @@
 """Run only InsightFace's existing ONNX detector and embedder with native OpenVINO."""
 from pathlib import Path
+import logging
 import time
 
 import numpy as np
@@ -10,6 +11,19 @@ NATIVE_BACKENDS = {
     "openvino_cpu": ("CPU",),
 }
 WARMUP_RUNS = 3  # GPU kernels finish tuning over the first few inferences.
+
+
+def discover_devices():
+    """Enumerate plugin devices without loading models or changing platform settings."""
+    try:
+        import openvino as ov
+    except (ImportError, OSError):
+        return [], "openvino_unavailable"
+    try:
+        return [str(device) for device in ov.Core().available_devices], None
+    except Exception as error:
+        logging.getLogger("faceid.engine").warning("OpenVINO discovery failed (%s)", type(error).__name__)
+        return [], "openvino_discovery_failed"
 
 
 class NativeSession:
@@ -33,7 +47,7 @@ class NativeSession:
             "PERFORMANCE_HINT": "LATENCY", "INFERENCE_PRECISION_HINT": "f32", **(config or {}),
         })
         devices = list(self.compiled.get_property("EXECUTION_DEVICES"))
-        if len(devices) != 1 or devices[0].split(".")[0] != device:
+        if len(devices) != 1 or (devices[0] != device and devices[0].split(".")[0] != device):
             raise RuntimeError("Unexpected OpenVINO execution device")
         self.device = devices[0]
         self.input = self.compiled.input(self.inputs[0].name)
@@ -85,11 +99,11 @@ def prepare_sessions(models, device, detector_size, cache_dir, cpu_threads=0):
     if input_sizes and any(tuple(size) != (detector_size, detector_size) for size in input_sizes):
         raise ValueError("Expected the configured single detector resolution")
     core = ov.Core()
-    if device == "GPU":
+    if device.split(".")[0] == "GPU":
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
         core.set_property({"CACHE_DIR": str(cache_dir)})
     # OpenVINO CPU would otherwise take every core from Frigate and the reader.
-    config = {"INFERENCE_NUM_THREADS": int(cpu_threads)} if device == "CPU" and cpu_threads else {}
+    config = {"INFERENCE_NUM_THREADS": int(cpu_threads)} if device.split(".")[0] == "CPU" and cpu_threads else {}
     shapes = input_shapes(models, detector_size)
     started = time.perf_counter()
     sessions = {task: NativeSession(core, models[task], device, shapes[task], config) for task in shapes}
