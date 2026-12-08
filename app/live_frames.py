@@ -17,7 +17,7 @@ os.environ['OPENCV_LOG_LEVEL']='SILENT'
 import cv2
 cv2.setLogLevel(0)
 from .preview_startup import frame_detail
-from .vaapi_source import VaapiCapture
+from .vaapi_source import VaapiCapture, render_device
 from .resources import name_os_thread
 
 # GPU decoding through the system FFmpeg (main.py enables it from the option).
@@ -34,7 +34,6 @@ DRIFT_WINDOW = 10.0  # seconds of blocking reads over which stream clock drift i
 # 6.9.9 test toggle (Settings): True uses 6.9.5's strict lag check (fixed connection baseline,
 # no drift following). Read when each connection opens; False is exactly 6.9.4.
 STRICT_LAG = True
-VAAPI_DEVICE = '/dev/dri/renderD128'
 GPU_RETRY_SECONDS = 600
 _gpu = {'failures': 0, 'retry_at': 0.0, 'checksum': None, 'active_logged': False, 'stall_logged': 0.0}
 _gpu_lock = threading.Lock()
@@ -44,12 +43,13 @@ def open_capture(url, decode=None, *, software_factory=None):
     """GPU source when enabled and not recently failed; else the OpenCV CPU decoder."""
     gpu, width, step = (GPU_DECODE, DECODE_WIDTH, DECODE_STEP) if decode is None else decode
     with _gpu_lock:
-        use_gpu = gpu and time.monotonic() >= _gpu['retry_at'] and os.path.exists(VAAPI_DEVICE)
+        try_gpu = gpu and time.monotonic() >= _gpu['retry_at']
         # Some FFmpeg builds lack showinfo's checksum option: alternate until one works.
         checksum = _gpu['checksum'] if _gpu['checksum'] is not None else _gpu['failures'] % 2 == 0
-    if use_gpu:
+    device = render_device() if try_gpu else None
+    if device:
         try:
-            return VaapiCapture(url, width=width, step=step, device=VAAPI_DEVICE,
+            return VaapiCapture(url, width=width, step=step, device=device,
                                 checksum_option=checksum)
         except OSError:
             _gpu_result(None)
@@ -148,7 +148,8 @@ class LiveFrameReader:
     @property
     def gpu_decoding(self):
         with self.lock:
-            return bool(getattr(getattr(self, "_capture", None), "device", None))
+            capture = getattr(self, "_capture", None)
+            return bool(getattr(capture, "device", None) and capture.frames)
 
     def note_read(self, wait):
         """Track decoder read blocking time (EWMA) and reads that returned at once."""

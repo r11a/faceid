@@ -29,6 +29,17 @@ describe("actual health contract", () => {
     expect(html).toContain("אימות TLS כבוי");
     expect(html).not.toContain("0 ישויות");
   });
+  it("shows the selected hardware, CPU budget and reason for fallback", () => {
+    resources({ health: { engine: { hardware: {
+      requested_backend: "auto", active_backend: "openvino_cpu", cpu_budget: 8,
+      effective_cpu_threads: 4, openvino_devices: ["GPU.0", "CPU"],
+      fallback_reason: "openvino_gpu_runtime_failed",
+    } } } });
+    const html = renderToStaticMarkup(<HealthPage />);
+    for (const label of ["אוטומטי", "OpenVINO CPU", "4", "8", "GPU.0", "במהלך הזיהוי"]) {
+      expect(html).toContain(label);
+    }
+  });
   it("does not treat webhook statistics or missing status as a broker connection", () => {
     resources({ "system-report": { frigate: { reachable: false, http_status: 403 }, mqtt: { webhooks: 0, queued: 0 } } });
     const html = renderToStaticMarkup(<HealthPage />);

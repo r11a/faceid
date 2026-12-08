@@ -8,6 +8,23 @@ import { assetUrl } from "../api.js";
 import { useResource } from "../hooks.js";
 import { Badge, Empty, ErrorState, Loading, Metric, PageHeader, Panel, dateTime, percent, useToast } from "../ui.jsx";
 
+const BACKEND_LABELS = {
+  auto: "אוטומטי", cpu: "ONNX Runtime CPU", cuda: "CUDA",
+  openvino: "OpenVINO (ONNX Runtime)", openvino_gpu: "OpenVINO GPU", openvino_cpu: "OpenVINO CPU",
+};
+const FALLBACK_LABELS = {
+  ort_accelerator_setup_failed: "אתחול ההאצה ב־ONNX Runtime נכשל",
+  ort_accelerator_unavailable: "ONNX Runtime הפעיל את המודלים במעבד בלבד",
+  openvino_unavailable: "OpenVINO אינו מותקן או זמין",
+  openvino_discovery_failed: "בדיקת התקני OpenVINO נכשלה",
+  openvino_no_supported_devices: "OpenVINO לא מצא התקן נתמך",
+  openvino_gpu_unavailable: "OpenVINO לא מצא GPU זמין",
+  openvino_gpu_setup_failed: "בדיקת האתחול של המודלים על ה־GPU נכשלה",
+  openvino_cpu_setup_failed: "בדיקת האתחול של המודלים על המעבד נכשלה",
+  openvino_gpu_runtime_failed: "ה־GPU הפסיק לפעול במהלך הזיהוי",
+  openvino_cpu_runtime_failed: "מנוע OpenVINO במעבד הפסיק לפעול במהלך הזיהוי",
+};
+
 export function HealthPage() {
   const health = useResource("health", { poll: 10000 });
   const report = useResource("system-report", { poll: 20000 });
@@ -19,6 +36,8 @@ export function HealthPage() {
   const mqttOk = r.mqtt?.connected === true;
   const runtime = r.advanced?.runtime || h.runtime || {};
   const engine = h.engine || {};
+  const hardware = engine.hardware;
+  const activeBackend = BACKEND_LABELS[hardware?.active_backend] || hardware?.active_backend;
   const provider = engine.models?.recognition?.providers?.join(", ") || engine.providers?.join(", ") || runtime.provider || h.provider;
   const checks = [
     ["FaceID", true, `גרסה ${h.version || "—"}`],
@@ -26,14 +45,21 @@ export function HealthPage() {
       ? (r.frigate?.tls_verified ? "החיבור פעיל ואימות TLS מופעל" : "החיבור פעיל; אימות TLS כבוי — בדקו את הגדרת Secure במחבר Access1")
       : r.frigate?.error || (r.frigate?.http_status ? `Frigate HTTP ${r.frigate.http_status}` : "החיבור לא אומת")],
     ["Home Assistant / MQTT", mqttOk, mqttOk ? "מחובר לברוקר; רישום הישויות נבדק ב־Home Assistant" : r.mqtt?.connected === false ? "אין חיבור פעיל לברוקר" : "מצב החיבור לא דווח"],
-    ["מנוע זיהוי", Boolean(provider || h.backend), provider || h.backend || "לא דווח"],
+    ["מנוע זיהוי", Boolean(activeBackend || provider || h.backend), activeBackend || provider || h.backend || "לא דווח"],
   ];
   return <>
     <PageHeader eyebrow="תקינות" title="תקינות המערכת" description={checks.every(([, ok]) => ok) ? "כל הרכיבים תקינים" : "יש רכיבים שדורשים בדיקה"} actions={<button className="button secondary" onClick={() => { health.reload(); report.reload(); }}><RefreshCw />בדיקה מחדש</button>} />
     <div className="metrics-grid"><Metric icon={Gauge} label="תור בדיקה" value={h.queue || 0} note="תמונות ממתינות לאישור" tone={h.queue > 100 ? "amber" : "green"} /><Metric icon={Activity} label="בעיבוד עכשיו" value={h.processing || 0} note={`${h.open_events || 0} אירועים פתוחים`} tone="turquoise" /><Metric icon={Users} label="אנשים" value={h.persons || 0} note="גלריות פעילות" tone="purple" /><Metric icon={Database} label="עבודות רקע" value={h.pending_jobs?.length || h.pending_jobs || 0} note="פעולות ארוכות שנשמרות" tone="amber" /></div>
     <Panel className="health-list"><div className="panel-heading"><div><span className="eyebrow">שירותים</span><h2>בדיקת חיבורים</h2></div></div>{checks.map(([name, ok, note]) => <div className="health-row" key={name}><span className={ok ? "good" : "bad"}>{ok ? <CheckCircle2 /> : <AlertTriangle />}</span><div><b>{name}</b><small>{note}</small></div><Badge tone={ok ? "success" : "danger"}>{ok ? "תקין" : "דורש טיפול"}</Badge></div>)}</Panel>
     <Panel><details><summary>מדידות מהירות ומנוע</summary><p>InsightFace {engine.runtime?.insightface || "—"} · {engine.model_pack || "—"} · {provider || "לא דווח"}</p><div className="metrics-grid compact"><Metric label="עיבוד תמונה — חציון" value={engine.inference?.p50_ms == null ? "—" : `${Math.round(engine.inference.p50_ms)} ms`} /><Metric label="עיבוד תמונה — P95" value={engine.inference?.p95_ms == null ? "—" : `${Math.round(engine.inference.p95_ms)} ms`} note={`${engine.inference?.samples || 0} מדידות · ${engine.inference?.failures || 0} שגיאות`} /><Metric label="המתנה בתור חי — P95" value={h.performance?.snapshot_queue_wait?.p95_ms == null ? "—" : `${Math.round(h.performance.snapshot_queue_wait.p95_ms)} ms`} /><Metric label="קליפים בתור נפרד" value={h.performance?.clip_queue ?? "—"} /><Metric label="אירוע עד זיהוי — P95" value={h.performance?.mqtt_to_recognition?.p95_ms == null ? "—" : `${Math.round(h.performance.mqtt_to_recognition.p95_ms)} ms`} note="מקבלת האירוע ב־MQTT" /><Metric label="זיהוי עד דיווח — P95" value={h.performance?.confirmed_to_notification?.p95_ms == null ? "—" : `${Math.round(h.performance.confirmed_to_notification.p95_ms)} ms`} note="עד הכנסה לתור הפרסום" /></div><p>המדידות הן לעיבוד ולתורים בשרת. הן אינן כוללות השהיית צילום במצלמה או פתיחת דלת.</p></details></Panel>
-    <div className="health-columns"><Panel><div className="panel-heading"><div><span className="eyebrow">ביצועים</span><h2>עומס ומשאבים</h2></div></div><div className="resource-list"><div><Cpu /><span><b>מעבד / ספק הרצה</b><small>{runtime.provider || h.provider || "CPU"}</small></span></div><div><MemoryStick /><span><b>זיכרון</b><small>{runtime.memory || "מנוהל אוטומטית"}</small></span></div><div><HardDrive /><span><b>אחסון ראיות</b><small>{r.storage?.evidence || "מדיניות שמירה מוגבלת פעילה"}</small></span></div></div></Panel><Panel><div className="panel-heading"><div><span className="eyebrow">אבחון</span><h2>המלצה נוכחית</h2></div></div>{checks.every(([, ok]) => ok) ? <Empty icon={ShieldCheck} title="אין צורך בפעולה" text="החיבורים פעילים, התורים בשליטה והמנוע מגיב." /> : <div className="guidance">{checks.filter(([, ok]) => !ok).map(([name]) => <div key={name}><AlertTriangle />בדוק את החיבור של {name} בהגדרות התוסף</div>)}</div>}</Panel></div>
+    <div className="health-columns"><Panel><div className="panel-heading"><div><span className="eyebrow">ביצועים</span><h2>עומס ומשאבים</h2></div></div><div className="resource-list"><div><Cpu /><span><b>מעבד / ספק הרצה</b><small>{hardware
+      ? `בחירה: ${BACKEND_LABELS[hardware.requested_backend] || hardware.requested_backend} · פעיל: ${activeBackend}`
+      : provider || "לא דווח"}</small>
+      {hardware && <>
+        <small>תקציב מעבד זמין לתהליך: {hardware.cpu_budget} · תהליכוני זיהוי במעבד: {hardware.effective_cpu_threads || "ברירת המחדל של המנוע"}</small>
+        {hardware.openvino_devices?.length > 0 && <small>התקני OpenVINO שזוהו: {hardware.openvino_devices.join(", ")}</small>}
+        {hardware.fallback_reason && <small>סיבת המעבר: {FALLBACK_LABELS[hardware.fallback_reason] || hardware.fallback_reason}</small>}
+      </>}</span></div><div><MemoryStick /><span><b>זיכרון</b><small>{runtime.memory || "מנוהל אוטומטית"}</small></span></div><div><HardDrive /><span><b>אחסון ראיות</b><small>{r.storage?.evidence || "מדיניות שמירה מוגבלת פעילה"}</small></span></div></div></Panel><Panel><div className="panel-heading"><div><span className="eyebrow">אבחון</span><h2>המלצה נוכחית</h2></div></div>{checks.every(([, ok]) => ok) ? <Empty icon={ShieldCheck} title="אין צורך בפעולה" text="החיבורים פעילים, התורים בשליטה והמנוע מגיב." /> : <div className="guidance">{checks.filter(([, ok]) => !ok).map(([name]) => <div key={name}><AlertTriangle />בדוק את החיבור של {name} בהגדרות התוסף</div>)}</div>}</Panel></div>
   </>;
 }
 

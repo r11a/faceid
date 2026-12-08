@@ -40,7 +40,7 @@ TARGET_FPS = 8
 MAX_DECODE_WIDTH = 1920
 LOW_RESOLUTION_WIDTH = 1280
 PROBE_TIMEOUT = 10
-VAAPI_DEVICE = "/dev/dri/renderD128"
+
 GPU_CODECS = {"h264", "hevc"}
 CONNECTION_FIELDS = {
     "frigate": ("url", "username", "password", "verify_tls"),
@@ -341,7 +341,8 @@ def probe_stream(url, *, timeout=PROBE_TIMEOUT, run=subprocess.run) -> dict:
 
 
 def gpu_available() -> bool:
-    return os.path.exists(VAAPI_DEVICE)
+    from .vaapi_source import render_device
+    return render_device() is not None
 
 
 def recommend(facts: dict, *, gpu=None) -> dict:

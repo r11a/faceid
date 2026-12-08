@@ -159,7 +159,7 @@ class UsageTests(unittest.TestCase):
 
     def test_native_and_shadow_readers_are_measured_once_per_process(self):
         def reader(pid, thread, device=None):
-            capture = SimpleNamespace(process=SimpleNamespace(pid=pid), device=device)
+            capture = SimpleNamespace(process=SimpleNamespace(pid=pid), device=device, frames=1)
             return SimpleNamespace(_capture=capture, os_thread_name=thread, frames=0,
                                    report=lambda: {"state": "streaming"})
 
@@ -172,6 +172,11 @@ class UsageTests(unittest.TestCase):
         monitor = resources.ResourceMonitor(SimpleNamespace(
             frigate=SimpleNamespace(live_frames=frigate),
             stream_observations=SimpleNamespace(native=SimpleNamespace(pool=native))))
+        hardware = frigate.readers["door"]._capture
+        hardware.frames = 0
+        door = monitor._readers()["door"][id(frigate.readers["door"])]
+        self.assertIsNone(door["decoder"])
+        hardware.frames = 1
         ticks = {21: 0, 22: 0, 23: 0}
         threads = {"fid1": 0, "fid2": 0, "fid3": 0}
         def jiffies(path):

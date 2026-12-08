@@ -51,8 +51,7 @@ CAMERAS=$(cfg_json '.cameras // []')
 DISCOVERY=$(cfg_json '.discovery_cameras // []')
 WEBHOOKS=$(jq -c '.webhook_urls // []' "${OPT}")
 
-# 6.9.3: most options are optional (short options page). Each fallback below is the
-# 6.9.2 default, so an option that was never saved keeps exactly the same value.
+# Most options are optional. A null CPU setting lets FaceID select it at startup.
 cat > /opt/faceid/config.yaml << EOF
 frigate:
   url: $(cfg_json '.frigate_url // ""')
@@ -78,8 +77,8 @@ faceid:
   mqtt_prefix: $(cfg_json '.mqtt_prefix // "faceid"')
   backend: $(cfg_json '.backend // "auto"')
   timing_diagnostics: $(cfg_json '.timing_diagnostics // false')
-  cpu_threads: $(cfg_json '.cpu_threads // 0')
-  cpu_allow_spinning: $(cfg_json 'if .cpu_allow_spinning == null then true else .cpu_allow_spinning end')
+  cpu_threads: $(cfg_json '.cpu_threads')
+  cpu_allow_spinning: $(cfg_json '.cpu_allow_spinning')
   stream_warm_seconds: $(cfg_json '.stream_warm_seconds // 0')
   stream_decode_threads: $(cfg_json '.stream_decode_threads // 2')
   stream_gpu_decode: $(cfg_json 'if .stream_gpu_decode == null then true else .stream_gpu_decode end')

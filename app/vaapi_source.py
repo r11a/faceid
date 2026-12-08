@@ -8,6 +8,7 @@ arrays. It mimics the part of ``cv2.VideoCapture`` the reader uses, so the
 reader's freshness and backlog rules apply unchanged.
 """
 import os
+from pathlib import Path
 import queue
 import re
 import subprocess
@@ -20,6 +21,23 @@ OPEN_TIMEOUT = 6.0   # seconds to the first frame (RTSP connect and keyframe)
 READ_TIMEOUT = 1.5   # seconds between frames before the stream counts as stalled
 _SHOWINFO = re.compile(r'\bn:\s*(\d+)\s+pts:\s*(-?\d+)\s+pts_time:\s*(-?[0-9.]+)')
 _SIZE = re.compile(r'\bs:(\d+)x(\d+)\b')
+
+
+def render_device(dev_root=Path("/dev/dri"), sys_root=Path("/sys/class/drm")):
+    """Prefer an accessible Intel node. A container may hide the legacy node's PCI metadata."""
+    legacy = None
+    for node in sorted(dev_root.glob("renderD[0-9]*")):
+        if not node.name[7:].isdigit() or not os.access(node, os.R_OK | os.W_OK):
+            continue
+        try:
+            vendor = (sys_root / node.name / "device" / "vendor").read_text().strip().lower()
+        except OSError:
+            if node.name == "renderD128":
+                legacy = str(node)
+            continue
+        if vendor == "0x8086":
+            return str(node)
+    return legacy
 
 
 def parse_showinfo(line):

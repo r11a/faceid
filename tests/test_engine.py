@@ -27,7 +27,7 @@ class EngineTests(unittest.TestCase):
             "insightface.app": SimpleNamespace(FaceAnalysis=lambda **kwargs: analysis),
             "onnxruntime": SimpleNamespace(get_available_providers=lambda: ["CPUExecutionProvider"]),
         }):
-            return FaceEngine()
+            return FaceEngine(backend='cpu')
 
     def test_diagnostics_report_actual_session_provider_and_model(self):
         engine = self.make_engine()

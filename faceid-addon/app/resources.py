@@ -262,7 +262,7 @@ class ResourceMonitor:
                                   "thread": getattr(reader, "os_thread_name", None),
                                   "pid": getattr(getattr(capture, "process", None), "pid", None),
                                   "decoder": ("gpu" if getattr(capture, "device", None) else "cpu")
-                                             if capture is not None else None}
+                                             if capture is not None and (not getattr(capture, "device", None) or capture.frames) else None}
         return result
 
     def _sample(self):
