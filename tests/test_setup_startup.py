@@ -86,6 +86,26 @@ class UpgradeParityTests(unittest.TestCase):
             self.assertFalse(first["setup_mode"])
             self.assertEqual(saved, {name: (data / name).read_bytes() for name in saved})
 
+    def test_video_timing_selection_survives_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = self.make_687_install(root)
+            _, app, _, _ = start(root)
+            client = TestClient(app)
+            self.assertEqual(client.get("/api/settings").json()["stream_lag_check"], "strict")
+            try:
+                for mode in ("follow", "strict"):
+                    response = client.post("/api/settings", json={"stream_lag_check": mode})
+                    self.assertEqual(response.status_code, 200, response.text)
+                    saved = json.loads((data / "settings.json").read_text())
+                    self.assertEqual(saved["stream_lag_check"], mode)
+                    effective, app, _, _ = start(root)
+                    self.assertEqual(effective["reader"]["lag_check"], mode)
+                    client = TestClient(app)
+            finally:
+                from app import live_frames
+                live_frames.STRICT_LAG = True
+
     def test_687_settings_are_unchanged_across_upgrade_and_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -104,7 +124,7 @@ class UpgradeParityTests(unittest.TestCase):
             self.assertEqual(first["engine"]["active_backend"], "openvino_gpu")
             self.assertEqual(first["options"]["backend"], "openvino_gpu")
             self.assertEqual(first["reader"], {"gpu_decode": True, "decode_width": 1920,
-                                               "decode_step": 3, "warm_seconds": 60.0})
+                                               "decode_step": 3, "warm_seconds": 60.0, "lag_check": "strict"})
             self.assertTrue(first["box_association"])
             camera = first["cameras"]["Enterance"]
             self.assertEqual(camera["decode"], {"gpu_decode": True, "decode_width": 1920, "decode_step": 3})

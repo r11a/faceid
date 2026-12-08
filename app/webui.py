@@ -695,8 +695,13 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
             gallery.dedupe_threshold = float(updates["dedupe_threshold"])
         if "hires_enroll" in updates:
             processor.hires_enroll = bool(updates["hires_enroll"])
+        if "stream_lag_check" in updates:
+            from . import live_frames
+            live_frames.STRICT_LAG = updates["stream_lag_check"] == "strict"  # applies at each reconnect
+            log.warning("Stream lag check set to %s (applies when each stream reconnects)",
+                        "6.9.5 strict" if live_frames.STRICT_LAG else "6.9.4 drift following")
         # settings.json (nur die editierbaren Keys) persistieren
-        keys = set(SETTINGS_SPEC) | set(BACKUP_SPEC) | set(INT_SPEC)
+        keys = set(SETTINGS_SPEC) | set(BACKUP_SPEC) | set(INT_SPEC) | {"stream_lag_check"}
         overlay = {}
         if settings_file.exists():
             try: overlay = json.loads(settings_file.read_text())
@@ -723,6 +728,7 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
             "match_top_k": int(f.get("match_top_k", 3)),
             "min_confirmations": int(f.get("min_confirmations", 2)),
             "hires_enroll": bool(f.get("hires_enroll", True)),
+            "stream_lag_check": "follow" if f.get("stream_lag_check") == "follow" else "strict",
         }
 
     @app.post("/api/settings")
@@ -749,6 +755,14 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
             if k in body:
                 try: updates[k] = min(max(int(body[k]), lo), hi)
                 except (TypeError, ValueError): raise HTTPException(400, f"{k} not an int")
+        if "stream_lag_check" in body:
+            # 6.9.9 test toggle: 6.9.4 drift following ("follow") or 6.9.5 strict check ("strict").
+            value = body["stream_lag_check"]
+            if value not in ("follow", "strict"):
+                raise HTTPException(400, "stream_lag_check must be follow or strict")
+            current = "follow" if cfg["faceid"].get("stream_lag_check") == "follow" else "strict"
+            if value != current:
+                updates["stream_lag_check"] = value
         effective_match = float(updates.get("match_threshold", cfg["faceid"].get("match_threshold", 0.5)))
         effective_unknown = float(updates.get("unknown_threshold", cfg["faceid"].get("unknown_threshold", 0.35)))
         if effective_unknown >= effective_match:
@@ -880,7 +894,8 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         if not known:
             raise HTTPException(404, "Unknown event")
         cached = processor.audit.evidence_path(event_id)
-        if not cached.is_file() and not event_id.startswith("faceid-"):
+        # S4: FaceID's own (native-) events have no Frigate snapshot; their picture is saved at wake-up.
+        if not cached.is_file() and not event_id.startswith(("faceid-", "native-")):
             image = processor.frigate.snapshot(event_id, crop=True)
             cached = processor.audit.save_evidence(event_id, image)
         if cached is None or not cached.is_file():
@@ -2044,4 +2059,7 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
 
     from .setup_api import register as register_setup
     register_setup(app, cfg, engine, gallery, processor, data_dir)
+    # 6.9.8 resources view, floating dial preference and native detector test (measurement only).
+    from .resources import register as register_resources
+    register_resources(app, processor, engine, data_dir)
     return app

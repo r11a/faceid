@@ -198,6 +198,40 @@ class Access1Tests(unittest.TestCase):
         self.processor.frigate.request.side_effect=TimeoutError()
         with self.assertRaises(TimeoutError):self.integration.directory()
 
+    def test_faceid_only_cameras_join_the_directory_and_keep_their_id(self):
+        # 6.10.1: a camera added to FaceID only (not in Frigate) gets an Access1 camera id.
+        self.processor.camera_profiles.direct_cameras.return_value=['nvr2','front']
+        value=self.integration.directory()
+        self.assertEqual([item['name'] for item in value['cameras']],['front','nvr2'])
+        first={item['name']:item['id'] for item in value['cameras']}
+        self.assertEqual(first,{item['name']:item['id'] for item in self.integration.directory()['cameras']})
+        self.ready();event={**self.event(),'camera':'nvr2','camera_id':first['nvr2']}
+        self.assertEqual(self.integration.present(event)['state'],'accepted')
+        self.processor.camera_profiles.direct_cameras.return_value=[]
+        self.assertEqual([item['name'] for item in self.integration.directory()['cameras']],['front'])
+        self.processor.camera_profiles.direct_cameras.side_effect=OSError()
+        self.assertEqual([item['name'] for item in self.integration.directory()['cameras']],['front'])
+
+    def test_direct_only_directory_preserves_frigate_ids_and_retires_removed_direct_ids(self):
+        front=self.integration.directory()['cameras'][0]
+        self.processor.frigate.base=''
+        self.processor.frigate.request.reset_mock()
+        self.processor.camera_profiles.direct_cameras.return_value=['nvr']
+        direct=self.integration.directory()['cameras']
+        self.assertEqual([entry['name'] for entry in direct],['nvr'])
+        self.assertEqual(self.integration.directory()['cameras'],direct)
+        self.processor.camera_profiles.direct_cameras.side_effect=OSError()
+        self.assertEqual(self.integration.directory()['cameras'],[])
+        self.processor.camera_profiles.direct_cameras.side_effect=None
+        self.assertEqual(self.integration.directory()['cameras'],direct)
+        self.processor.camera_profiles.direct_cameras.return_value=[]
+        self.assertEqual(self.integration.directory()['cameras'],[])
+        self.processor.camera_profiles.direct_cameras.return_value=['nvr']
+        self.assertNotEqual(self.integration.directory()['cameras'],direct)
+        self.processor.frigate.request.assert_not_called()
+        self.processor.frigate.base='https://frigate.internal:8971'
+        self.assertIn(front,self.integration.directory()['cameras'])
+
     def test_camera_disable_hides_directory_entry_without_rotating_identity(self):
         original = self.integration.directory()['cameras'][0]['id']
         self.processor.camera_enabled.return_value = False

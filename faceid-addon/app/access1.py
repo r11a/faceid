@@ -60,6 +60,8 @@ class Access1Integration:
         saved=json.loads(self.path.read_text(encoding='utf-8')) if self.path.is_file() else {}
         self.config={'instance_id':str(UUID(saved['instance_id'])) if saved.get('instance_id') else str(uuid4()),
                      'cameras':saved.get('cameras',{}) if saved.get('instance_id') else {}}
+        if saved.get('instance_id') and isinstance(saved.get('direct_cameras'),list):
+            self.config['direct_cameras']=saved['direct_cameras']
         atomic(self.path,self.config)
         with audit._connection() as con:
             con.execute('BEGIN IMMEDIATE')
@@ -180,6 +182,12 @@ class Access1Integration:
             if not path.exists():atomic(path,{'id':str(uuid4())})
             return str(UUID(json.loads(path.read_text(encoding='utf-8'))['id']))
 
+    def _direct_cameras(self):
+        profiles=getattr(self.processor,'camera_profiles',None)
+        try:names=profiles.direct_cameras(require_readable=True) if profiles is not None else None
+        except OSError:return None
+        return {name for name in names if isinstance(name,str) and name} if isinstance(names,(list,tuple)) else None
+
     def directory(self):
         configured=bool(self.processor.frigate.base.strip())
         cameras={}
@@ -190,11 +198,22 @@ class Access1Integration:
                 cameras=response.json().get('cameras')
                 if not isinstance(cameras,dict):raise ValueError('Camera catalogue unavailable')
             finally:response.close()
-        names=sorted(name for name in cameras if self.processor.camera_enabled(name))
+        frigate_names=set(cameras)
+        direct=self._direct_cameras()
+        visible=frigate_names | (direct or set())
+        names=sorted(name for name in visible if self.processor.camera_enabled(name))
         with self._lock,self.gallery.assignment_lock:
-            old=self.config['cameras'];updated={name:old.get(name) or str(uuid4()) for name in cameras}
-            # An unconfigured source is not evidence that saved cameras were deleted.
-            if configured and updated!=old:self.config['cameras']=updated;atomic(self.path,self.config)
+            old=self.config['cameras']
+            old_direct=set(self.config.get('direct_cameras',[]))
+            # Retain identifiers belonging to a source whose catalogue is unavailable.
+            retained=set() if configured else set(old) - old_direct
+            if direct is None:
+                retained.update(old_direct)
+            updated={name:old.get(name) or str(uuid4()) for name in visible | retained}
+            direct_names=sorted((old_direct if direct is None else direct) - frigate_names)
+            if updated!=old or direct_names!=sorted(old_direct):
+                self.config.update(cameras=updated,direct_cameras=direct_names)
+                atomic(self.path,self.config)
             people=[{'id':self.person_id(slug),'name':str(person['name'])[:200]}
                     for slug,person in self.gallery.persons().items()]
             return {'schema_version':'1.0','instance_id':self.config['instance_id'],

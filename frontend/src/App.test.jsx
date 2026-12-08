@@ -24,6 +24,7 @@ vi.mock("./pages/Management.jsx", async () => {
   } };
 });
 vi.mock("./pages/Setup.jsx", () => ({ SetupPage: "mock-setup" }));
+vi.mock("./pages/Resources.jsx", () => ({ ResourcesPage: "mock-resources", ResourceDial: "mock-resource-dial" }));
 vi.mock("./pages/Advanced.jsx", () => ({ AdvancedPage: "mock-advanced", CalibrationPage: "mock-calibration", LearningPage: "mock-learning", SettingsPage: "mock-settings" }));
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -66,7 +67,7 @@ describe("workspace navigation", () => {
     await mount(); await click(namedButton(nav("workspace-primary-nav"), "ניהול"));
     expect(location.hash).toBe("/management");
     const directory = nav("workspace-directory-items");
-    expect(directory.findAllByType("button")).toHaveLength(9);
+    expect(directory.findAllByType("button")).toHaveLength(10);
     expect(directory.findAllByProps({ className: "workspace-category-icon tone-orange" }).length).toBeGreaterThan(0);
     await click(namedButton(directory, "בקרת כניסה")); expectPage("access1");
   });
@@ -77,7 +78,7 @@ describe("workspace navigation", () => {
       ["פעילות", [["home", "מבט כללי"], ["review", "דורש טיפול"], ["events", "אירועים ותחקור"]]],
       ["אנשים", [["people", "אנשים"], ["faces", "גלריה וחיפוש"]]],
       ["מצלמות", [["live", "מצלמות"], ["intercom", "כניסה ואינטרקום"]]],
-      ["ניהול", [["setup", "אשף הגדרה"], ["health", "תקינות המערכת"], ["access1", "בקרת כניסה"], ["guests", "אורחים"], ["automations", "אוטומציות"], ["settings", "הגדרות"]]],
+      ["ניהול", [["setup", "אשף הגדרה"], ["health", "תקינות המערכת"], ["resources", "משאבים ואבחון"], ["access1", "בקרת כניסה"], ["guests", "אורחים"], ["automations", "אוטומציות"], ["settings", "הגדרות"]]],
     ];
     for (const [workspace, screens] of groups) {
       await click(namedButton(nav("workspace-primary-nav"), workspace));
@@ -91,6 +92,13 @@ describe("workspace navigation", () => {
       await click(namedButton(nav("workspace-subnav"), title)); expectPage(id);
     }
     expect(renderer.root.findAllByType("mock-alert-center")).toHaveLength(1);
+  });
+
+  it("shows the floating resources dial on the main page only", async () => {
+    await mount();
+    expect(renderer.root.findAllByType("mock-resource-dial")).toHaveLength(1);
+    await click(namedButton(nav("workspace-primary-nav"), "ניהול"));
+    expect(renderer.root.findAllByType("mock-resource-dial")).toHaveLength(0);
   });
 
   it.each([["#faces?person=alice", "faces"], ["#/faces?unknown_id=u1", "faces"], ["#/events/old-event", "events"], ["#/access1", "access1"]])("preserves legacy deep link %s", async (hash, page) => {
@@ -157,7 +165,7 @@ describe("screen search and theme", () => {
 
   it("searches every screen including experts and opens a matching result with Enter", async () => {
     await mount(); await click(renderer.root.findByProps({ className: "workspace-search-toggle" }));
-    expect(nav("workspace-search-results").findAllByType("button")).toHaveLength(18);
+    expect(nav("workspace-search-results").findAllByType("button")).toHaveLength(19);
     const input = renderer.root.findByType("input");
     await act(() => input.props.onChange({ target: { value: "Access1" } }));
     expect(nav("workspace-search-results").findAllByType("button")).toHaveLength(1);

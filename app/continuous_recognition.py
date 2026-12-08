@@ -15,6 +15,7 @@ from .engine import crop_face
 from .face_tracks import FaceTracker
 from .frigate_api import camera_frame_bytes
 from .quality import measure_face_quality
+from .resources import camera_tag as resource_camera_tag
 
 log = logging.getLogger("faceid.continuous")
 
@@ -196,6 +197,10 @@ class ContinuousRecognition:
                 self.reconciling = False
 
     def _run_camera(self, camera, profile):
+        with resource_camera_tag(camera):  # 6.9.8 Resources page
+            return self._run_camera_tagged(camera, profile)
+
+    def _run_camera_tagged(self, camera, profile):
         try:
             self.sample_camera(camera, profile)
         except Exception:

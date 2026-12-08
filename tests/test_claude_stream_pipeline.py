@@ -109,7 +109,7 @@ class GpuFallbackTests(unittest.TestCase):
         cpu.assert_not_called()
 
     def test_repeated_gpu_failures_fall_back_to_cpu_for_a_while(self):
-        failed = SimpleNamespace(frames=0, checksum_option=True)
+        failed = SimpleNamespace(device=live_frames.VAAPI_DEVICE, frames=0, checksum_option=True)
         with patch.object(live_frames, 'VaapiCapture', SimpleNamespace):
             for _ in range(3):
                 live_frames._gpu_result(failed)
@@ -120,11 +120,23 @@ class GpuFallbackTests(unittest.TestCase):
         cpu.assert_called_once()
 
     def test_success_keeps_gpu_and_remembers_the_working_command(self):
-        ok = SimpleNamespace(frames=5, checksum_option=False)
+        ok = SimpleNamespace(device=live_frames.VAAPI_DEVICE, frames=5, checksum_option=False)
         with patch.object(live_frames, 'VaapiCapture', SimpleNamespace):
             live_frames._gpu_result(ok)
         self.assertEqual(live_frames._gpu['failures'], 0)
         self.assertIs(live_frames._gpu['checksum'], False)
+
+    def test_custom_factory_counts_only_hardware_failures(self):
+        for device in (None, live_frames.VAAPI_DEVICE):
+            reader = live_frames.LiveFrameReader("rtsp://fixture/front")
+            capture = VaapiCapture("rtsp://fixture/front", device=device,
+                                   popen=lambda *a, **k: FakeProcess(frames=0))
+            def factory(*args):
+                reader.stopped.set()
+                return capture
+            reader.capture_factory = factory
+            reader.run()
+            self.assertEqual(live_frames._gpu["failures"], int(device is not None))
 
     def test_cpu_decoder_is_used_when_gpu_decode_is_off(self):
         with patch.object(live_frames, 'GPU_DECODE', False), \

@@ -192,6 +192,20 @@ class AuditStore:
                 (event_id, camera, start_ts, now, now),
             )
 
+    def discard_event(self, event_id: str) -> bool:
+        """6.10.2: drop an event that never reached a face check (FaceID wake-up only).
+        Only a row still in 'processing' is removed; a finalized result is never touched."""
+        with self._lock, self._connection() as con:
+            removed = con.execute(
+                "DELETE FROM events WHERE event_id=? AND status='processing'", (event_id,)
+            ).rowcount
+            if removed:
+                con.execute("DELETE FROM observations WHERE event_id=?", (event_id,))
+                con.execute("DELETE FROM jobs WHERE event_id=?", (event_id,))
+        if removed:
+            self.evidence_path(event_id).unlink(missing_ok=True)
+        return bool(removed)
+
     def was_finalized(self, event_id: str) -> bool:
         with self._lock, self._connection() as con:
             row = con.execute(

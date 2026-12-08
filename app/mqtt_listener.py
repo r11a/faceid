@@ -38,9 +38,10 @@ from .recognition_capture import RecognitionCapture, emit as capture_emit, previ
 from .camera_profiles import profile_capture_fields
 
 from .timing import stage as timing_stage, frame_wait as timing_frame_wait
+from .resources import camera_tag as resource_camera_tag
 
 _AUDIT_WRITER_LOCK = threading.Lock()
-AUDIT_QUEUE_LIMIT = 200
+AUDIT_QUEUE_LIMIT = 200  # 6.9.5 port: bounded pending audit writes
 # Longest a recognized event's bookkeeping waits for its Access1 POST to start.
 ACCESS1_POST_GATE_SECONDS = 0.5
 
@@ -190,6 +191,8 @@ class EventProcessor:
         c.connect_async(m["host"], int(m.get("port", 1883)), keepalive=60)
         c.loop_start()
         self._check_frigate()
+        # 6.10.0: FaceID's own wake-up; it watches only cameras set to FaceID or shadow.
+        self.stream_observations.native.start()
         threading.Thread(target=self._worker, daemon=True, name="faceid-worker").start()
         threading.Thread(target=self._worker, args=("clip",), daemon=True, name="faceid-clip-worker").start()
         threading.Thread(target=self._finalizer, daemon=True, name="faceid-finalizer").start()
@@ -400,6 +403,9 @@ class EventProcessor:
                     return
                 record_mqtt(self, 'parsed', stream_after)
                 self._capture_incoming(stream_after, stream_payload.get('type'), getattr(msg,'retain',False))
+                native = getattr(self, 'native_detector_test', None)
+                if native is not None:  # 6.9.8 measurement reference only
+                    native.note_frigate_event(stream_after, stream_payload.get('type'), getattr(msg,'retain',False))
                 if self.stream_observations.configured(stream_after.get('camera')):
                     capture_emit(self, stream_after.get('id'), stream_after.get('camera'),
                                  'event_dispatch', reason='configured_stream_observer',
@@ -607,6 +613,12 @@ class EventProcessor:
 
     def _work_once(self, work_queue):
         item = work_queue.get()
+        state = self.events.get(item.get("eid"))
+        # 6.9.8: engine and liveness time of this job counts for its camera (Resources page).
+        with resource_camera_tag((state or {}).get("camera") or item.get("camera")):
+            return self._work_item(work_queue, item)
+
+    def _work_item(self, work_queue, item):
         eid = item["eid"]
         kind = item.get("kind", "snapshot")
         started = time.perf_counter()
@@ -1189,13 +1201,13 @@ class EventProcessor:
             run()
             return
         writer = self._audit_writer()
-        # Backpressure bounds retained crops and pending writes when storage is slow.
+        # 6.9.5 port: backpressure bounds retained crops and pending writes when storage is slow.
         self._audit_slots.acquire()
         try:
             future = writer.submit(run)
         except RuntimeError:
             self._audit_slots.release()
-            # Finish older writes before switching to synchronous writes at shutdown.
+            # Shutting down: finish older writes first, then write in place rather than lose the record.
             writer.shutdown(wait=True)
             run()
         else:
@@ -1205,8 +1217,12 @@ class EventProcessor:
         """Wait until every queued audit write has completed."""
         writer = self.__dict__.get("_audit_executor")
         if writer is not None:
+            # 6.9.5 port: older writes always complete before final evidence, also after the warning.
             from concurrent.futures import TimeoutError
-            barrier = writer.submit(lambda: None)
+            try:
+                barrier = writer.submit(lambda: None)
+            except RuntimeError:
+                return  # shut down: every queued write has already run
             try:
                 barrier.result(timeout=timeout)
             except TimeoutError:
@@ -1671,6 +1687,15 @@ class EventProcessor:
                     except queue.Full:
                         log.info("clip analysis waiting for retry or queue capacity for %s", eid)
                         continue
+                if st.get("native_event") and self._no_face_checked(st):
+                    # 6.10.2: a FaceID wake-up that ended before any face was checked leaves no
+                    # Activity entry and no picture (Frigate-woken events are unchanged).
+                    if self.audit:
+                        self._audit_flush()
+                        self.audit.discard_event(eid)
+                    log.info("event %s: FaceID wake-up ended before a face check; not recorded", eid)
+                    self.events.pop(eid, None)
+                    continue
                 final_status = None
                 final_person = None
                 final_score = 0.0
@@ -1683,7 +1708,7 @@ class EventProcessor:
                         if observation.get("person") == u.get("guess")
                     )
                     crop, emb, full = u["crop"], u["emb"], u.get("full")
-                    if self.hires_enroll and not st.get("continuous_sighting"):
+                    if self.hires_enroll and not st.get("continuous_sighting") and not st.get("native_event"):
                         # schärferes Gesicht aus der Aufnahme holen (bessere Referenz)
                         try:
                             hi = upgrade_face(self.engine, self.frigate, st["camera"],
@@ -1779,6 +1804,15 @@ class EventProcessor:
 
     # ---------- Publish ----------
 
+    @staticmethod
+    def _no_face_checked(st: dict) -> bool:
+        """True when no face sample reached identity or liveness in this event."""
+        decision = st.get("decision")
+        return not (st.get("done") or st.get("final_decision") is not None
+                    or st.get("best_person") is not None or st.get("best_unknown") is not None
+                    or getattr(decision, "observations", None) or st.get("liveness_history")
+                    or st.get("liveness") or st.get("liveness_blocked"))
+
     def _post_event(
         self, eid: str, st: dict, status: str, person: str | None,
         score: float, *, margin: float = 0.0, confirmations: int = 0,
@@ -1794,7 +1828,8 @@ class EventProcessor:
         st["post_processed"] = True
         self._publish_notification(eid, st, status, person, score, margin=margin, confirmations=confirmations)
         self._flush_face_samples(eid, st)
-        if self.set_sub_label and status == "recognized" and person and not st.get("continuous_sighting"):
+        if (self.set_sub_label and status == "recognized" and person and not st.get("continuous_sighting")
+                and not st.get("native_event")):   # 6.10.0: no Frigate event to label
             try:
                 self.frigate.set_sub_label(eid, person, score)
             except Exception:

@@ -90,6 +90,9 @@ class FrigateAPI:
         self._stream_config_until = 0.0
         self._main_streams = {}
         self._detect_sizes = {}
+        self._go2rtc_streams = frozenset()
+        # 6.9.8: camera -> go2rtc restream chosen in setup (e.g. the substream); empty = 6.9.4 choice.
+        self.restream_overrides = {}
         self._main_captures = threading.BoundedSemaphore(2)
         self._main_pending_lock = threading.Lock()
         self._main_pending = {}
@@ -288,6 +291,7 @@ class FrigateAPI:
                 response = None
                 self._main_streams = {}
                 self._detect_sizes = {}
+                self._go2rtc_streams = frozenset()
                 # Cache missing/unsupported config too, avoiding a request storm.
                 self._stream_config_until = time.monotonic() + 60
                 try:
@@ -296,6 +300,9 @@ class FrigateAPI:
                         return None
                     config = response.json()
                     streams = (config.get("go2rtc") or {}).get("streams") or {}
+                    self._go2rtc_streams = frozenset(
+                        value for value in streams if isinstance(value, str)
+                        and re.fullmatch(r"[A-Za-z0-9_.-]+", value) and value not in (".", ".."))
                     for name, settings in (config.get("cameras") or {}).items():
                         detect = settings.get("detect") or {}
                         width, height = detect.get("width"), detect.get("height")
@@ -316,6 +323,9 @@ class FrigateAPI:
                 finally:
                     if response is not None:
                         response.close()
+            override = self.restream_overrides.get(camera)
+            if override and override in self._go2rtc_streams:
+                return override
             return self._main_streams.get(camera)
 
     def detect_size(self, camera):
@@ -325,7 +335,16 @@ class FrigateAPI:
             return self._detect_sizes.get(camera)
 
     def _live_url(self, camera):
-        stream = self._main_stream(camera)
+        return self._restream_url(self._main_stream(camera))
+
+    def restream_url(self, alias):
+        """RTSP address of a known go2rtc restream (setup stream picker), else None."""
+        self._main_stream(None)
+        with self._stream_config_lock:
+            known = alias in self._go2rtc_streams
+        return self._restream_url(alias) if known else None
+
+    def _restream_url(self, stream):
         host = urlsplit(self.base).hostname
         if not stream or not host:
             return None
