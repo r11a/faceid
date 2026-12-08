@@ -40,6 +40,19 @@ def processor_fixture():
 
 
 class CaptureTests(unittest.TestCase):
+    def test_quality_gate_details_survive_export_without_private_fields(self):
+        self.start()
+        module.emit(self.processor,'e1','front','association_anchor_model',
+                    size_rejected_count=1, detection_rejected_count=0, score_rejected_count=0,
+                    minimum_face_px=48, largest_face_px=34, minimum_quality=.35,
+                    image_width=300, image_height=300, embedding=[1,2,3], person_name='PRIVATE')
+        row=self.capture.report('admin')['events'][0]['records'][0]
+        self.assertEqual(row['size_rejected_count'],1)
+        self.assertEqual(row['minimum_face_px'],48)
+        self.assertEqual(row['largest_face_px'],34)
+        self.assertNotIn('embedding',row)
+        self.assertNotIn('PRIVATE',json.dumps(row))
+
     def setUp(self):
         self.processor, self.profile = processor_fixture()
         self.capture = self.processor.recognition_capture

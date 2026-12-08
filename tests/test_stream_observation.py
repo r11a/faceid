@@ -317,15 +317,45 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(self.integration._queue.qsize(),1)
         self.integration.transport.call.assert_not_called()
 
-    def test_ambiguous_anchor_is_retried_then_fails(self):
-        # A crop without exactly one usable face is refetched (Frigate's crop
-        # improves as the person approaches), then the event gives up.
+    def test_ambiguous_anchor_waits_for_improvement_until_original_deadline(self):
         import app.stream_observation as observation
         s=self.trigger();self.engine.detect_faces=lambda _: [self.face(0),self.face(1)]
+        self.frigate.association_frame.side_effect=[np.full((100,100,3),n,np.uint8) for n in range(9)]
+        deadline=s['deadline']
         with patch.object(observation,'ANCHOR_REFRESH_INTERVAL',0):
-            for n in range(1,observation.ANCHOR_FACE_RETRIES+3):self.frame(n)
+            for n in range(1,10):
+                s['anchor_retry_at']=0
+                self.frame(n)
+        self.assertIn('event-1',self.m.sessions)
+        self.assertEqual(s['deadline'],deadline)
+        self.assertTrue(self.integration._queue.empty())
+        # A changed crop arrives later, with the same valid subject as the video.
+        self.frigate.association_frame.return_value=np.full((100,100,3),200,np.uint8)
+        self.frigate.association_frame.side_effect=None
+        self.engine.detect_faces=lambda image: [self.face(0 if image[0,0,0]==200 else int(image[0,0,0]))]
+        s['anchor_retry_at']=0
+        for n in (10,11,12):self.frame(n)
+        self.assertTrue(s['st']['done'])
+        self.assertEqual(self.integration._queue.qsize(),1)
+        self.assertEqual(s['deadline'],deadline)
+
+    def test_unchanged_rejected_crop_is_not_inferred_again_and_still_expires(self):
+        s=self.trigger()
+        anchor_calls=[]
+        def detect(image):
+            if image[0,0,0]==0:
+                anchor_calls.append(1)
+                return []
+            return [self.face(0)]
+        self.engine.detect_faces=detect
+        for n in range(1,12):
+            s['anchor_retry_at']=0
+            self.frame(n)
+        self.assertEqual(len(anchor_calls),1)
+        self.assertIn('event-1',self.m.sessions)
+        s['deadline']=time.monotonic()-1
+        self.m.tick()
         self.assertNotIn('event-1',self.m.sessions)
-        self.assertEqual(self.frigate.association_frame.call_count,observation.ANCHOR_FACE_RETRIES)
         self.assertTrue(self.integration._queue.empty())
 
     def test_reconnect_clears_evidence_and_keeps_deadline(self):

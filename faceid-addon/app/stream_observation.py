@@ -31,7 +31,8 @@ SOURCE = 'bounded_local_stream'
 ANCHOR_REFRESH_LIMIT = 3        # replacement crops fetched per event
 ANCHOR_REFRESH_INTERVAL = 0.75  # seconds between anchor fetches
 ANCHOR_MISS_LIMIT = 2           # consecutive unmatched frames before a refresh
-ANCHOR_FACE_RETRIES = 4         # crops without one usable face before giving up
+ANCHOR_FACE_RETRIES = 4         # rejected crops before slower retries, not event termination
+ANCHOR_FACE_BACKOFF = 2.0       # keep waiting within the original observation deadline
 ANCHOR_TRANSIENT_RETRIES = 8    # fetches while Frigate's event is not stored yet
 ANCHOR_TRANSIENT_INTERVAL = 0.3 # seconds; the MQTT event precedes the database row
 BOX_MAX_AGE = 2.0               # seconds between Frigate's person box and the stream frame
@@ -334,9 +335,7 @@ class StreamObservations:
             if refreshing:
                 if not self._refresh_due(session):return True
             else:
-                rejects = session.get('anchor_face_rejects', 0)
-                if (session['anchor_attempts'] - rejects >= ANCHOR_TRANSIENT_RETRIES
-                        or rejects >= ANCHOR_FACE_RETRIES):
+                if session.get('anchor_transient_failures', 0) >= ANCHOR_TRANSIENT_RETRIES:
                     self.finish(session,'association_anchor_unavailable');return False
                 if time.monotonic() < session.get('anchor_retry_at', 0):return False
             with self.lock:
@@ -389,17 +388,24 @@ class StreamObservations:
         if crop_received is None:
             self.finish(session, reason);return False
         if not crop_received:
-            if reason in TRANSIENT_ANCHOR and session['anchor_attempts'] < ANCHOR_TRANSIENT_RETRIES:
+            session['anchor_transient_failures'] = session.get('anchor_transient_failures', 0) + 1
+            if reason in TRANSIENT_ANCHOR and session['anchor_transient_failures'] < ANCHOR_TRANSIENT_RETRIES:
                 session['anchor_retry_at'] = time.monotonic() + ANCHOR_TRANSIENT_INTERVAL
                 self.note(session,'anchor_retry_scheduled',reason)
             else:
                 self.finish(session,reason)
             return False
         if self.valid(session):return False
+        session['anchor_transient_failures'] = 0
         if anchor is None:
-            # Frigate's event crop improves while the person approaches.
-            session['anchor_face_rejects'] = session.get('anchor_face_rejects', 0) + 1
-            session['anchor_retry_at'] = time.monotonic() + ANCHOR_REFRESH_INTERVAL
+            # An early poor crop must not permanently consume this event. The
+            # original deadline and all attribution/liveness gates still apply.
+            if reason != 'anchor_unchanged':
+                session['anchor_face_rejects'] = session.get('anchor_face_rejects', 0) + 1
+            delay = (ANCHOR_FACE_BACKOFF if reason == 'anchor_unchanged'
+                     or session.get('anchor_face_rejects', 0) >= ANCHOR_FACE_RETRIES
+                     else ANCHOR_REFRESH_INTERVAL)
+            session['anchor_retry_at'] = time.monotonic() + delay
             self.note(session,'anchor_rejected',reason);return False
         strong, rank = anchor_grade(details)
         self._set_anchor(session, anchor, strong, rank)
@@ -435,9 +441,8 @@ class StreamObservations:
         if image is None:
             return None, reason, False
         digest = hashlib.sha256(np.ascontiguousarray(image)).hexdigest()
-        if refresh and digest == session.get('anchor_digest'):
+        if digest == session.get('anchor_digest'):
             return None, 'anchor_unchanged', True
-        session['anchor_digest'] = digest
         self.retain_preview(session, image, 'anchor', force=refresh)
         capture_preview(self.processor, eid, camera, image, 'anchor')
         diagnostics = {}
@@ -445,6 +450,8 @@ class StreamObservations:
         anchor, reason = single_anchor(self.processor.engine, image, session['profile'],
             min_face_px=self.processor.min_face_px, min_quality=self.processor.min_face_quality,
             diagnostics=diagnostics)
+        # Cache only a completed inference; an exception must remain retryable.
+        session['anchor_digest'] = digest
         session['anchor_details'] = diagnostics
         strong, rank = anchor_grade(diagnostics)
         capture_emit(self.processor, eid, camera, 'association_anchor_model',

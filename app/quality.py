@@ -33,6 +33,7 @@ def measure_face_quality(
     *,
     min_face_px: int = 48,
     min_quality: float = 0.35,
+    diagnostics: dict | None = None,
 ) -> FaceQuality:
     x1, y1, x2, y2 = [int(v) for v in face.bbox]
     h, w = bgr.shape[:2]
@@ -40,6 +41,8 @@ def measure_face_quality(
     crop = bgr[y1:y2, x1:x2]
     face_px = min(max(0, x2 - x1), max(0, y2 - y1))
     if crop.size == 0:
+        if diagnostics is not None:
+            diagnostics.update(size_rejected=True, detection_rejected=False, score_rejected=False)
         return FaceQuality(0.0, face_px, 0.0, 0.0, 0.0, 0.0, 0.0, False)
 
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
@@ -76,7 +79,11 @@ def measure_face_quality(
         + 0.16 * frontal
         + 0.10 * size_score
     )
-    usable = face_px >= min_face_px and detection >= 0.55 and score >= min_quality
+    size_ok, detection_ok, score_ok = face_px >= min_face_px, detection >= 0.55, score >= min_quality
+    usable = size_ok and detection_ok and score_ok
+    if diagnostics is not None:
+        diagnostics.update(size_rejected=not size_ok, detection_rejected=not detection_ok,
+                           score_rejected=not score_ok)
     return FaceQuality(
         round(score, 4), face_px, round(detection, 4), round(sharpness, 4),
         round(illumination, 4), round(contrast, 4), round(frontal, 4), usable,

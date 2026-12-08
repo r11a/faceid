@@ -18,6 +18,25 @@ class BrokenDiagnostics(dict):
 
 
 class AssociationCaptureTests(unittest.TestCase):
+    def test_quality_rejection_reports_exact_gate_without_accepting_small_face(self):
+        image = np.full((100,100,3),128,np.uint8)
+        diagnostics = {}
+        selected = usable_faces(image,[face(box=(10,10,30,30))],{},
+                                min_face_px=48,min_quality=.35,diagnostics=diagnostics)
+        self.assertEqual(selected,[])
+        self.assertEqual(diagnostics['size_rejected_count'],1)
+        self.assertEqual(diagnostics['minimum_face_px'],48)
+        self.assertEqual(diagnostics['largest_face_px'],20)
+        self.assertEqual(diagnostics['image_width'],100)
+
+    def test_rejection_counters_use_unrounded_detection_score(self):
+        image=np.full((100,100,3),128,np.uint8)
+        item=face();item.det_score=.54999
+        diagnostics={}
+        self.assertEqual(usable_faces(image,[item],{},min_face_px=24,min_quality=0,
+                                     diagnostics=diagnostics),[])
+        self.assertEqual(diagnostics['detection_rejected_count'],1)
+
     def test_optional_assignment_details_preserve_matches_and_ambiguity(self):
         scenarios = [
             ([[1, 0, 0]], [face()], [0]),
@@ -71,7 +90,8 @@ class AssociationCaptureTests(unittest.TestCase):
             selected = usable_faces(image, faces, profile, min_face_px=24, min_quality=.35,
                                     diagnostics=diagnostics)
         self.assertIs(selected[0][0], faces[1])
-        self.assertEqual(diagnostics, {'candidate_count': 2, 'usable_count': 1,
+        self.assertEqual({k:diagnostics[k] for k in ('candidate_count','usable_count',
+                         'roi_rejected_count','quality_rejected_count')}, {'candidate_count': 2, 'usable_count': 1,
                                      'roi_rejected_count': 1, 'quality_rejected_count': 0})
 
 

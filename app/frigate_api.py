@@ -203,7 +203,7 @@ class FrigateAPI:
             if before is None:
                 return None, reason
             response = self.request('GET', path+'/snapshot.jpg',
-                params={'crop':1,'timestamp':0,'bbox':0,'quality':100},
+                params={'crop':1,'timestamp':0,'bbox':0,'quality':100,'height':0},
                 headers={'Cache-Control':'no-cache, no-store'},timeout=2.0)
             try:
                 if response.status_code == 404:

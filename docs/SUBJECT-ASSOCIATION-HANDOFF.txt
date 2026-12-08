@@ -1,3 +1,80 @@
+6.10.5 TESTING REVIEW — 2026-12-08
+
+Evidence: recognition-capture exports (2), (4), (5), (6), build 6.10.4.
+These contain scalar telemetry, not the input images or face vectors. They can
+locate a rejection but cannot prove that two images depict the same subject,
+validate numerical model parity on the NUC, or establish a before/after speedup.
+
+Observed failure map
+- MQTT and event dispatch succeed. The configured source is frigate_restream.
+- Axis (4): four unusable reference crops; live faces usable in 10/11 samples;
+  event permanently retired at 6.70s, before the 30s observation deadline.
+- Axis (5): first/third events retire at 6.81/8.64s after four crop rejections;
+  second event ends at 5.52s. There is no gallery-identity or Access1 submission.
+- Axis (2): reference eventually accepted at 8.64s; 16 live/reference cosine
+  comparisons span 0.053-0.327, below 0.65. No attribution succeeds.
+- DoorBell (6): valid reference at 1.39s (75px face); stream ready at 4.29s;
+  sole usable live candidate (159px) scores 0.597 against reference. Subsequent
+  24 candidate records have no faces. Event ends at 19.33s, no access attempt.
+- Detector compute averages about 372-394ms. Scheduler waiting averages
+  80-356ms between these recordings. Overall CPU is not saturated; lower CPU
+  usage does not imply absence of contention for the shared model/GPU.
+- Hardware backend is OpenVINO GPU.0, four CPU inference threads, no recorded
+  model failures. That proves selection/execution, not numerical accuracy.
+
+Code trace and verified fixes
+1. stream_observation.sighting creates a fixed 30s session and marks the event
+   handled. Previously _anchor terminated after four unusable crops; subsequent
+   MQTT updates could not restart it. Regression reproduces that failure, then
+   verifies recovery with a later good crop and three valid independent samples.
+   Retry now stays inside the original deadline, slows after repeated rejects,
+   and still stops at event end, profile/backend change or transport limits.
+2. _prepare_anchor_tagged previously skipped duplicate crops only during anchor
+   refresh, not initial acquisition. An identical rejected crop repeatedly used
+   the GPU. Completed initial inference is now deduplicated as well; unchanged
+   images wait for replacement, never become identity/liveness evidence.
+3. FrigateAPI.association_frame_result omitted height. Frigate snapshot APIs can
+   inherit camera resize defaults. It now explicitly requests height=0 (original
+   resolution). Source checked: Frigate API snapshot resolution settings and
+   TrackedObject.get_img_bytes resizing condition. The old captures cannot prove
+   a camera resize was configured; this fixes an input-resolution dependency.
+4. subject_association.usable_faces hid the failed quality gate. Capture now
+   reports input dimensions, effective pixel/quality thresholds and separate
+   size, detection and quality rejection counts. Counts come from unrounded
+   comparisons inside measure_face_quality, not rounded display values.
+5. Diagnostic HTML falsely stated Access1 was disabled. Corrected to distinguish
+   the manual test (never authorizes) from ordinary automatic recognition.
+
+Other reviewed paths
+- Anchor and live inputs both use BGR and the same InsightFace detector/embedder.
+- NativeSession preserves ONNX output names, copies outputs, requests f32, and
+  engine serialization/backend-generation guards remain in place. No concrete
+  model-output or channel-order bug was identified by code inspection.
+- mutual_assignments requires cosine >=0.65 and unique margins in both directions.
+  Anchor rejection occurs BEFORE gallery matching and liveness consensus.
+- _process_face requires distinct same-subject live evidence and identity policy.
+  Access1 enqueue/present revalidates stream proof, event state, expiry and camera
+  configuration. Offline integration tests exercise this path with fake transport.
+- No identity, association, liveness, freshness or access thresholds were lowered.
+- Cold stream acquisition and low cosine remain field-validation items. No
+  keep-open setting or strict-lag policy is changed by this patch.
+
+Testing acceptance
+Update the existing addon to 6.10.5 and confirm the version in a NEW capture.
+Use passive recording only, no manual benchmark concurrently. Test Axis and
+DoorBell separately; let each previous person event end before the next approach.
+Keep the face visible/front-facing long enough for several distinct samples.
+Check: exact quality rejection counters; original-resolution reference dimensions;
+late crop recovery; association_established; qualifying_sample; identity_result;
+recognition_complete; access1_post_response/access1_result. An unchanged-crop
+retry should not produce another association_anchor_model inference record.
+If cosine remains low with a good reference and frontal live face, compare the
+private input pair using the existing isolated CPU/GPU diagnostics. Do not lower
+0.65 from this evidence alone. No success or resource-improvement percentage is
+claimed until the new packaged build passes those site tests.
+
+Historical handoff follows (older snapshot-mode details are unchanged).
+
 FACEID SUBJECT ASSOCIATION HANDOFF
 Prepared 2026-11-06. Focus: automatic-access snapshot attribution and shared stream helpers.
 
