@@ -207,6 +207,18 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             result=await status(request(b'',method='GET'))
         self.assertEqual(result['build'],module.VERSION)
 
+    async def test_status_names_each_camera_saved_source_without_addresses(self):
+        # 6.10.1: the capture's expected source starts at the camera's saved source.
+        from unittest.mock import Mock
+        self.processor.camera_profiles=Mock()
+        self.processor.camera_profiles.all.return_value={'Enterance':{'observation_source':'frigate_restream'},
+            'nvr2':{'observation_source':'direct_rtsp','direct_rtsp_url':'rtsp://u:SECRET@10.0.0.160:554/x'},'old':{}}
+        status=next(r.endpoint for r in self.app.routes if r.path=='/api/acquisition-diagnostics' and 'GET' in r.methods)
+        with patch.object(module,'require_pairing_admin',new=AsyncMock(return_value='admin')):
+            result=await status(request(b'',method='GET'))
+        self.assertEqual(result['camera_sources'],{'Enterance':'frigate_restream','nvr2':'direct_rtsp','old':'snapshots'})
+        self.assertNotIn('SECRET',json.dumps(result))
+
     async def test_auto_discovery_is_cached_and_response_closed(self):
         from unittest.mock import Mock
         self.processor.cameras=set()

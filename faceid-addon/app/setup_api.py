@@ -6,6 +6,7 @@ import threading
 import requests
 from fastapi import Depends, HTTPException
 
+from .camera_profiles import MAX_NATIVE_CAMERAS, NATIVE_KEYS
 from . import live_frames
 from . import setup_wizard as setup
 from .access1_admin import require_setup_admin
@@ -45,14 +46,105 @@ def register(app, cfg, engine, gallery, processor, data_dir):
     def setup_discover():
         return setup.discover(cfg, getattr(processor, "frigate", None), engine, enabled)
 
-    @app.post("/api/setup/cameras/{camera}/probe", dependencies=admin)
-    def setup_probe(camera: str):
+    # 6.10.0: what wakes FaceID per camera, and FaceID-only cameras (direct RTSP, not in Frigate).
+    def profiles_store():
+        store = getattr(processor, "camera_profiles", None)
+        if store is None:
+            raise HTTPException(503, "Camera profiles unavailable")
+        return store
+
+    def native_source():
+        observer = getattr(processor, "stream_observations", None)
+        return getattr(observer, "native", None)
+
+    def native_sync():
+        native = native_source()
+        if native is not None and native.running.is_set():
+            native.sync()
+
+    def frigate_cameras():
+        config = processor.frigate.config() if getattr(processor, "frigate", None) else None
+        return set(((config or {}).get("cameras") or {}))
+
+    @app.get("/api/setup/native", dependencies=admin)
+    def native_status():
+        store = profiles_store()
+        native = native_source()
+        return {"max_cameras": MAX_NATIVE_CAMERAS, "direct_cameras": store.direct_cameras(),
+                "wakeup": {camera: {key: profile[key] for key in NATIVE_KEYS}
+                           for camera in sorted(store.all()) for profile in (store.get(camera),)},
+                "triggers": native.report() if native is not None else {},
+                "running": bool(native is not None and native.running.is_set())}
+
+    @app.post("/api/setup/native", dependencies=admin)
+    def native_add(body: dict):
+        name = str(body.get("name") or "").strip()
+        if name in frigate_cameras():
+            raise HTTPException(409, "a Frigate camera already has this name")
+        try:
+            profile = profiles_store().add_direct_camera(name, str(body.get("url") or ""))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        native_sync()
+        log.info("setup: %s added as a FaceID-only camera (FaceID wake-up, direct stream)", profile["camera"])
+        return {"camera": profile["camera"]}
+
+    @app.delete("/api/setup/native/{camera}", dependencies=admin)
+    def native_remove(camera: str):
+        try:
+            profiles_store().remove_direct_camera(camera)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        native_sync()
+        log.info("setup: FaceID-only camera %s removed", camera)
+        return {"removed": camera}
+
+    @app.post("/api/setup/cameras/{camera}/wakeup", dependencies=admin)
+    def native_wakeup(camera: str, body: dict):
         known_camera(camera)
-        result = setup.probe_stream(processor.frigate.live_url(camera))
+        try:
+            result = profiles_store().set_wakeup(camera, event_source=body.get("event_source"),
+                                                 native_shadow=body.get("native_shadow"),
+                                                 trigger_fps=body.get("trigger_fps"),
+                                                 rewake_seconds=body.get("rewake_seconds"))
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        native_sync()
+        log.info("setup: %s wake-up %s%s", camera, result["event_source"],
+                 " (shadow)" if result["native_shadow"] else "")
+        return {key: result[key] for key in ("camera", *NATIVE_KEYS)}
+
+    def refresh_streams(profiles):
+        if profiles is not None:
+            # Takes effect when each camera's stream reader is next opened.
+            live_frames.CAMERA_DECODE = profiles.decode_map()
+            if getattr(processor, "frigate", None) is not None:
+                processor.frigate.restream_overrides = profiles.restream_map()
+
+    @app.post("/api/setup/cameras/{camera}/probe", dependencies=admin)
+    def setup_probe(camera: str, body: dict | None = None):
+        known_camera(camera)
+        alias = (body or {}).get("alias")
+        if alias is None:
+            url = processor.frigate.live_url(camera)
+        else:
+            # 6.9.8 stream picker: only a restream listed for this camera may be probed.
+            config = processor.frigate.config() or {}
+            streams = ((config.get("go2rtc") or {}).get("streams")) or {}
+            choices = setup.stream_candidates(camera, (config.get("cameras") or {}).get(camera) or {}, streams)
+            if alias not in {item["alias"] for item in choices}:
+                raise HTTPException(400, "Unknown restream for this camera")
+            url = processor.frigate.restream_url(alias)
+        result = setup.probe_stream(url)
         if not result.get("ok"):
             # Manual fallback: the operator enters width / fps / codec instead.
             return {**result, "manual": True}
-        return {**result, "recommendation": setup.recommend(result)}
+        detect = (((processor.frigate.config() or {}).get("cameras") or {}).get(camera) or {}).get("detect") or {}
+        box = setup.box_mapping_ok(result["width"], result["height"], detect.get("width"), detect.get("height"))
+        return {**result, "recommendation": setup.recommend(result), "box_matching": box,
+                "detect": {"width": detect.get("width"), "height": detect.get("height")}}
 
     @app.post("/api/setup/recommend", dependencies=admin)
     def setup_recommend(body: dict):
@@ -69,9 +161,7 @@ def register(app, cfg, engine, gallery, processor, data_dir):
             result = setup.apply_setup(data_dir, profiles, body)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
-        if profiles is not None:
-            # Takes effect when each camera's stream reader is next opened.
-            live_frames.CAMERA_DECODE = profiles.decode_map()
+        refresh_streams(profiles)
         log.info("setup: applied %s", ", ".join(result["applied"]))
         return result
 
@@ -81,9 +171,7 @@ def register(app, cfg, engine, gallery, processor, data_dir):
             result = setup.rollback(data_dir)
         except LookupError as exc:
             raise HTTPException(409, str(exc)) from None
-        profiles = getattr(processor, "camera_profiles", None)
-        if profiles is not None:
-            live_frames.CAMERA_DECODE = profiles.decode_map()
+        refresh_streams(getattr(processor, "camera_profiles", None))
         log.warning("setup: rolled back %s", ", ".join(result["restored"]))
         return {**result, "restart_required": True}
 
@@ -140,8 +228,7 @@ def register(app, cfg, engine, gallery, processor, data_dir):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         if result["applied"]:
-            if profiles is not None:
-                live_frames.CAMERA_DECODE = profiles.decode_map()
+            refresh_streams(profiles)
             log.info("setup: site imported: %s", ", ".join(result["applied"]))
         return result
 

@@ -48,6 +48,9 @@ beforeEach(() => {
   Object.assign(resources, {
     "setup/status": resource(status), "setup/discover": resource(discovery), "setup/effective": resource(effective),
     "setup/walk-test": resource({ active: false, camera: null, results: [] }), health: resource({ persons: 4 }),
+    "setup/native": resource({ max_cameras: 2, direct_cameras: ["nvr_ch1"], running: true,
+      triggers: { nvr_ch1: { state: "no_face", detect_ms: 190 } },
+      wakeup: { Enterance: { event_source: "frigate", native_shadow: false, trigger_fps: 4 } } }),
   });
 });
 afterEach(async () => { if (renderer) await act(() => renderer.unmount()); renderer = null; });
@@ -76,6 +79,27 @@ describe("setup wizard", () => {
     expect(api).toHaveBeenCalledWith("cameras/Balcony/enabled", { method: "POST", body: JSON.stringify({ enabled: true }) });
   });
 
+  it("6.10.0: sets the wake-up per camera and adds a FaceID-only camera", async () => {
+    await mount();
+    await click("2. בחירת מצלמות");
+    expect(text(renderer.root)).toContain("FaceID בלבד (RTSP ישיר, לא ב־Frigate) · פעיל · אין פנים · 190 ms לפריים");
+    const delay = renderer.root.findByProps({ "aria-label": "המתנה אחרי זיהוי ב־nvr_ch1" });
+    expect(delay.props.value).toBe(0);
+    await act(async () => { await delay.props.onChange({ target: { value: "5" } }); });
+    expect(api).toHaveBeenCalledWith("setup/cameras/nvr_ch1/wakeup", expect.objectContaining({
+      body: JSON.stringify({ rewake_seconds: 5 }) }));
+    const select = renderer.root.findByProps({ "aria-label": "התעוררות ב־Enterance" });
+    await act(async () => { await select.props.onChange({ target: { value: "shadow" } }); });
+    expect(api).toHaveBeenCalledWith("setup/cameras/Enterance/wakeup", expect.objectContaining({
+      body: JSON.stringify({ event_source: "frigate", native_shadow: true }) }));
+    await act(async () => { renderer.root.findByProps({ "aria-label": "שם המצלמה" }).props.onChange({ target: { value: "door2" } }); });
+    await act(async () => { renderer.root.findByProps({ "aria-label": "כתובת RTSP" }).props.onChange({ target: { value: "rtsp://u:p@10.0.0.5:554/1" } }); });
+    await click("הוספה");
+    expect(api).toHaveBeenCalledWith("setup/native", expect.objectContaining({
+      body: JSON.stringify({ name: "door2", url: "rtsp://u:p@10.0.0.5:554/1" }) }));
+    expect(renderer.root.findAllByProps({ "aria-label": "התעוררות ב־Balcony" })).toHaveLength(0);   // off in FaceID
+  });
+
   it("probes, recommends and saves only after confirmation; validates the view", async () => {
     api.mockImplementation(path => Promise.resolve(path.endsWith("/probe")
       ? { ok: true, codec: "hevc", width: 2592, height: 1944, fps: 25,
@@ -93,11 +117,71 @@ describe("setup wizard", () => {
     expect(api.mock.calls.some(([path]) => path === "setup/cameras/Enterance/validate")).toBe(true);
   });
 
+  it("6.9.8: picks the substream, probes it and saves it with its decode", async () => {
+    resources["setup/discover"] = resource({ ...discovery, frigate: { ...discovery.frigate, cameras: [
+      { ...discovery.frigate.cameras[0], default_restream: "Enterance",
+        streams: [{ alias: "Enterance", label: "Main" }, { alias: "Enterance_sub", label: "Sub" }] }, discovery.frigate.cameras[1]] } });
+    api.mockImplementation(path => Promise.resolve(path.endsWith("/probe")
+      ? { ok: true, codec: "h264", width: 640, height: 360, fps: 15,
+          recommendation: { gpu_decode: true, decode_width: 0, decode_step: 2, delivered_fps: 7.5, notes: ["low_resolution"] } }
+      : { applied: ["camera_profiles.json"], restart_required: false }));
+    await mount();
+    await click("3. בדיקת תמונה");
+    const select = renderer.root.findByProps({ "aria-label": "בחירת זרם" });
+    await act(async () => { select.props.onChange({ target: { value: "Enterance_sub" } }); });
+    await click("בדיקת הזרם");
+    expect(api.mock.calls.find(([path]) => path.endsWith("/probe"))[1].body).toBe(JSON.stringify({ alias: "Enterance_sub" }));
+    await click("שמור המלצה");
+    expect(JSON.parse(api.mock.calls.find(([path]) => path === "setup/apply")[1].body)).toEqual({
+      cameras: { Enterance: { gpu_decode: true, decode_width: 0, decode_step: 2 } }, streams: { Enterance: "Enterance_sub" } });
+    expect(text(renderer.root)).toContain("הזרם הוחלף");
+    // 6.9.9: the reload after saving (now on the substream) keeps the "approve again" message.
+    resources["setup/discover"] = resource({ ...resources["setup/discover"].data, frigate: { ...resources["setup/discover"].data.frigate,
+      cameras: [{ ...resources["setup/discover"].data.frigate.cameras[0], restream: "Enterance_sub" }, discovery.frigate.cameras[1]] } });
+    await act(() => { renderer.update(<SetupPage navigate={vi.fn()} />); });
+    expect(text(renderer.root)).toContain("הזרם הוחלף");
+  });
+
+  it("6.9.9: warns when the stream shape differs from Frigate's detect size and offers full width", async () => {
+    api.mockImplementation(path => Promise.resolve(path.endsWith("/probe")
+      ? { ok: true, codec: "hevc", width: 2592, height: 1944, fps: 25, box_matching: false, detect: { width: 1280, height: 720 },
+          recommendation: { gpu_decode: true, decode_width: 1920, decode_step: 3, delivered_fps: 8.3, notes: [] } }
+      : { applied: ["camera_profiles.json"], restart_required: false }));
+    await mount();
+    await click("3. בדיקת תמונה");
+    await click("בדיקת הזרם");
+    expect(text(renderer.root)).toContain("צורת הזרם (2592×1944) שונה מגודל הזיהוי של Frigate (1280×720)");
+    const full = renderer.root.findAll(node => node.type === "input" && node.props.type === "checkbox")[0];
+    await act(async () => { full.props.onChange({ target: { checked: true } }); });
+    expect(text(renderer.root)).toContain("רוחב מקורי");
+    await click("שמור המלצה");
+    expect(JSON.parse(api.mock.calls.find(([path]) => path === "setup/apply")[1].body))
+      .toEqual({ cameras: { Enterance: { gpu_decode: true, decode_width: 0, decode_step: 3 } } });
+  });
+
   it("shows the live picture with face measurement for the chosen camera", async () => {
     await mount();
     await click("3. בדיקת תמונה");
     const frame = renderer.root.findByType("mock-live-frame");
     expect(frame.props).toEqual({ camera: "Enterance", controls: true });
+  });
+
+  it("6.10.1: shows FaceID-only cameras on step 3 without an approval, and as ready on the review", async () => {
+    await mount();
+    await click("3. בדיקת תמונה");
+    expect(renderer.root.findAllByType("option").map(text)).toEqual(["Enterance", "nvr_ch1"]);
+    const select = renderer.root.findAllByType("select")[0];
+    await act(async () => { select.props.onChange({ target: { value: "nvr_ch1" } }); });
+    expect(renderer.root.findByType("mock-live-frame").props).toEqual({ camera: "nvr_ch1", controls: true });
+    expect(text(renderer.root)).toContain("אין צורך באישור");
+    expect(button("אשר מצלמה")).toBeUndefined();
+    expect(button("בדיקת הזרם")).toBeUndefined();
+    resources["setup/effective"] = resource({ ...effective, cameras: { ...effective.cameras,
+      nvr_ch1: { enabled: true, box_association: false, decode_source: "global", wakeup: { event_source: "native", native_shadow: false, trigger_fps: 4 },
+        decode: { gpu_decode: true, decode_width: 1920, decode_step: 3 } } } });
+    await click("6. סקירה ובדיקה");
+    expect(text(renderer.root)).toContain("FaceID מעיר: אין צורך באישור תמונה");
+    expect(text(renderer.root)).not.toContain("ממתינה לאישור תמונה");
   });
 
   it("keeps enrollment and Access1 pairing inside the wizard and remembers the step", async () => {

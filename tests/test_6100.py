@@ -1,0 +1,484 @@
+"""6.10.0 (from standalone S4): FaceID's own wake-up (native source), FaceID-only cameras, and the native path through
+the unchanged stream pipeline."""
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from app import event_sources, native_source
+from app.camera_profiles import CameraProfiles, native_settings
+from app.native_source import NativeSource, Watcher
+from app.vaapi_source import command
+import test_stream_observation as stream_tests
+
+URL = 'rtsp://admin:p%40ss@10.0.0.160:554/Streaming/Channels/101'
+
+
+def face(x1, y1, x2, y2):
+    return SimpleNamespace(bbox=np.array([x1, y1, x2, y2], np.float32))
+
+
+class Recorder:
+    """Stands in for NativeSource: records what a Watcher emits."""
+    def __init__(self):
+        self.sent = []
+        self.done = set()   # event ids the pipeline recognized
+
+    def clock(self):
+        return 0.0
+
+    def recognized(self, event_id):
+        return event_id in self.done
+
+    def emit(self, watcher, kind, *, box=None, start_time=None, event_id=None, reason=None, image=None):
+        self.sent.append({'kind': kind, 'id': event_id or watcher.active, 'box': box, 'reason': reason})
+        if image is not None:
+            self.sent[-1]['image'] = image
+
+
+def watcher(**profile):
+    source = Recorder()
+    return Watcher(source, 'door', URL, {'event_source': 'native', 'trigger_fps': 4.0,
+                                         'roi': [0.0, 0.0, 1.0, 1.0], 'min_face_px': 40, **profile}), source
+
+
+SHAPE = (1080, 1920, 3)
+ONE = [face(900, 400, 1000, 520)]
+
+
+class WakeRuleTest(unittest.TestCase):
+    def test_two_frames_with_one_face_open_one_sighting(self):
+        w, source = watcher()
+        w.frame(ONE, SHAPE, 0.0, 100.0)
+        self.assertEqual(source.sent, [])
+        w.frame(ONE, SHAPE, 0.25, 100.25)
+        self.assertEqual([s['kind'] for s in source.sent], ['new'])
+        box = source.sent[0]['box']
+        self.assertEqual(box['space'], 'stream')
+        self.assertEqual(box['box'], [850.0, 340.0, 1050.0, 580.0])   # widened by half on each side
+        self.assertTrue(source.sent[0]['id'].startswith('native-door-'))
+        w.frame(ONE, SHAPE, 0.5, 100.5)    # 0.25 s after the wake: too soon for a box refresh
+        w.frame(ONE, SHAPE, 1.0, 101.0)
+        self.assertEqual([s['kind'] for s in source.sent], ['new', 'update'])
+
+    def test_wake_carries_the_face_picture(self):
+        w, source = watcher()
+        image = np.zeros(SHAPE, np.uint8)
+        w.frame(ONE, SHAPE, 0.0, 100.0, image)
+        w.frame(ONE, SHAPE, 0.25, 100.25, image)
+        self.assertEqual(source.sent[0]['image'].shape, (240, 200, 3))   # the widened box
+
+    def test_checks_slow_down_without_gpu_and_during_an_event(self):
+        w, _ = watcher()
+        w.reader = SimpleNamespace(gpu_decoding=True)
+        self.assertEqual(w.rate(), 4.0)
+        w.reader.gpu_decoding = False
+        self.assertEqual(w.rate(), 2.0)
+        w.frame(ONE, SHAPE, 0.0, 100.0)
+        w.frame(ONE, SHAPE, 0.25, 100.25)
+        self.assertEqual(w.rate(), 1.0)
+        shadow, _ = watcher(event_source='frigate', native_shadow=True)
+        shadow.reader = SimpleNamespace(gpu_decoding=True)
+        shadow.frame(ONE, SHAPE, 0.0, 100.0)
+        shadow.frame(ONE, SHAPE, 0.25, 100.25)
+        self.assertEqual(shadow.rate(), 4.0)
+
+    def test_face_outside_door_area_or_too_small_does_not_wake(self):
+        w, source = watcher(roi=[0.0, 0.0, 0.3, 1.0])
+        for t in (0, .25, .5):
+            w.frame(ONE, SHAPE, t, t)
+        w2, source2 = watcher()
+        for t in (0, .25, .5):
+            w2.frame([face(900, 400, 930, 430)], SHAPE, t, t)   # 30 px < 40 px
+        self.assertEqual((source.sent, source2.sent), ([], []))
+
+    def test_second_face_ends_at_once_and_a_new_sighting_follows(self):
+        w, source = watcher()
+        w.frame(ONE, SHAPE, 0, 0); w.frame(ONE, SHAPE, .25, .25)
+        first = source.sent[0]['id']
+        w.frame(ONE + [face(100, 100, 200, 220)], SHAPE, .5, .5)
+        self.assertEqual(source.sent[-1], {'kind': 'end', 'id': first, 'box': None, 'reason': 'second_face'})
+        self.assertEqual(w.state, 'two_faces')
+        w.frame(ONE, SHAPE, .75, 1.75); w.frame(ONE, SHAPE, 1.0, 2.0)
+        self.assertEqual(source.sent[-1]['kind'], 'new')
+        self.assertNotEqual(source.sent[-1]['id'], first)
+
+    def test_ends_after_two_seconds_of_frames_without_a_face(self):
+        w, source = watcher()
+        w.frame(ONE, SHAPE, 0, 0); w.frame(ONE, SHAPE, .25, .25)
+        w.frame([], SHAPE, 1.5, 1.5)
+        self.assertEqual(source.sent[-1]['kind'], 'new')
+        w.frame([], SHAPE, 2.3, 2.3)
+        self.assertEqual((source.sent[-1]['kind'], source.sent[-1]['reason']), ('end', 'face_left'))
+
+    def test_frozen_stream_ends_the_sighting_at_once(self):
+        w, source = watcher()
+        w.frame(ONE, SHAPE, 0, 0); w.frame(ONE, SHAPE, .25, .25)
+        w.no_frame(.9)
+        self.assertEqual(source.sent[-1]['kind'], 'new')
+        w.no_frame(1.3)
+        self.assertEqual((source.sent[-1]['kind'], source.sent[-1]['reason'], w.state),
+                         ('end', 'stream_unavailable', 'unavailable'))
+
+    def test_no_new_wake_for_five_seconds_after_a_recognized_event(self):
+        # 6.10.2: looking away and back right after recognition opens no new event when configured.
+        w, source = watcher(rewake_seconds=5)
+        w.frame(ONE, SHAPE, 0, 0); w.frame(ONE, SHAPE, .25, .25)
+        first = source.sent[0]['id']
+        source.done.add(first)
+        w.frame([], SHAPE, 2.3, 2.3)                       # face left: event ends
+        for t in (2.5, 3.0, 4.0, 7.0):
+            w.frame(ONE, SHAPE, t, t)
+        self.assertEqual([s['kind'] for s in source.sent], ['new', 'end'])
+        w.frame(ONE, SHAPE, 7.4, 7.4)                      # 5 s after the end: wakes again
+        self.assertEqual(source.sent[-1]['kind'], 'new')
+        self.assertNotEqual(source.sent[-1]['id'], first)
+
+    def test_an_unrecognized_event_does_not_delay_the_next_wake(self):
+        w, source = watcher()
+        w.frame(ONE, SHAPE, 0, 0); w.frame(ONE, SHAPE, .25, .25)
+        w.frame([], SHAPE, 2.3, 2.3)
+        w.frame(ONE, SHAPE, 2.5, 2.5); w.frame(ONE, SHAPE, 2.75, 2.75)
+        self.assertEqual([s['kind'] for s in source.sent], ['new', 'end', 'new'])
+
+    def test_idle_rate_defaults_to_two_checks_per_second(self):
+        w, _ = watcher(trigger_fps=None)
+        w.reader = SimpleNamespace(gpu_decoding=True)
+        self.assertEqual(w.rate(), 2.0)
+
+    def test_shadow_only_reports_the_wake(self):
+        w, source = watcher(event_source='frigate', native_shadow=True)
+        self.assertTrue(w.shadow)
+        w.frame(ONE, SHAPE, 0, 0); w.frame(ONE, SHAPE, .25, 50.0)
+        w.frame([], SHAPE, 5, 55)
+        self.assertEqual([s['kind'] for s in source.sent], ['new'])
+        self.assertEqual(source.sent[0]['id'], 'native-door-50000')
+        self.assertEqual(w.report()['wakes'], 1)
+
+
+class ProfilesTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.profiles = CameraProfiles(self.root / 'camera_profiles.json')
+
+    def test_faceid_only_camera_keeps_its_address_private(self):
+        profile = self.profiles.add_direct_camera('nvr_ch1', URL)
+        self.assertEqual((profile['event_source'], profile['observation_source'], profile['trust_local_video_network'],
+                          profile['direct_rtsp_configured'], profile['native_shadow']),
+                         ('native', 'direct_rtsp', True, True, False))
+        self.assertNotIn('p%40ss', json.dumps(self.profiles.all()))
+        self.assertNotIn('p%40ss', json.dumps(self.profiles.get('nvr_ch1')))
+        self.assertEqual(self.profiles.observation_config('nvr_ch1')[1], URL)
+        self.assertEqual(self.profiles.direct_cameras(), ['nvr_ch1'])
+        with self.assertRaises(ValueError):
+            self.profiles.add_direct_camera('bad', 'rtsp://user:pw@8.8.8.8/x')   # public address refused
+
+    def test_wakeup_choice_is_validated_and_survives_a_studio_save(self):
+        self.profiles.update('front', min_face_px=40, role='entry', observation_source='frigate_restream')
+        self.assertEqual(self.profiles.get('front')['event_source'], 'frigate')
+        self.profiles.set_wakeup('front', native_shadow=True, trigger_fps=2)
+        self.profiles.update('front', min_face_px=48, role='entry')
+        self.assertEqual((self.profiles.get('front')['native_shadow'], self.profiles.get('front')['trigger_fps']), (True, 2.0))
+        changed = self.profiles.set_wakeup('front', event_source='native')
+        self.assertEqual((changed['event_source'], changed['native_shadow']), ('native', False))
+        for bad in ({'event_source': 'motion'}, {'trigger_fps': 20}, {'native_shadow': 'yes'}):
+            with self.assertRaises(ValueError):
+                self.profiles.set_wakeup('front', **bad)
+        with self.assertRaises(LookupError):
+            self.profiles.set_wakeup('nobody', event_source='native')
+        self.profiles.update('snap', min_face_px=40, role='entry')
+        with self.assertRaises(ValueError):
+            self.profiles.set_wakeup('snap', event_source='native')    # snapshots have no stream
+
+    def test_only_faceid_only_cameras_can_be_removed(self):
+        self.profiles.add_direct_camera('nvr_ch1', URL)
+        self.profiles.update('front', min_face_px=40, role='entry')
+        with self.assertRaises(LookupError):
+            self.profiles.remove_direct_camera('front')
+        with self.assertRaises(ValueError):
+            self.profiles.add_direct_camera('front', URL)
+        self.profiles.remove_direct_camera('nvr_ch1')
+        self.assertNotIn('nvr_ch1', self.profiles.all())
+
+    def test_settings_default_to_frigate(self):
+        self.assertEqual(native_settings({}), {'event_source': 'frigate', 'native_shadow': False, 'trigger_fps': 2.0,
+                                               'direct_camera': False, 'rewake_seconds': 0.0})   # 6.10.2: 2 checks per second idle
+        self.assertEqual(native_settings({'event_source': 'x', 'trigger_fps': 0, 'native_shadow': 1})['event_source'], 'frigate')
+    def test_back_to_frigate_leaves_the_file_as_before(self):
+        self.profiles.update('front', min_face_px=40, role='entry', observation_source='frigate_restream')
+        before = self.profiles.all()['front']
+        self.profiles.set_wakeup('front', native_shadow=True)
+        self.profiles.set_wakeup('front', event_source='native')
+        self.profiles.set_wakeup('front', event_source='frigate', native_shadow=False)
+        self.assertEqual(self.profiles.all()['front'], before)
+
+    def test_faceid_only_camera_survives_a_studio_save_and_stays_native(self):
+        self.profiles.add_direct_camera('nvr_ch1', URL)
+        self.profiles.update('nvr_ch1', min_face_px=48, role='entry')
+        profile = self.profiles.get('nvr_ch1')
+        self.assertEqual((profile['direct_camera'], profile['event_source']), (True, 'native'))
+        self.assertEqual(self.profiles.observation_config('nvr_ch1')[1], URL)
+        with self.assertRaises(ValueError):
+            self.profiles.set_wakeup('nvr_ch1', event_source='frigate')   # no Frigate events for it
+        with self.assertRaises(ValueError):
+            self.profiles.add_direct_camera('bad/name', URL)
+
+
+class SourceTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.profiles = CameraProfiles(Path(self.temp.name) / 'p.json')
+        self.processor = SimpleNamespace(camera_profiles=self.profiles,
+                                         frigate=SimpleNamespace(_live_url=lambda camera: f'rtsp://127.0.0.1:8554/{camera}'))
+        self.pool = SimpleNamespace(acquire_observation=Mock(return_value='reader'), release_observation=Mock())
+        self.source = NativeSource(Mock(), self.processor, pool=self.pool)
+
+    def test_watches_native_and_shadow_cameras_only(self):
+        self.profiles.add_direct_camera('nvr_ch1', URL)
+        self.profiles.update('front', min_face_px=40, role='entry', observation_source='frigate_restream',
+                             trust_local_video_network=True)
+        self.profiles.update('side', min_face_px=40, role='entry', observation_source='frigate_restream',
+                             trust_local_video_network=True)
+        self.profiles.set_wakeup('front', native_shadow=True)
+        self.profiles.set_enabled('side', False)
+        wanted = self.source.wanted()
+        self.assertEqual(sorted(wanted), ['front', 'nvr_ch1'])
+        self.assertEqual((wanted['nvr_ch1'][0], wanted['front'][0]), (URL, 'rtsp://127.0.0.1:8554/front'))
+        self.source.sync()
+        self.assertEqual((self.source.watchers['nvr_ch1'].shadow, self.source.watchers['front'].shadow), (False, True))
+        self.source.watchers['nvr_ch1'].reader = 'reader'
+        self.assertEqual(self.source.reader('nvr_ch1', URL), 'reader')
+        self.assertIsNone(self.source.reader('nvr_ch1', 'rtsp://10.0.0.160/other'))
+        self.assertIsNone(self.source.reader('front', 'rtsp://127.0.0.1:8554/front'))   # shadow: Frigate media
+        self.profiles.remove_direct_camera('nvr_ch1')
+        self.source.sync()
+        self.assertNotIn('nvr_ch1', self.source.watchers)
+        self.pool.release_observation.assert_called_with('nvr_ch1')
+
+    def test_at_most_two_cameras(self):
+        for n in range(2):
+            self.profiles.add_direct_camera(f'nvr_ch{n}', URL)
+        with self.assertRaises(ValueError):
+            self.profiles.add_direct_camera('nvr_ch2', URL)
+        self.assertEqual(len(self.source.wanted()), native_source.MAX_CAMERAS)
+
+
+class NativePipelineTest(unittest.TestCase):
+    """The stream observer's own fixture, with the camera woken by FaceID instead of Frigate."""
+    _base = stream_tests.StreamTests
+    setUp, face, frame = _base.setUp, _base.face, _base.frame
+
+    def native_sighting(self, eid='native-front-1', kind='new', **extra):
+        now = time.time()
+        sight = event_sources.sighting(source='native', event_id=eid, camera='front', kind=kind, start_time=now,
+                                       ended=kind == 'end',
+                                       box={'box': [0.0, 0.0, 100.0, 100.0], 'frame_time': now, 'space': 'stream'})
+        sight.update(extra)
+        self.m.sighting(sight)
+        return self.m.sessions.get(eid)
+
+    def use_native(self):
+        self.profiles.set_wakeup('front', event_source='native')
+        self.m.native.reader = Mock(return_value=self.reader)
+
+    def test_native_event_runs_the_normal_pipeline_on_the_native_reader(self):
+        self.use_native()
+        self.m.online = False   # no MQTT, no Frigate: native events do not depend on them
+        session = self.native_sighting()
+        self.assertEqual((session['source'], session['st'].get('native_event')), ('native', True))
+        self.m.native.reader.assert_called_once_with('front', 'rtsp://frigate:8554/front')
+        self.frigate.live_frames.acquire_observation.assert_not_called()
+        for n in (1, 2, 3):
+            self.frame(n)
+        self.assertTrue(session['st']['done'])
+        event = self.integration._queue.get_nowait()
+        self.assertEqual((event['camera'], event['evidence_source']), ('front', 'bounded_local_stream'))
+        self.assertEqual(session.get('anchor_attempts'), 0)   # no Frigate anchor fetch
+
+    def test_capture_names_the_faceid_box(self):
+        # 6.10.1: the capture calls a FaceID wake-up box faceid_box (label only, same matching).
+        self.use_native()
+        with patch('app.stream_observation.capture_emit') as emit:
+            session = self.native_sighting()
+            for n in (1, 2, 3):
+                self.frame(n)
+        rules = [call.kwargs.get('association_rule') for call in emit.call_args_list if call.args[3] == 'association_box']
+        self.assertTrue(rules)
+        self.assertEqual(set(rules), {'faceid_box'})
+        self.assertTrue(session['st']['done'])
+
+    def test_wake_picture_becomes_the_event_picture(self):
+        self.use_native()
+        self.p.audit = Mock()
+        self.p._audit_later = lambda write, *args: write(*args)
+        picture = np.zeros((40, 30, 3), np.uint8)
+        self.native_sighting(image=picture)
+        self.p.audit.save_evidence.assert_called_once_with('native-front-1', picture)
+
+    def test_two_faces_give_no_identity(self):
+        self.use_native()
+        session = self.native_sighting()
+        for n in (1, 2, 3):
+            self.frame(n, [self.face(n), self.face(n, bbox=[10, 10, 50, 50])])
+        self.assertFalse(session['st'].get('done'))
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_frigate_outage_keeps_native_sessions_and_end_carries_the_reason(self):
+        self.use_native()
+        self.native_sighting()
+        self.m.set_online(False)
+        self.assertIn('native-front-1', self.m.sessions)
+        self.native_sighting(kind='end', reason='second_face')
+        self.assertNotIn('native-front-1', self.m.sessions)
+        self.assertEqual(self.m.completed[-1]['reason'], 'second_face')
+        self.frigate.live_frames.release_observation.assert_not_called()   # the native source owns the reader
+
+    def test_frigate_event_on_a_native_camera_is_skipped(self):
+        self.use_native()
+        stream_tests.StreamTests.trigger(self)
+        self.assertNotIn('event-1', self.m.sessions)
+
+
+class SetupApiTest(unittest.TestCase):
+    def setUp(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from app import setup_api
+        from app.access1_admin import require_setup_admin
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.profiles = CameraProfiles(root / 'camera_profiles.json')
+        self.profiles.update('front', min_face_px=40, role='entry', observation_source='frigate_restream',
+                             trust_local_video_network=True)
+        running = SimpleNamespace(is_set=Mock(return_value=True))
+        native = SimpleNamespace(sync=Mock(), report=Mock(return_value={}), running=running)
+        frigate = SimpleNamespace(config=Mock(return_value={'cameras': {'front': {}, 'garage': {}}}))
+        processor = SimpleNamespace(frigate=frigate, camera_profiles=self.profiles,
+                                    stream_observations=SimpleNamespace(native=native))
+        self.native = native
+        app = FastAPI()
+        setup_api.register(app, {}, None, None, processor, root)
+        app.dependency_overrides[require_setup_admin] = lambda: 'a' * 32
+        self.client = TestClient(app)
+
+    def post(self, path, body):
+        return self.client.post(path, json=body, headers={'X-FaceID-Setup': '1'})
+
+    def test_faceid_only_camera_add_and_remove(self):
+        self.assertEqual(self.post('/api/setup/native', {'name': 'nvr_ch1', 'url': URL}).json(), {'camera': 'nvr_ch1'})
+        self.assertEqual(self.post('/api/setup/native', {'name': 'garage', 'url': URL}).status_code, 409)
+        self.assertEqual(self.post('/api/setup/native', {'name': 'x', 'url': 'rtsp://a:b@8.8.8.8/x'}).status_code, 400)
+        status = self.client.get('/api/setup/native').json()
+        self.assertEqual(status['direct_cameras'], ['nvr_ch1'])
+        self.assertEqual(status['wakeup']['front']['event_source'], 'frigate')
+        self.assertNotIn('p%40ss', json.dumps(status))
+        self.native.sync.assert_called()
+        self.assertEqual(self.client.delete('/api/setup/native/nvr_ch1', headers={'X-FaceID-Setup': '1'}).status_code, 200)
+        self.assertEqual(self.client.delete('/api/setup/native/front', headers={'X-FaceID-Setup': '1'}).status_code, 404)
+
+    def test_capacity_and_delay_through_setup_api(self):
+        for name in ('a', 'b'):
+            self.assertEqual(self.post('/api/setup/native', {'name': name, 'url': URL}).status_code, 200)
+        conflict = self.post('/api/setup/cameras/front/wakeup', {'event_source': 'frigate', 'native_shadow': True})
+        self.assertEqual(conflict.status_code, 400)
+        self.assertIn('2 cameras', conflict.json()['detail'])
+        self.assertEqual(self.post('/api/setup/cameras/b/wakeup', {'rewake_seconds': 5}).status_code, 200)
+        for invalid in (31, -1, True):
+            self.assertEqual(self.post('/api/setup/cameras/b/wakeup', {'rewake_seconds': invalid}).status_code, 400)
+        status = self.client.get('/api/setup/native').json()
+        self.assertEqual(status['max_cameras'], 2)
+        self.assertEqual(status['wakeup']['b']['rewake_seconds'], 5)
+        self.assertEqual(status['wakeup']['a']['rewake_seconds'], 0)
+
+    def test_wakeup_choice(self):
+        result = self.post('/api/setup/cameras/front/wakeup', {'native_shadow': True})
+        self.assertEqual(result.json(), {'camera': 'front', 'event_source': 'frigate', 'native_shadow': True,
+                                         'trigger_fps': 2.0, 'rewake_seconds': 0.0})
+        self.assertEqual(self.post('/api/setup/cameras/front/wakeup', {'event_source': 'x'}).status_code, 400)
+        self.assertEqual(self.post('/api/setup/cameras/none/wakeup', {'event_source': 'native'}).status_code, 404)
+
+
+class EffectiveConfigTest(unittest.TestCase):
+    def test_wakeup_appears_only_when_set(self):
+        from app.setup_wizard import effective_config
+        temp = tempfile.TemporaryDirectory(); self.addCleanup(temp.cleanup)
+        profiles = CameraProfiles(Path(temp.name) / 'p.json')
+        profiles.update('front', min_face_px=40, role='entry', observation_source='frigate_restream')
+        processor = SimpleNamespace(camera_profiles=profiles, cameras=set())
+        self.assertNotIn('wakeup', effective_config({}, processor)['cameras']['front'])
+        profiles.set_wakeup('front', native_shadow=True)
+        self.assertEqual(effective_config({}, processor)['cameras']['front']['wakeup'],
+                         {'event_source': 'frigate', 'native_shadow': True, 'trigger_fps': 2.0, 'rewake_seconds': 0.0})
+        profiles.set_wakeup('front', native_shadow=False)
+        self.assertNotIn('wakeup', effective_config({}, processor)['cameras']['front'])
+
+
+class ProcessorDecodeTest(unittest.TestCase):
+    def test_without_gpu_ffmpeg_thins_before_handing_frames_over(self):
+        args = command(URL, width=1920, step=3, device=None, checksum_option=False)
+        self.assertNotIn('-hwaccel', args)
+        self.assertEqual(args[args.index('-vf') + 1], 'framestep=3,scale=w=1920:h=-2,showinfo')
+        gpu = command(URL, width=1920, step=3, device='/dev/dri/renderD128')
+        self.assertIn('-hwaccel', gpu)
+        self.assertEqual(gpu[gpu.index('-vf') + 1],
+                         'scale_vaapi=w=1920:h=-2,hwdownload,format=nv12,framestep=3,showinfo=checksum=0')
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+class NativeActivityTest(unittest.TestCase):
+    """6.10.2: a FaceID wake-up with no face check leaves no Activity entry or picture."""
+
+    def setUp(self):
+        from app.audit import AuditStore
+        from app.mqtt_listener import EventProcessor
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.audit = AuditStore(Path(self.temp.name) / 'audit.db')
+        self.p = EventProcessor({'faceid': {}}, SimpleNamespace(faces=lambda image: []), None,
+                                SimpleNamespace(snapshot=lambda *a, **k: np.zeros((80, 80, 3), np.uint8)))
+        self.p.clip_analysis = False
+        self.p.audit = self.audit
+        self.posted = []
+        self.p._post_event = lambda eid, *a, **k: self.posted.append(eid)
+
+    def event(self, eid, **extra):
+        st = self.p._new_event_state(eid, 'nvr', end_time=1, clip_analyzed=True, **extra)
+        self.p.events[eid] = st
+        self.audit.save_evidence(eid, np.zeros((40, 30, 3), np.uint8))
+        return st
+
+    def statuses(self):
+        with self.audit._connection() as con:
+            return dict(con.execute('SELECT event_id, status FROM events').fetchall())
+
+    def test_native_wake_without_a_face_check_is_not_recorded(self):
+        self.event('native-nvr-1', native_event=True)
+        self.p._finalize_events()
+        self.assertEqual(self.statuses(), {})
+        self.assertFalse(self.audit.evidence_path('native-nvr-1').exists())
+        self.assertEqual(self.posted, [])
+        self.assertNotIn('native-nvr-1', self.p.events)
+
+    def test_checked_native_events_and_frigate_events_are_kept(self):
+        self.event('native-nvr-2', native_event=True, liveness_blocked=True)
+        self.event('native-nvr-3', native_event=True)['liveness_history'].append({'state': 'live'})
+        self.event('frigate-1')
+        self.p._finalize_events()
+        self.assertEqual(self.statuses(), {'native-nvr-2': 'liveness_unconfirmed', 'native-nvr-3': 'no_face',
+                                           'frigate-1': 'no_face'})
+        self.assertTrue(self.audit.evidence_path('native-nvr-2').exists())
+        self.assertEqual(sorted(self.posted), ['frigate-1', 'native-nvr-2', 'native-nvr-3'])
+
+    def test_discard_never_touches_a_finalized_event(self):
+        self.audit.start_event('native-nvr-4', 'nvr', 1.0)
+        self.audit.finalize('native-nvr-4', 'no_face', end_ts=2.0)
+        self.assertFalse(self.audit.discard_event('native-nvr-4'))
+        self.assertEqual(self.statuses(), {'native-nvr-4': 'no_face'})

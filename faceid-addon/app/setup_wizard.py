@@ -22,6 +22,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .camera_profiles import valid_alias
+
 log = logging.getLogger("faceid.setup")
 
 SCHEMA_VERSION = 1
@@ -364,10 +366,26 @@ def recommend(facts: dict, *, gpu=None) -> dict:
     return result
 
 
+def box_mapping_ok(width, height, detect_width, detect_height):
+    """6.9.9: same 5% rule as the stream path's Frigate box mapping; None when unknown.
+
+    A stream whose shape differs from Frigate's detect size cannot use Frigate's person box,
+    so faces are then tied to the event by the stored-face (anchor) match only."""
+    try:
+        sx, sy = width / detect_width, height / detect_height
+    except (TypeError, ZeroDivisionError):
+        return None
+    if min(sx, sy) <= 0:
+        return None
+    return abs(sx - sy) <= 0.05 * max(sx, sy)
+
+
 # ---------- Frigate discovery ----------
 
-def restream_alias(name, camera: dict, streams: dict):
-    """Same choice as FrigateAPI._main_stream: live alias, else the camera-named restream."""
+def restream_alias(name, camera: dict, streams: dict, override=None):
+    """Same choice as FrigateAPI._main_stream: the setup choice, else live alias, else the camera-named restream."""
+    if override and override in (streams or {}) and valid_alias(override):
+        return override
     configured = ((camera or {}).get("live") or {}).get("streams") or {}
     choices = list(configured.values()) if isinstance(configured, dict) else []
     if not choices:
@@ -376,7 +394,31 @@ def restream_alias(name, camera: dict, streams: dict):
                  and re.fullmatch(r"[A-Za-z0-9_.-]+", value) and value not in (".", "..")), None)
 
 
-def frigate_cameras(config: dict, enabled=lambda camera: True) -> list:
+def stream_candidates(name, camera: dict, streams: dict) -> list:
+    """6.9.8: go2rtc restreams of this camera the operator may pick (main, substream, ...).
+
+    Frigate's live streams first (with their labels), then the camera-named restream, then
+    restreams named after the camera (e.g. Entrance_sub)."""
+    streams = streams or {}
+    result, seen = [], set()
+
+    def add(alias, label):
+        if valid_alias(alias) and alias in streams and alias not in seen:
+            seen.add(alias)
+            result.append({"alias": alias, "label": str(label)[:64]})
+    configured = ((camera or {}).get("live") or {}).get("streams") or {}
+    if isinstance(configured, dict):
+        for label, alias in configured.items():
+            add(alias, label)
+    add(name, name)
+    prefix = str(name).lower()
+    for alias in sorted(value for value in streams if isinstance(value, str)):
+        if alias.lower().startswith(tuple(prefix + mark for mark in "_-.")):
+            add(alias, alias)
+    return result
+
+
+def frigate_cameras(config: dict, enabled=lambda camera: True, overrides=None) -> list:
     streams = ((config or {}).get("go2rtc") or {}).get("streams") or {}
     cameras = []
     for name, camera in sorted(((config or {}).get("cameras") or {}).items()):
@@ -384,7 +426,8 @@ def frigate_cameras(config: dict, enabled=lambda camera: True) -> list:
             continue
         detect = camera.get("detect") or {}
         track = ((camera.get("objects") or {}).get("track")) or []
-        alias = restream_alias(name, camera, streams)
+        default = restream_alias(name, camera, streams)
+        alias = restream_alias(name, camera, streams, (overrides or {}).get(name))
         warnings = []
         if not alias:
             warnings.append("no_restream")
@@ -394,7 +437,8 @@ def frigate_cameras(config: dict, enabled=lambda camera: True) -> list:
             warnings.append("snapshots_disabled")
         if "person" not in track:
             warnings.append("person_not_tracked")
-        cameras.append({"camera": name, "restream": alias,
+        cameras.append({"camera": name, "restream": alias, "default_restream": default,
+                        "streams": stream_candidates(name, camera, streams),
                         "detect": {key: detect.get(key) for key in ("width", "height", "fps")},
                         "used_by_faceid": bool(enabled(name)), "warnings": warnings})
     return cameras
@@ -414,7 +458,8 @@ def discover(cfg: dict, frigate, engine=None, enabled=lambda camera: True) -> di
                     "reachable": config is not None,
                     "topic_prefix": frigate_prefix,
                     "topic_prefix_matches": frigate_prefix in (None, expected_prefix),
-                    "cameras": frigate_cameras(config, enabled) if config else []},
+                    "cameras": frigate_cameras(config, enabled, getattr(frigate, "restream_overrides", None))
+                    if config else []},
         "manual_fallback": config is None,
     }
 
@@ -494,7 +539,8 @@ class GeometryMonitor:
         streams = ((config.get("go2rtc") or {}).get("streams")) or {}
         frigate_camera = (config.get("cameras") or {}).get(camera) or {}
         detect = frigate_camera.get("detect") or {}
-        alias = restream_alias(camera, frigate_camera, streams)
+        alias = restream_alias(camera, frigate_camera, streams,
+                               (getattr(self.frigate, "restream_overrides", None) or {}).get(camera))
         stored, direct, _ = self.profiles.observation_config(camera) if self.profiles else ({}, "", None)
         source = stored.get("observation_source", "snapshots")
         facts = {"source": source, "restream": alias,
@@ -678,7 +724,7 @@ class WalkTest:
 
 def apply_setup(data_dir: Path, profiles, body: dict) -> dict:
     """Validate everything first, then write all affected files as one operation."""
-    if not isinstance(body, dict) or set(body) - {"connection", "cameras", "settings"}:
+    if not isinstance(body, dict) or set(body) - {"connection", "cameras", "settings", "streams"}:
         raise ValueError("unknown setup section")
     writes, restart = {}, False
     lock = getattr(profiles, "_lock", None) or threading.RLock()
@@ -719,6 +765,24 @@ def apply_setup(data_dir: Path, profiles, body: dict) -> dict:
                             or decode_override(decode) is None:
                         raise ValueError(f"invalid stream decode for {camera}")
                     entry.update({key: decode[key] for key in DECODE_KEYS})
+                stored[camera] = entry
+            writes[PROFILES_FILE] = stored
+        streams = body.get("streams")
+        if streams is not None:
+            # 6.9.8: per-camera restream choice; None returns the camera to the 6.9.4 choice.
+            from .camera_profiles import RESTREAM_KEY
+            if not isinstance(streams, dict):
+                raise ValueError("invalid streams")
+            stored = writes.get(PROFILES_FILE) or _read_json(data_dir / PROFILES_FILE, {}) or {}
+            for camera, alias in streams.items():
+                if not isinstance(camera, str) or not camera.strip() or len(camera) > 128:
+                    raise ValueError("invalid camera name")
+                if alias is not None and not valid_alias(alias):
+                    raise ValueError(f"invalid restream for {camera}")
+                entry = dict(stored.get(camera) or {})
+                entry.pop(RESTREAM_KEY, None)
+                if alias is not None:
+                    entry[RESTREAM_KEY] = alias
                 stored[camera] = entry
             writes[PROFILES_FILE] = stored
         if not writes:
@@ -905,7 +969,7 @@ PROFILE_KEYS = ("enabled", "observation_source", "trust_local_video_network", "d
 def effective_config(cfg: dict, processor, engine=None, gallery=None) -> dict:
     """What FaceID is actually running with, without secrets (logged at startup)."""
     from . import live_frames
-    from .camera_profiles import DECODE_KEYS
+    from .camera_profiles import DECODE_KEYS, NATIVE_KEYS
     faceid = cfg.get("faceid") or {}
     profiles = getattr(processor, "camera_profiles", None)
     geometry = getattr(processor, "setup_geometry", None)
@@ -919,6 +983,11 @@ def effective_config(cfg: dict, processor, engine=None, gallery=None) -> dict:
         cameras[camera] = {**{key: profile.get(key) for key in PROFILE_KEYS},
                            "decode": dict(zip(DECODE_KEYS, decode or global_decode)),
                            "decode_source": "camera" if decode else "global",
+                           **({"restream": profile["restream_alias"]} if profile.get("restream_alias") else {}),
+                           **({"keep_open": True} if profile.get("keep_open") else {}),
+                           # 6.10.0: shown only when set, so a Frigate-woken site keeps an identical line.
+                           **({"wakeup": {key: profile.get(key) for key in NATIVE_KEYS}}
+                              if profile.get("event_source") == "native" or profile.get("native_shadow") else {}),
                            "box_association": bool(getattr(processor, "box_association", False)) and (
                                geometry.box_association_allowed(camera) if geometry else True)}
     persons = gallery.persons() if gallery is not None else {}
@@ -934,6 +1003,7 @@ def effective_config(cfg: dict, processor, engine=None, gallery=None) -> dict:
                    "native_device": getattr(engine, "native_device", None)},
         "reader": {"gpu_decode": live_frames.GPU_DECODE, "decode_width": live_frames.DECODE_WIDTH,
                    "decode_step": live_frames.DECODE_STEP,
+                   "lag_check": "strict" if live_frames.STRICT_LAG else "follow",
                    "warm_seconds": getattr(getattr(getattr(processor, "frigate", None), "live_frames", None),
                                            "observation_linger", None)},
         "box_association": bool(getattr(processor, "box_association", False)),

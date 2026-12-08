@@ -1,6 +1,7 @@
 """Persistent, per-camera operating profiles for the visual camera studio."""
 import json
 import hashlib
+import re
 import threading
 from pathlib import Path
 
@@ -10,6 +11,32 @@ MODES = {"standard", "intercom"}
 LIVENESS_MODES = {"off", "advisory", "required"}
 RECOGNITION_MODES = {"event", "presence", "continuous"}
 DECODE_KEYS = ("gpu_decode", "decode_width", "decode_step")
+RESTREAM_KEY = "restream_alias"
+KEEP_KEY = "keep_open"  # 6.9.9: keep this camera's video connected between events
+# 6.10.0 (standalone S4): what wakes FaceID for this camera, and FaceID's own trigger settings.
+EVENT_SOURCES = ("frigate", "native")
+MAX_NATIVE_CAMERAS = 2
+NATIVE_KEYS = ("event_source", "native_shadow", "trigger_fps", "rewake_seconds")
+DIRECT_KEY = "direct_camera"   # a FaceID-only camera (direct RTSP, not in Frigate)
+TRIGGER_FPS = 2.0   # 6.10.2: checks per second while idle (was 4)
+_ALIAS = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+
+
+def valid_alias(value) -> bool:
+    """A go2rtc restream name FaceID may connect to (no paths, no credentials)."""
+    return isinstance(value, str) and bool(_ALIAS.fullmatch(value)) and value not in (".", "..")
+
+
+def native_settings(stored):
+    """Validated wake-up fields; Frigate wake-up and no shadow unless stored."""
+    stored = stored if isinstance(stored, dict) else {}
+    source = stored.get("event_source")
+    fps = stored.get("trigger_fps")
+    return {"event_source": source if source in EVENT_SOURCES else "frigate",
+            "native_shadow": stored.get("native_shadow") is True,
+            "trigger_fps": float(fps) if type(fps) in (int, float) and 1 <= fps <= 8 else TRIGGER_FPS,
+            "rewake_seconds": _stored_seconds(stored.get("rewake_seconds"), 0., 0., 30.),
+            "direct_camera": stored.get(DIRECT_KEY) is True}
 
 
 def decode_override(stored):
@@ -112,6 +139,9 @@ class CameraProfiles:
             ),
             "roi": stored.get("roi") if isinstance(stored.get("roi"), list) else [0.0, 0.0, 1.0, 1.0],
             "decode": (dict(zip(DECODE_KEYS, decode)) if (decode := decode_override(stored)) else None),
+            "restream_alias": stored.get(RESTREAM_KEY) if valid_alias(stored.get(RESTREAM_KEY)) else None,
+            "keep_open": stored.get(KEEP_KEY) is True,
+            **native_settings(stored),
         }
 
     def update(
@@ -204,21 +234,134 @@ class CameraProfiles:
                 "liveness_mode": liveness_mode,
                 "roi": roi,
             }
-            # Setup-owned stream decode survives a camera studio save.
-            profiles[camera].update({key: stored[key] for key in DECODE_KEYS if key in stored})
-            temporary = self.path.with_suffix(".tmp")
-            temporary.write_text(
-                json.dumps(profiles, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            temporary.chmod(0o600)
-            temporary.replace(self.path)
+            # Setup-owned stream decode and wake-up survive a camera studio save.
+            profiles[camera].update({key: stored[key] for key in (*DECODE_KEYS, RESTREAM_KEY, KEEP_KEY, *NATIVE_KEYS, DIRECT_KEY)
+                                     if key in stored})
+            self._write(profiles)
         return self.get(camera)
+
+    def _write(self, profiles):
+        temporary = self.path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(profiles, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.chmod(0o600)
+        temporary.replace(self.path)
+
+    @staticmethod
+    def _admit_native(profiles, camera):
+        configured = {name for name, value in profiles.items() if isinstance(value, dict)
+                      and (value.get("event_source") == "native" or value.get("native_shadow") is True)}
+        if camera not in configured and len(configured) >= MAX_NATIVE_CAMERAS:
+            raise ValueError(f"Up to {MAX_NATIVE_CAMERAS} cameras can use native or shadow wake-up; release a slot first")
+
+    def set_wakeup(self, camera: str, *, event_source=None, native_shadow=None, trigger_fps=None, rewake_seconds=None) -> dict:
+        """6.10.0: what wakes FaceID for one camera (Frigate, or FaceID's own detector), and shadow."""
+        if event_source is not None and event_source not in EVENT_SOURCES:
+            raise ValueError("unknown wake-up source")
+        if rewake_seconds is not None and (type(rewake_seconds) not in (int, float) or not 0 <= rewake_seconds <= 30):
+            raise ValueError("re-wake delay must be between 0 and 30 seconds")
+        if native_shadow is not None and type(native_shadow) is not bool:
+            raise ValueError("shadow must be true or false")
+        if trigger_fps is not None and (type(trigger_fps) not in (int, float) or not 1 <= trigger_fps <= 8):
+            raise ValueError("trigger rate must be between 1 and 8 per second")
+        with self._lock:
+            profiles = self._read()
+            stored = profiles.get(camera)
+            if not isinstance(stored, dict):
+                raise LookupError("unknown camera")
+            wants_native = ((event_source or stored.get("event_source")) == "native"
+                            or (stored.get("native_shadow") if native_shadow is None else native_shadow))
+            if wants_native:
+                self._admit_native(profiles, camera)
+            if wants_native and stored.get("observation_source", "snapshots") == "snapshots":
+                raise ValueError("FaceID wake-up needs a stream source (Frigate restream or direct RTSP)")
+            if event_source == "frigate" and stored.get(DIRECT_KEY):
+                raise ValueError("a FaceID-only camera has no Frigate events")
+            changes = {"event_source": event_source, "native_shadow": native_shadow, "trigger_fps": trigger_fps,
+                       "rewake_seconds": rewake_seconds}
+            stored.update({key: value for key, value in changes.items() if value is not None})
+            if stored.get("event_source") == "native":
+                stored["native_shadow"] = False   # shadow only watches next to Frigate's wake-up
+            for key, default in (("event_source", "frigate"), ("native_shadow", False)):
+                if stored.get(key) == default:
+                    stored.pop(key)            # back to the default: the file is as before
+            self._write(profiles)
+        return self.get(camera)
+
+    def add_direct_camera(self, camera: str, url: str) -> dict:
+        """6.10.0: a camera or NVR channel used by FaceID only (not in Frigate): direct main
+        stream, FaceID's own wake-up. The address keeps its login and is never returned."""
+        from .acquisition_diagnostics import validate_direct
+        camera = str(camera).strip()
+        if not valid_alias(camera):
+            raise ValueError("camera name: letters, digits, '_', '-' or '.' only")
+        try:
+            url = validate_direct(url)
+        except ValueError:
+            raise ValueError("Invalid private camera RTSP address") from None
+        with self._lock:
+            profiles = self._read()
+            stored = profiles.get(camera) if isinstance(profiles.get(camera), dict) else {}
+            if stored and not stored.get(DIRECT_KEY):
+                raise ValueError("a camera with this name already exists")
+            self._admit_native(profiles, camera)
+            stored.update({"observation_source": "direct_rtsp", "direct_rtsp_url": url,
+                           "trust_local_video_network": True, "enabled": stored.get("enabled", True),
+                           "event_source": "native", DIRECT_KEY: True})
+            stored.pop("native_shadow", None)
+            profiles[camera] = stored
+            self._write(profiles)
+        return self.get(camera)
+
+    def remove_direct_camera(self, camera: str) -> None:
+        """Delete a FaceID-only camera and its stored address. Frigate cameras are never removed here."""
+        with self._lock:
+            profiles = self._read()
+            if not (profiles.get(camera) or {}).get(DIRECT_KEY):
+                raise LookupError("not a FaceID-only camera")
+            del profiles[camera]
+            self._write(profiles)
+
+    def direct_cameras(self, *, require_readable=False) -> list:
+        with self._lock:
+            profiles = self._read()
+            if require_readable and self._last_read_status['fallback_used']:
+                raise OSError('Camera profiles unavailable')
+            return sorted(name for name, value in profiles.items()
+                          if isinstance(value, dict) and value.get(DIRECT_KEY) is True)
 
     def decode_map(self):
         """Camera -> (gpu, width, step) for cameras with a valid per-camera decode."""
         with self._lock:
             return {name: decode for name, value in self._read().items()
                     if (decode := decode_override(value)) is not None}
+
+    def restream_map(self):
+        """6.9.8: camera -> go2rtc restream chosen in setup (cameras without a choice are absent)."""
+        with self._lock:
+            return {name: value[RESTREAM_KEY] for name, value in self._read().items()
+                    if isinstance(value, dict) and valid_alias(value.get(RESTREAM_KEY))}
+
+    def keep_open_cameras(self):
+        """6.9.9: cameras whose video stays connected between events."""
+        with self._lock:
+            return sorted(name for name, value in self._read().items()
+                          if isinstance(value, dict) and value.get(KEEP_KEY) is True)
+
+    def set_keep_open(self, camera: str, keep: bool) -> dict:
+        """6.9.9 keep-open switch; off removes the key, so the file is as before."""
+        camera = str(camera).strip()
+        if not camera or type(keep) is not bool:
+            raise ValueError("camera and a true/false value are required")
+        with self._lock:
+            profiles = self._read()
+            stored = profiles.get(camera)
+            entry = dict(stored) if isinstance(stored, dict) else {}
+            entry.pop(KEEP_KEY, None)
+            if keep:
+                entry[KEEP_KEY] = True
+            profiles[camera] = entry
+            self._write(profiles)
+        return self.get(camera)
 
     def observation_config(self, camera):
         """Internal only: never return this credential-bearing record from an API."""
@@ -238,10 +381,5 @@ class CameraProfiles:
             stored = profiles.get(camera)
             profiles[camera] = dict(stored) if isinstance(stored, dict) else {}
             profiles[camera]["enabled"] = bool(enabled)
-            temporary = self.path.with_suffix(".tmp")
-            temporary.write_text(
-                json.dumps(profiles, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            temporary.chmod(0o600)
-            temporary.replace(self.path)
+            self._write(profiles)
         return self.get(camera)

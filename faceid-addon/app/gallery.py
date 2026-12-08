@@ -185,13 +185,29 @@ class Gallery:
             out.append(fn)
         return out, changed
 
+    @staticmethod
+    def _most_isolated(emb: np.ndarray, k: int = 5, keep_last: bool = False) -> tuple[int, float]:
+        """Choose the least supported reference by mean similarity to its nearest neighbors."""
+        count = len(emb)
+        if count < 2:
+            raise ValueError("need at least two photos to pick one to set aside")
+        sims = emb @ emb.T
+        np.fill_diagonal(sims, -np.inf)
+        neighbors = max(1, min(k, count - 1))
+        support = np.partition(sims, -neighbors, axis=1)[:, -neighbors:].mean(axis=1)
+        drop = int(np.argmin(support[:-1] if keep_last else support))
+        # The trim log records similarity to all other references.
+        sims[drop, drop] = 0.0
+        return drop, float(sims[drop].sum() / (count - 1))
+
     def _trimmed_dir(self, slug: str) -> Path:
         d = self.persons_dir / slug / "_trimmed"
         d.mkdir(exist_ok=True)
         return d
 
-    def _trim_face(self, slug: str, fname: str, emb, mean_sim: float, reason: str = "over the per-person photo limit — most similar to your other photos", partner: str = ""):
+    def _trim_face(self, slug: str, fname: str, emb, mean_sim: float, reason: str = "over the per-person photo limit — least similar to your other photos", partner: str = ""):
         td = self._trimmed_dir(slug)
+        source = self._cache[slug].get("sources", {}).get(fname)
         src = self.persons_dir / slug / fname
         if src.exists():
             src.rename(td / fname)
@@ -202,6 +218,7 @@ class Gallery:
             log = []
         log.insert(0, {"file": fname, "ts": time.time(), "mean_sim": round(mean_sim, 3),
                        "reason": reason, "partner": partner,
+                       **({"source": source} if source else {}),
                        "embedding": [round(float(v), 6) for v in emb]})
         # Getrimmt-Ordner begrenzen: nur die neuesten trimmed_keep aufheben, Rest löschen
         keep = self.trimmed_keep if self.trimmed_keep and self.trimmed_keep > 0 else len(log)
@@ -266,6 +283,8 @@ class Gallery:
             (td / fname).rename(self.persons_dir / slug / fname)
             entry["emb"] = np.vstack([entry["emb"], np.array(rec["embedding"], dtype=np.float32)[None, :]])
             entry["files"].append(fname)
+            if rec.get("source"):
+                entry.setdefault("sources", {})[fname] = rec["source"]
             log = [e for e in log if e["file"] != fname]
             _atomic_write_json(log_f, log)
             self._persist(slug)
@@ -423,14 +442,8 @@ class Gallery:
                 entry.setdefault("sources", {})[fname] = {
                     k: v for k, v in source.items() if v is not None}
             if self.max_per_person and len(entry["files"]) > self.max_per_person:
-                # redundanteste Referenz aussortieren (höchste mittlere Ähnlichkeit zu den
-                # übrigen = Dublette). Nicht löschen, sondern nach _trimmed/ verschieben,
-                # damit der User in der UI sieht WAS ging und es zurückholen kann.
-                sims = entry["emb"] @ entry["emb"].T
-                np.fill_diagonal(sims, 0.0)
-                mean_sim = sims.mean(axis=1)
-                drop = int(np.argmax(mean_sim))
-                self._trim_face(slug, entry["files"][drop], entry["emb"][drop], float(mean_sim[drop]))
+                drop, mean_sim = self._most_isolated(entry["emb"], keep_last=True)
+                self._trim_face(slug, entry["files"][drop], entry["emb"][drop], mean_sim)
                 entry.get("sources", {}).pop(entry["files"][drop], None)
                 entry["files"].pop(drop)
                 entry["emb"] = np.delete(entry["emb"], drop, axis=0)
@@ -446,11 +459,9 @@ class Gallery:
         with self._lock:
             for slug, entry in self._cache.items():
                 while len(entry["files"]) > self.max_per_person:
-                    sims = entry["emb"] @ entry["emb"].T
-                    np.fill_diagonal(sims, 0.0)
-                    ms = sims.mean(axis=1)
-                    drop = int(np.argmax(ms))
-                    self._trim_face(slug, entry["files"][drop], entry["emb"][drop], float(ms[drop]))
+                    drop, mean_sim = self._most_isolated(entry["emb"])
+                    self._trim_face(slug, entry["files"][drop], entry["emb"][drop], mean_sim)
+                    entry.get("sources", {}).pop(entry["files"][drop], None)
                     entry["files"].pop(drop)
                     entry["emb"] = np.delete(entry["emb"], drop, axis=0)
                     total += 1

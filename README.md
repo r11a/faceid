@@ -1,14 +1,16 @@
-# FaceID 6.9.5
+# FaceID 6.10.3
 
-Includes native OpenVINO and VAAPI support, anchor refresh and guided setup.
-Fixes gradual stream backlog detection and bounds ordered audit writes.
-Update the existing FaceID add-on from the r11a/faceid repository in Home Assistant.
-Refresh the add-on store if the update has not appeared, then open FaceID and select Update.
-Create a Home Assistant add-on backup before updating.
+Update FaceID through the existing r11a/faceid Home Assistant add-on repository.
+Frigate remains the default trigger. In Setup, up to two cameras can use native face
+detection or compare native detections with Frigate in shadow mode. Direct RTSP
+cameras can be added independently. The per-camera pause after recognition defaults
+to zero. Set it above zero only if suppressing all arrivals during that interval
+is appropriate for the camera.
 
-Video timing now uses a strict connection baseline. Cameras with clock drift may
-reconnect. Slow storage applies backpressure to audit writes and final evidence
-waits for pending writes. Validate recognition and Access1 on the target hardware.
+The Resources page reports decoder and recognition activity per camera. Settings
+retains strict stream timing by default. Drift following can help when camera clocks
+drift, but can also accept delayed frames from a slow decoder. Saved changes apply
+when the stream reconnects.
 
 ## Earlier documentation
 

@@ -18,6 +18,7 @@ import cv2
 cv2.setLogLevel(0)
 from .preview_startup import frame_detail
 from .vaapi_source import VaapiCapture
+from .resources import name_os_thread
 
 # GPU decoding through the system FFmpeg (main.py enables it from the option).
 # Frames are scaled on the GPU to DECODE_WIDTH (same aspect); every DECODE_STEP-th
@@ -29,13 +30,17 @@ DECODE_STEP = 3
 # without an entry uses the global values above (the 6.8.7 behaviour).
 CAMERA_DECODE = {}
 INSTANT_READ_MS = 10  # a read this fast was already waiting in the decoder
+DRIFT_WINDOW = 10.0  # seconds of blocking reads over which stream clock drift is followed
+# 6.9.9 test toggle (Settings): True uses 6.9.5's strict lag check (fixed connection baseline,
+# no drift following). Read when each connection opens; False is exactly 6.9.4.
+STRICT_LAG = True
 VAAPI_DEVICE = '/dev/dri/renderD128'
 GPU_RETRY_SECONDS = 600
 _gpu = {'failures': 0, 'retry_at': 0.0, 'checksum': None, 'active_logged': False, 'stall_logged': 0.0}
 _gpu_lock = threading.Lock()
 
 
-def open_capture(url, decode=None):
+def open_capture(url, decode=None, *, software_factory=None):
     """GPU source when enabled and not recently failed; else the OpenCV CPU decoder."""
     gpu, width, step = (GPU_DECODE, DECODE_WIDTH, DECODE_STEP) if decode is None else decode
     with _gpu_lock:
@@ -48,6 +53,8 @@ def open_capture(url, decode=None):
                                 checksum_option=checksum)
         except OSError:
             _gpu_result(None)
+    if software_factory is not None:
+        return software_factory(url, width, step)
     return cv2.VideoCapture(url, cv2.CAP_FFMPEG, [
         cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 3000,
         cv2.CAP_PROP_READ_TIMEOUT_MSEC, 1000,
@@ -69,7 +76,7 @@ def _gpu_started(capture):
 
 def _gpu_result(capture):
     """Record whether a GPU source delivered frames; fall back after repeated failures."""
-    if capture is not None and not isinstance(capture, VaapiCapture):
+    if capture is not None and (not isinstance(capture, VaapiCapture) or not capture.device):
         return
     with _gpu_lock:
         if capture is not None and capture.frames:
@@ -97,7 +104,9 @@ def decoder_position_ms(capture):
 
 
 class LiveFrameReader:
-    def __init__(self, url, *, max_age=1.0, decode=None):
+    def __init__(self, url, *, max_age=1.0, decode=None, capture_factory=None):
+        # S4: a pool may open its streams its own way (native trigger, processor-only decode).
+        self.capture_factory = capture_factory
         self.url = url
         self.decode = decode
         self.max_age = max_age
@@ -131,8 +140,15 @@ class LiveFrameReader:
         self.read_wait_ms = None
         self.reads = self.instant_reads = 0
         self.min_offset = None
+        self.offset_window = deque()
         self.last_read_live = False
         self.drift_ms = None
+        self.strict_lag = STRICT_LAG
+
+    @property
+    def gpu_decoding(self):
+        with self.lock:
+            return bool(getattr(getattr(self, "_capture", None), "device", None))
 
     def note_read(self, wait):
         """Track decoder read blocking time (EWMA) and reads that returned at once."""
@@ -161,9 +177,24 @@ class LiveFrameReader:
         self.position_arrived = now
         offset = now - position
         self.min_offset = offset if self.min_offset is None else min(self.min_offset, offset)
-        # A blocking read includes decoder work and cannot prove the live edge.
-        # Keep the connection baseline fixed so gradual backlog cannot be hidden.
-        self.clock_offset = self.min_offset
+        # The stream clock may run slightly slow against ours (Entrance: ~12 ms/s),
+        # which looks like growing lag although no frame waits anywhere. Follow
+        # that drift only while every read in the window blocked for its frame
+        # (the decoder waits at the live edge, so nothing is queued); any read
+        # that returned at once keeps the strict connection-wide baseline.
+        if self.strict_lag:
+            # 6.9.5: a blocking read includes decoder work and cannot prove the live edge.
+            # Keep the connection baseline fixed so gradual backlog cannot be hidden.
+            self.clock_offset = self.min_offset
+        else:
+            window = self.offset_window
+            window.append((now, offset, self.last_read_live))
+            while window and now - window[0][0] > DRIFT_WINDOW:
+                window.popleft()
+            if all(live for _, _, live in window):
+                self.clock_offset = min(item[1] for item in window)
+            else:
+                self.clock_offset = self.min_offset if self.clock_offset is None else min(self.clock_offset, offset)
         self.drift_ms = round((self.clock_offset - self.min_offset) * 1000)
         self.lag_ms = round((offset - self.clock_offset) * 1000)
         valid=now-started>=.5 and offset-self.clock_offset<=.75
@@ -274,6 +305,8 @@ class LiveFrameReader:
                      round(elapsed * 1000), reopen['generation_after'])
 
     def run(self):
+        # 6.9.8: decode threads started here inherit this OS name (per-camera CPU on the Resources page).
+        self.os_thread_name = name_os_thread()
         delay = 1.0
         while not self.stopped.is_set():
             capture = None
@@ -285,7 +318,7 @@ class LiveFrameReader:
             end_reason = 'open_failed'
             try:
                 # Open/read deadlines prevent a dead camera pinning a reader.
-                capture = open_capture(self.url, self.decode)
+                capture = (self.capture_factory or open_capture)(self.url, self.decode)
                 with self.lock:
                     self._capture = capture
                 last_published = 0.0
@@ -294,7 +327,9 @@ class LiveFrameReader:
                 self.invalid_clock = False
                 self.timestamp_origin = None
                 self.lag_ms = self.drift_ms = self.min_offset = None
+                self.offset_window.clear()
                 self.last_read_live = False
+                self.strict_lag = STRICT_LAG
                 behind_since = started
                 first_usable = None
                 end_reason = 'stream_closed' if capture.isOpened() else 'open_failed'
@@ -308,7 +343,8 @@ class LiveFrameReader:
                     if frame.nbytes > 32_000_000:
                         end_reason = 'frame_too_large'
                         break
-                    if getattr(capture, 'frames', 0) == 1 and isinstance(capture, VaapiCapture):
+                    if (getattr(capture, 'frames', 0) == 1 and isinstance(capture, VaapiCapture)
+                            and capture.device):
                         _gpu_started(capture)
                     # Always drain the decoder; never let inference or JPEG work
                     # build a queue of old network frames.
@@ -366,8 +402,9 @@ class LiveFrameReader:
 
 
 class LiveFramePool:
-    def __init__(self, max_readers=16, observation_linger=0.0):
+    def __init__(self, max_readers=16, observation_linger=0.0, capture_factory=None):
         self.max_readers = max_readers
+        self.capture_factory = capture_factory
         # An ended observation keeps its reader decoding this long, so the next
         # event on that camera starts on a connected stream (no RTSP/keyframe wait).
         self.observation_linger = observation_linger
@@ -380,11 +417,12 @@ class LiveFramePool:
         self.regular_sources = {}
         self.calibration_sources = {}
         self.calibration_timer = None
+        self.kept_sources = {}  # 6.9.9 keep-open cameras: camera -> url
 
     def _unused(self, camera):
         return (camera in self.readers and camera not in self.observation_sources
                 and camera not in self.regular_sources and camera not in self.calibration_sources
-                and camera not in self.lingering)
+                and camera not in self.lingering and camera not in self.kept_sources)
 
     def _retire(self, camera):
         self.lingering.pop(camera, None)
@@ -405,7 +443,9 @@ class LiveFramePool:
             if len(self.readers) + len(self.retiring) >= self.max_readers:
                 return None
             # A changed per-camera decode applies when the reader is next created.
-            reader = LiveFrameReader(url, decode=CAMERA_DECODE.get(camera))
+            reader = (LiveFrameReader(url, decode=CAMERA_DECODE.get(camera)) if self.capture_factory is None
+                      else LiveFrameReader(url, decode=CAMERA_DECODE.get(camera),
+                                           capture_factory=self.capture_factory))
             self.readers[camera] = reader
             reader.start()
             return reader
@@ -423,6 +463,26 @@ class LiveFramePool:
             for camera, url in sources.items():
                 reader=self.ensure(camera, url)
                 if reader is not None:reader.encode_jpeg=True
+
+    def set_kept(self, sources):
+        """6.9.9: keep these cameras' readers connected; a dropped camera is released normally."""
+        with self.lock:
+            previous, self.kept_sources = self.kept_sources, {}
+            for camera, url in sources.items():
+                if camera in self.observation_sources and self.observation_sources[camera] != url:
+                    continue  # an event uses another source: keep it untouched
+                reader = self.readers.get(camera)
+                if (reader is not None and reader.url == url and reader.decode != CAMERA_DECODE.get(camera)
+                        and camera not in self.observation_sources and camera not in self.calibration_sources):
+                    self._retire(camera)  # a new per-camera decode applies when no event uses the reader
+                reader = self.ensure(camera, url)
+                if reader is not None:
+                    self.kept_sources[camera] = url
+                    self.lingering.pop(camera, None)
+                    reader.encode_jpeg = camera in self.regular_sources
+            for camera in previous:
+                if camera not in self.kept_sources and self._unused(camera):
+                    self._retire(camera)
 
     def acquire_observation(self, camera, url):
         with self.lock:
@@ -520,6 +580,7 @@ class LiveFramePool:
                              "regular_consumer":camera in self.regular_sources,
                              "observation_consumer":camera in self.observation_sources,
                              "calibration_consumer":camera in self.calibration_sources,
+                             "kept_open":camera in self.kept_sources,
                              "warm_until_s":round(max(0.0,self.lingering[camera]-time.monotonic()),1)
                                             if camera in self.lingering else None}
                     for camera, reader in self.readers.items()}
@@ -534,5 +595,6 @@ class LiveFramePool:
                 self.linger_timer = None
             self.calibration_sources.clear()
             self.observation_sources.clear()
+            self.kept_sources.clear()
             self.lingering.clear()
             self.sync({})

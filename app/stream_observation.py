@@ -19,11 +19,13 @@ import numpy as np
 import cv2
 
 from .frigate_api import fetch_anchor, TRANSIENT_ANCHOR
+from . import event_sources
 from .decision import DecisionAccumulator
 from .face_tracks import FaceTracker
 from .quality import measure_face_quality
 from .subject_association import anchor_grade, single_anchor, usable_faces, mutual_assignments
 from .recognition_capture import active as capture_active, emit as capture_emit, preview as capture_preview
+from .resources import camera_tag as resource_camera_tag
 
 SOURCE = 'bounded_local_stream'
 ANCHOR_REFRESH_LIMIT = 3        # replacement crops fetched per event
@@ -39,17 +41,7 @@ BOX_MARGIN = 0.15               # box growth per side for detect/stream timing d
 _NO_ANCHOR = np.zeros(1, np.float32)
 
 
-def _frigate_box(after):
-    """Validated person box (detect pixels) and its frame time from a Frigate event."""
-    try:
-        box = [float(value) for value in after.get('box')]
-        frame_time = float(after.get('frame_time'))
-    except (TypeError, ValueError):
-        return None
-    if (len(box) != 4 or not all(math.isfinite(v) for v in (*box, frame_time))
-            or box[2] <= box[0] or box[3] <= box[1]):
-        return None
-    return {'box': box, 'frame_time': frame_time}
+_frigate_box = event_sources.frigate_box   # S3: moved to event_sources unchanged
 
 
 def _face_fields(face, qualities):
@@ -70,6 +62,14 @@ def _face_fields(face, qualities):
 class StreamObservations:
     def __init__(self, processor):
         self.processor = processor
+        # S3: video and association inputs, and the sources that wake this observer.
+        self.media = event_sources.FrigateMedia(processor)
+        self.sources = {event_sources.FRIGATE: event_sources.FrigateMqttSource(self)}
+        # S4: FaceID's own wake-up; its cameras read video through the native source's reader.
+        from .native_source import NativeSource
+        self.native = NativeSource(self, processor)
+        self.sources[event_sources.NATIVE] = self.native
+        self.native_media = event_sources.NativeMedia(processor, self.native)
         self.lock = threading.RLock()
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='faceid-observe')
         self.sessions = {}
@@ -90,6 +90,13 @@ class StreamObservations:
                          'duplicate_images_skipped':0, 'preview_encodes':0,
                          'anchor_capacity_waits':0}
 
+
+    def media_for(self, camera):
+        """S4: native-woken cameras use the native source's reader; all others Frigate's media."""
+        profiles = self.processor.camera_profiles
+        profile = profiles.get(camera) if profiles else {}
+        return (self.native_media if event_sources.camera_source(profile) == event_sources.NATIVE
+                else self.media)
 
     def configured(self, camera):
         profiles = self.processor.camera_profiles
@@ -141,14 +148,16 @@ class StreamObservations:
             self.sessions.pop(session['eid'],None)
             camera=session['camera']
             if not any(s['camera']==camera for s in self.sessions.values()):
-                self.processor.frigate.live_frames.release_observation(camera)
+                self.media_for(camera).release(camera)
                 self.trackers.pop(camera,None)
                 self.next_start.pop(camera,None)
                 self.last_images.pop(camera,None)
                 self.preview_frames.pop(camera,None)
 
     def cancel_all(self, reason='transport_disconnected'):
-        with self.lock: sessions=list(self.sessions.values())
+        """MQTT or Frigate went away: end Frigate-woken sessions. Native sessions do not
+        depend on either; their source ends them when its own stream fails (S4)."""
+        with self.lock: sessions=[s for s in self.sessions.values() if s.get('source')!=event_sources.NATIVE]
         for session in sessions:self.finish(session,reason)
 
     def set_online(self, online):
@@ -156,8 +165,13 @@ class StreamObservations:
         if not self.online:self.cancel_all('transport_disconnected')
 
     def event(self, after, kind, retained=False):
-        camera,eid=after.get('camera'),after.get('id')
-        if not self.online:
+        """A Frigate event (the MQTT path and existing callers)."""
+        self.sources[event_sources.FRIGATE].deliver(after, kind, retained)
+
+    def sighting(self, sight):
+        """S3 entry point: one normalized trigger record from any event source."""
+        camera,eid,kind=sight['camera'],sight['id'],sight['kind']
+        if not self.online and sight['source']!=event_sources.NATIVE:
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='transport_disconnected');return
         if not isinstance(eid,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,200}',eid):
             capture_emit(self.processor,None,camera,'stream_route',result='skipped',reason='invalid_event_id');return
@@ -165,35 +179,40 @@ class StreamObservations:
         if session:
             if camera!=session['camera']:
                 capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='event_camera_changed');return
-            if kind=='end' or after.get('end_time'):self.finish(session,'event_ended')
+            if kind=='end' or sight['ended']:self.finish(session,sight.get('reason') or 'event_ended')
             else:
-                self._store_box(session, after)
+                self._store_box(session, sight)
                 capture_emit(self.processor,eid,camera,'stream_route',result='existing',reason='session_already_active')
             return
-        if retained or kind not in ('new','update') or after.get('end_time') or after.get('false_positive'):
-            reason=('retained_event' if retained else 'event_ended' if kind=='end' or after.get('end_time')
-                    else 'false_positive' if after.get('false_positive') else 'unsupported_event_type')
+        retained=sight['retained']
+        if retained or kind not in ('new','update') or sight['ended'] or sight['false_positive']:
+            reason=('retained_event' if retained else 'event_ended' if kind=='end' or sight['ended']
+                    else 'false_positive' if sight['false_positive'] else 'unsupported_event_type')
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason=reason)
             return
-        if after.get('label')!='person' or eid in self.seen or eid in self.processor._handled:
+        if sight['label']!='person' or eid in self.seen or eid in self.processor._handled:
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',
-                         reason='not_person_event' if after.get('label')!='person' else 'already_handled');return
+                         reason='not_person_event' if sight['label']!='person' else 'already_handled');return
         if not self.processor.camera_enabled(camera):
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='camera_disabled');return
         profile,direct,revision=self.processor.camera_profiles.observation_config(camera)
         if profile.get('observation_source','snapshots')=='snapshots':
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='snapshot_source_configured',source='snapshots');return
+        if event_sources.camera_source(profile)!=sight['source']:
+            capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='other_event_source',
+                         event_source=sight['source']);return
         with self.lock:
             if eid in self.sessions or eid in self.seen:
                 capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='already_handled');return
             self.seen.append(eid)
             self.processor._handled.append(eid)
             start=time.monotonic()
-            st=self.processor._new_event_state(eid,camera,start_time=after.get('start_time'),
+            st=self.processor._new_event_state(eid,camera,start_time=sight['start_time'],
                 stream_observation=True, clip_analyzed=True, mqtt_received_monotonic=time.perf_counter())
+            if sight['source']==event_sources.NATIVE:st['native_event']=True   # no Frigate event behind it
             st['stream_required']=max(3,self.processor.min_confirmations,
                                       getattr(getattr(self.processor,'liveness',None),'required_frames',3))
-            session={'eid':eid,'camera':camera,'profile':profile,'revision':revision,'started':start,
+            session={'eid':eid,'camera':camera,'source':sight['source'],'profile':profile,'revision':revision,'started':start,
                      'wall_started':time.time(),'deadline':start+30,'state':'observing','reason':'trigger_received',
                      'timeline':deque(maxlen=128),'st':st,'reader':None,'generation':None,'sequence':None,
                      'anchor':None,'anchor_attempts':0,'track':None,'hashes':set(),'token':uuid4().hex}
@@ -209,28 +228,38 @@ class StreamObservations:
             for neighbour in neighbours:
                 neighbour['early_allowed'] = False
                 neighbour.pop('early_candidate', None)
-            self._store_box(session, after)
+            self._store_box(session, sight)
             self.sessions[eid]=session
             self.processor.events[eid]=st
             capture_emit(self.processor,eid,camera,'stream_route',result='accepted',source=profile['observation_source'])
+        if sight.get('image') is not None:self._save_picture(eid,sight['image'])
         if not profile.get('trust_local_video_network'):
             self.finish(session,'local_network_trust_required');return
+        media=self.media_for(camera)
         try:
             if profile['observation_source']=='direct_rtsp':
                 from .acquisition_diagnostics import validate_direct
                 url=validate_direct(direct)
-            else:url=self.processor.frigate._live_url(camera)
+            else:url=media.live_url(camera)
             with self.lock:
                 if self.valid(session):return
-                reader=self.processor.frigate.live_frames.acquire_observation(camera,url) if url else None
+                reader=media.acquire(camera,url) if url else None
                 if self.valid(session):
                     if not any(s['camera']==camera for s in self.sessions.values()):
-                        self.processor.frigate.live_frames.release_observation(camera)
+                        media.release(camera)
                     return
                 session['reader']=reader
                 st['recognition_guard']=lambda:self.processing_valid(session)
         except Exception:reader=None
         if reader is None:self.finish(session,'reader_unavailable_capacity_or_source_conflict');return
+
+    def _save_picture(self, eid, image):
+        """S4: a native event's picture from its wake-up frame; recognition evidence replaces it later."""
+        audit=getattr(self.processor,'audit',None)
+        if audit is None:return
+        later=getattr(self.processor,'_audit_later',None)
+        if later:later(audit.save_evidence,eid,image)
+        else:audit.save_evidence(eid,image)
 
     def valid(self, session):
         with self.lock:
@@ -385,9 +414,16 @@ class StreamObservations:
         session['anchor_next_refresh']=time.monotonic()+ANCHOR_REFRESH_INTERVAL
 
     def _prepare_anchor(self, session, refresh=False):
+        # 6.9.8: engine time of this work counts for the camera (Resources page).
+        with resource_camera_tag(session.get('camera')):
+            return self._prepare_anchor_tagged(session, refresh)
+
+    def _prepare_anchor_tagged(self, session, refresh=False):
         eid, camera = session['eid'], session['camera']
+        media = self.media_for(camera)
         try:
-            image, reason = fetch_anchor(self.processor.frigate, eid, camera)
+            image, reason = (fetch_anchor(media.client, eid, camera) if media.anchors
+                             else (None, 'anchor_not_supported'))
         except Exception:
             image, reason = None, 'anchor_fetch_failed'
         if self.valid(session):
@@ -417,6 +453,10 @@ class StreamObservations:
         return anchor, reason, True
 
     def _work(self, camera):
+        with resource_camera_tag(camera):  # 6.9.8 Resources page
+            return self._work_tagged(camera)
+
+    def _work_tagged(self, camera):
         engine = getattr(self.processor, 'engine', None)
         generation = getattr(engine, 'backend_generation', 0)
         admitted = self.counters['frames_admitted']
@@ -434,8 +474,9 @@ class StreamObservations:
                 self.pending.discard(camera)
                 # A step that processed a frame chains straight into the next one
                 # while the event needs evidence; idle steps wait for the tick.
-                again = (self.counters['frames_admitted'] > admitted and self.online
+                again = (self.counters['frames_admitted'] > admitted
                          and any(s['camera'] == camera and not s['st'].get('done')
+                                 and (self.online or s.get('source') == event_sources.NATIVE)
                                  for s in self.sessions.values()))
                 if again:
                     self.pending.add(camera)
@@ -489,7 +530,8 @@ class StreamObservations:
                 self.reset(s,'stream_generation_changed');s['generation']=reader.generation
                 s['sequence']=None
                 if reconnect:self.trackers.pop(camera,None)
-            if not s['st'].get('done'):self._anchor(s)
+            # S4: native-woken events have no Frigate anchor; they bind by the wake-up box.
+            if not s['st'].get('done') and s.get('source')!=event_sources.NATIVE:self._anchor(s)
         sessions = [s for s in sessions if self.valid(s) is None]
         if not sessions:
             return
@@ -572,6 +614,9 @@ class StreamObservations:
             self.last_images[camera]=image
         for s in fresh:self.retain_preview(s,image,'live')
         if found is None:found=self.processor.engine.detect_faces(image)
+        # 6.9.9: a running native detector test records these detections (measurement only, never raises).
+        native_test=getattr(self.processor,'native_detector_test',None)
+        if native_test is not None:native_test.note_live_faces(camera,found,record)
         # Reject irrelevant faces before the expensive recognition embedding.
         diagnostics={} if capture_active(self.processor,camera) else None
         usable=usable_faces(image,found,sessions[0]['profile'],
@@ -584,7 +629,7 @@ class StreamObservations:
             return
         if len(sessions) == 1 and sessions[0]['anchor'] is None:
             s = sessions[0]
-            if (getattr(self.processor, 'box_association', False) and len(found) == 1 and len(usable) == 1
+            if (self._box_binding(s) and len(found) == 1 and len(usable) == 1
                     and self.valid(s) is None and reader.generation == record['generation']):
                 with self.lock:
                     lone = sum(x['camera'] == camera for x in self.sessions.values()) == 1
@@ -606,8 +651,14 @@ class StreamObservations:
             return
         self._associate(camera, sessions, fresh, reader, record, usable, found_count=len(found))
 
-    def _store_box(self, session, after):
-        box = _frigate_box(after)
+    def _box_binding(self, session):
+        """Box binding: Frigate events follow the `frigate_box_association` option; native
+        events have no anchor, so their wake-up box (same frames, lone face) is the only
+        binding and is always used (S4)."""
+        return getattr(self.processor, 'box_association', False) or session.get('source') == event_sources.NATIVE
+
+    def _store_box(self, session, sight):
+        box = sight.get('box')
         with self.lock:
             current = session.get('frigate_box')
             if box and (current is None or box['frame_time'] >= current['frame_time']):
@@ -621,7 +672,7 @@ class StreamObservations:
         sample needs its own fresh box check: a previously bound tracker key is never
         enough, because one person can replace another in the same spot.
         """
-        if not getattr(self.processor, 'box_association', False) or found_count != 1 or len(tracks) != 1:
+        if not self._box_binding(session) or found_count != 1 or len(tracks) != 1:
             return None
         with self.lock:
             if sum(s['camera'] == camera for s in self.sessions.values()) != 1:
@@ -633,11 +684,16 @@ class StreamObservations:
         """Face centre inside Frigate's fresh person box, mapped to the stream frame."""
         # 6.9.0: a camera whose source or geometry changed since it was validated
         # binds faces by a stored-face (anchor) match only until it is revalidated.
+        stream_box = bool(box) and box.get('space') == 'stream'
         geometry = getattr(self.processor, 'setup_geometry', None)
-        if geometry is not None and not geometry.box_association_allowed(camera):
+        # The geometry guard protects Frigate's detect-to-stream mapping; a stream box has none.
+        if not stream_box and geometry is not None and not geometry.box_association_allowed(camera):
             return False
-        detect_size = getattr(self.processor.frigate, 'detect_size', None)
-        size = detect_size(camera) if callable(detect_size) else None
+        if stream_box:
+            # A box from the stream frame itself (native source): no mapping needed.
+            size = record['image'].shape[1::-1]
+        else:
+            size = self.media_for(camera).detect_size(camera)
         if not box or not size:
             return False
         frame_wall = time.time() - (time.monotonic() - record['arrived'])
@@ -726,7 +782,9 @@ class StreamObservations:
             if rule=='frigate_box':
                 box=s.get('frigate_box') or {}
                 frame_wall=time.time()-(time.monotonic()-record['arrived'])
-                capture_emit(self.processor,s['eid'],camera,'association_box',association_rule=rule,
+                # 6.10.1 capture label only: a FaceID wake-up box is FaceID's own, not Frigate's.
+                capture_emit(self.processor,s['eid'],camera,'association_box',
+                             association_rule='faceid_box' if box.get('space')=='stream' else rule,
                              box_age_ms=(frame_wall-box.get('frame_time',frame_wall))*1000,
                              **_face_fields(tracks[col][1],qualities))
             track,face=tracks[col]

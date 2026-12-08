@@ -97,10 +97,79 @@ export function ConnectStep({ discovery, reload }) {
   </Panel>;
 }
 
+const TRIGGER_STATES = {
+  connecting: "מתחבר לזרם", no_face: "פעיל · אין פנים", face: "פעיל · פנים באזור הדלת", two_faces: "פעיל · יותר מאדם אחד",
+  unavailable: "אין תמונה מהזרם", capacity: "אין מקום לזרם נוסף (עד 2 מצלמות)", error: "תקלה: מנסה שוב",
+};
+const WAKEUPS = [["frigate", "Frigate מעיר"], ["native", "FaceID מעיר"], ["shadow", "Frigate מעיר + מדידת FaceID (צל)"]];
+
+// 6.10.0: what wakes FaceID on each camera, and cameras FaceID reads directly (not in Frigate).
+export function FaceIdCameras({ frigateCameras, reload }) {
+  const native = useResource("setup/native", { poll: 5000 });
+  const [busy, run] = useAction();
+  const [form, setForm] = useState({ name: "", url: "" });
+  if (!native.data) return null;
+  const { direct_cameras: direct, triggers, wakeup: wakeups = {} } = native.data;
+  const wakeup = (camera, value) => run(async () => {
+    await setupApi(`cameras/${encodeURIComponent(camera)}/wakeup`, value === "shadow"
+      ? { event_source: "frigate", native_shadow: true } : { event_source: value, native_shadow: false });
+    native.reload();
+  }, "ההתעוררות עודכנה");
+  const delayControl = camera => {
+    const seconds = wakeups[camera]?.rewake_seconds || 0;
+    const options = [...new Set([0, 1, 2, 5, 10, 15, 30, seconds])].sort((a, b) => a - b);
+    return <label>המתנה אחרי זיהוי
+      <select value={seconds} disabled={busy} aria-label={`המתנה אחרי זיהוי ב־${camera}`} onChange={event => {
+        const rewake_seconds = Number(event.target.value);
+        run(async () => {
+          await setupApi(`cameras/${encodeURIComponent(camera)}/wakeup`, { rewake_seconds });
+          native.reload();
+        }, "זמן ההמתנה עודכן");
+      }}>{options.map(value => <option key={value} value={value}>{value ? `${value} שניות` : "ללא המתנה"}</option>)}</select>
+    </label>;
+  };
+  const add = () => run(async () => {
+    await setupApi("native", { name: form.name.trim(), url: form.url.trim() });
+    setForm({ name: "", url: "" }); native.reload(); reload();
+  }, "המצלמה נוספה ל־FaceID");
+  const remove = camera => run(async () => {
+    await api(`setup/native/${encodeURIComponent(camera)}`, { method: "DELETE", headers: { "X-FaceID-Setup": "1" } });
+    native.reload(); reload();
+  }, "המצלמה הוסרה מ־FaceID");
+  const state = camera => triggers[camera] ? `${TRIGGER_STATES[triggers[camera].state] || triggers[camera].state}${triggers[camera].detect_ms ? ` · ${triggers[camera].detect_ms} ms לפריים` : ""}` : "לא פעיל";
+  const used = frigateCameras.filter(camera => camera.used_by_faceid && !direct.includes(camera.camera));
+  return <div className="verify-box"><h4>מה מעיר את FaceID</h4>
+    <small>FaceID מעיר: גלאי הפנים של FaceID מסתכל על הזרם כמה פעמים בשנייה ומתחיל זיהוי כשיש פנים אחדות באזור הדלת. צל: Frigate ממשיך להעיר, ו־FaceID רק רושם בהקלטת הזיהוי מתי היה מתעורר (להשוואה). דורש מקור זרם (Restream או RTSP ישיר) ואמון ברשת המקומית.</small>
+    <small>אפשר להגדיר עד {native.data.max_cameras} מצלמות במצבי FaceID וצל יחד. במצב FaceID הזרם נשאר פתוח. המתנה אחרי זיהוי חלה על כל מי שמגיע למצלמה, וברירת המחדל היא ללא המתנה.</small>
+    <div className="health-list">
+      {used.map(camera => {
+        const current = wakeups[camera.camera] || {};
+        const value = current.event_source === "native" ? "native" : current.native_shadow ? "shadow" : "frigate";
+        return <div className="setting-row" key={camera.camera}>
+          <div><b dir="ltr">{camera.camera}</b><span>Frigate מקליט{value !== "frigate" ? ` · ${state(camera.camera)}` : ""}</span></div>
+          <select value={value} disabled={busy} aria-label={`התעוררות ב־${camera.camera}`} onChange={event => wakeup(camera.camera, event.target.value)}>
+            {WAKEUPS.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select>
+          {value === "native" && delayControl(camera.camera)}</div>;
+      })}
+      {direct.map(camera => <div className="setting-row" key={camera}>
+        <div><b dir="ltr">{camera}</b><span>FaceID בלבד (RTSP ישיר, לא ב־Frigate) · {state(camera)}</span></div>
+        {delayControl(camera)}
+        <button className="button danger-ghost" disabled={busy} onClick={() => remove(camera)}>הסרה</button></div>)}
+    </div>
+    <h4>הוספת מצלמה ל־FaceID בלבד</h4>
+    <small>מצלמה או ערוץ NVR שאינם ב־Frigate: FaceID קורא את הזרם הראשי ומתעורר בעצמו. כתובת RTSP פרטית (פורט 554 או 8554). הכתובת נשמרת ב־FaceID ואינה מוצגת שוב.</small>
+    <div className="button-row">
+      <input dir="ltr" placeholder="שם המצלמה" aria-label="שם המצלמה" value={form.name} disabled={busy} onChange={event => setForm({ ...form, name: event.target.value })} />
+      <input dir="ltr" type="password" autoComplete="off" placeholder="rtsp://user:pass@192.168.1.20:554/..." aria-label="כתובת RTSP" value={form.url} disabled={busy} onChange={event => setForm({ ...form, url: event.target.value })} />
+      <button className="button primary" disabled={busy || !form.name.trim() || !form.url.trim()} onClick={add}>הוספה</button>
+    </div>
+  </div>;
+}
+
 export function CamerasStep({ discovery, reload }) {
   const [busy, run] = useAction();
   const cameras = discovery.frigate.cameras;
-  if (!cameras.length) return <Panel><p>לא נמצאו מצלמות ב־Frigate. חזרו לשלב החיבור.</p></Panel>;
+  if (!cameras.length) return <Panel><p>לא נמצאו מצלמות ב־Frigate. חזרו לשלב החיבור.</p><FaceIdCameras frigateCameras={[]} reload={reload} /></Panel>;
   const toggle = camera => run(async () => {
     await api(`cameras/${encodeURIComponent(camera.camera)}/enabled`, { method: "POST", body: JSON.stringify({ enabled: !camera.used_by_faceid }) });
     reload();
@@ -109,49 +178,81 @@ export function CamerasStep({ discovery, reload }) {
     <div><b>{camera.camera}</b><span>{camera.detect?.width ? `זיהוי Frigate ${camera.detect.width}×${camera.detect.height}` : "גודל זיהוי לא ידוע"}{camera.restream ? ` · Restream ${camera.restream}` : ""}</span>
       {camera.warnings.map(item => <span key={item}>⚠ {CAMERA_WARNINGS[item] || item}</span>)}</div>
     <button className={`switch ${camera.used_by_faceid ? "on" : ""}`} disabled={busy} aria-pressed={camera.used_by_faceid} aria-label={`זיהוי פנים ב־${camera.camera}`} onClick={() => toggle(camera)}><i /></button>
-  </div>)}</div><p className="workspace-info-line">מצלמה כבויה לא נבדקת ולא מעבדת אירועים. אפשר להפעיל אותה כאן בכל עת.</p></Panel>;
+  </div>)}</div><p className="workspace-info-line">מצלמה כבויה לא נבדקת ולא מעבדת אירועים. אפשר להפעיל אותה כאן בכל עת.</p>
+    <FaceIdCameras frigateCameras={cameras} reload={reload} /></Panel>;
 }
 
-function Recommendation({ camera, facts, onApplied }) {
+function Recommendation({ camera, facts, stream, onApplied }) {
   const [busy, run] = useAction();
+  // 6.9.9: full width keeps the stream's own width (bigger faces, more decode work).
+  const [fullWidth, setFullWidth] = useState(false);
   const rec = facts.recommendation;
+  const width = fullWidth ? 0 : rec.decode_width;
+  // 6.9.8: a different restream (e.g. the substream) is saved together with its decode.
+  const streams = stream?.changed ? { streams: { [camera]: stream.isDefault ? null : stream.alias } } : {};
   const apply = decode => run(async () => {
-    const result = await setupApi("apply", { cameras: { [camera]: decode } }); onApplied(result);
+    const result = await setupApi("apply", { cameras: { [camera]: decode }, ...streams }); onApplied({ ...result, streamChanged: Boolean(stream?.changed) });
   }, decode ? "הגדרת הפענוח נשמרה" : "המצלמה תשתמש בהגדרות הכלליות");
   return <div className="verify-box">
     <h4>זרם: {facts.codec?.toUpperCase()} · {facts.width}×{facts.height}{facts.fps ? ` · ${facts.fps} fps` : ""}</h4>
-    <span>המלצה: פענוח {rec.gpu_decode ? "GPU" : "מעבד"} · {rec.decode_width ? `${rec.decode_width} px` : "רוחב מקורי"} · כל פריים {rec.decode_step}{rec.delivered_fps ? ` (כ־${rec.delivered_fps} פריימים בשנייה)` : ""}</span>
+    <span>המלצה: פענוח {rec.gpu_decode ? "GPU" : "מעבד"} · {width ? `${width} px` : "רוחב מקורי"} · כל פריים {rec.decode_step}{rec.delivered_fps ? ` (כ־${rec.delivered_fps} פריימים בשנייה)` : ""}</span>
     {rec.notes.map(note => <small key={note}>⚠ {NOTES[note] || note}</small>)}
+    {rec.decode_width > 0 && facts.width > rec.decode_width && <label className="face-check"><input type="checkbox" checked={fullWidth} onChange={event => setFullWidth(event.target.checked)} />
+      <span><b>רוחב מלא ({facts.width} px)</b><small>פנים גדולות ב־{Math.round((facts.width / rec.decode_width - 1) * 100)}% ולכן מזוהות ממרחק גדול יותר, תמורת יותר עבודת פענוח. בדקו את העומס בדף המשאבים.</small></span></label>}
     <div className="button-row">
-      <button className="button primary" disabled={busy} onClick={() => apply({ gpu_decode: rec.gpu_decode, decode_width: rec.decode_width, decode_step: rec.decode_step })}>שמור המלצה</button>
+      <button className="button primary" disabled={busy} onClick={() => apply({ gpu_decode: rec.gpu_decode, decode_width: width, decode_step: rec.decode_step })}>שמור המלצה</button>
       <button className="button secondary" disabled={busy} onClick={() => apply(null)}>השתמש בהגדרות הכלליות</button>
     </div>
   </div>;
 }
 
-export function ViewStep({ discovery, status, reloadStatus }) {
-  const used = discovery.frigate.cameras.filter(camera => camera.used_by_faceid).map(camera => camera.camera);
+export function ViewStep({ discovery, status, reload, reloadStatus }) {
+  // 6.10.1: cameras added to FaceID only are checked here too (picture and face size, no approval).
+  const native = useResource("setup/native");
+  const direct = native.data?.direct_cameras || [];
+  const frigateUsed = discovery.frigate.cameras.filter(camera => camera.used_by_faceid).map(camera => camera.camera);
+  const used = [...frigateUsed, ...direct.filter(name => !frigateUsed.includes(name))];
   const [camera, setCamera] = useState(used[0] || "");
+  useEffect(() => { if (!camera && used.length) setCamera(used[0]); }, [camera, used.length]);
   const [facts, setFacts] = useState(null);
   const [manual, setManual] = useState({ width: "", fps: "", codec: "h264" });
   const [applied, setApplied] = useState(null);
   const [busy, run] = useAction();
+  const info = discovery.frigate.cameras.find(item => item.camera === camera) || {};
+  const choices = info.streams || [];
+  const [alias, setAlias] = useState(info.restream || "");
+  // 6.9.9: a reload after saving (new restream) keeps the "approve again" message; a camera change clears it.
   useEffect(() => { setFacts(null); setApplied(null); }, [camera]);
+  useEffect(() => { setAlias(info.restream || ""); }, [camera, info.restream]);
   if (!used.length) return <Panel><p>אין מצלמות פעילות. בחרו מצלמה בשלב הקודם.</p></Panel>;
+  const selector = badge => <div className="intercom-selector"><label>מצלמה<select value={camera} onChange={event => setCamera(event.target.value)}>{used.map(name => <option key={name}>{name}</option>)}</select></label>
+    {badge}</div>;
+  if (direct.includes(camera)) return <Panel>
+    {selector(<Badge tone="success">FaceID בלבד · אין צורך באישור</Badge>)}
+    <LiveFrame camera={camera} controls />
+    <p className="workspace-info-line"><b>מצלמת FaceID בלבד: אין צורך באישור תמונה.</b> גלאי הפנים של FaceID מסמן את הפנים באותה תמונה שבה מתבצע הזיהוי, ואין תיבה של Frigate להתאים אליה.</p>
+    <p className="workspace-info-line">עמדו במקום שבו מזהים אנשים בדרך כלל ולחצו "מדידת פנים". פנים מתחת לסף מסומנות באדום. הזיהוי מהיר כשהפנים מופנות אל המצלמה: אם אנשים עומדים בצד, הוסיפו תמונות ייחוס מהמצלמה הזו או כוונו אותה.</p>
+  </Panel>;
   const current = status.cameras.find(item => item.camera === camera);
   const [label, tone] = CAMERA_STATUS[current?.status] || ["לא נבדקה עדיין", "neutral"];
-  const probe = () => run(async () => setFacts(await setupApi(`cameras/${encodeURIComponent(camera)}/probe`, {})));
+  const stream = { alias, changed: Boolean(alias) && alias !== info.restream, isDefault: alias === info.default_restream };
+  const probe = () => run(async () => setFacts(await setupApi(`cameras/${encodeURIComponent(camera)}/probe`, stream.changed ? { alias } : {})));
+  const chooseStream = value => { setAlias(value); setFacts(null); setApplied(null); };
   const recommendManual = () => run(async () => setFacts({ ...manual, width: Number(manual.width), fps: Number(manual.fps) || null,
     recommendation: await setupApi("recommend", { width: Number(manual.width), fps: Number(manual.fps) || null, codec: manual.codec }) }));
   const validate = () => run(async () => { await setupApi(`cameras/${encodeURIComponent(camera)}/validate`, {}); reloadStatus(); }, "התצוגה אושרה");
   return <Panel>
-    <div className="intercom-selector"><label>מצלמה<select value={camera} onChange={event => setCamera(event.target.value)}>{used.map(name => <option key={name}>{name}</option>)}</select></label>
-      <Badge tone={tone}>{label}</Badge></div>
+    {selector(<Badge tone={tone}>{label}</Badge>)}
     <LiveFrame camera={camera} controls />
     <p className="workspace-info-line"><b>מדידה בלבד: הדלת עדיין נפתחת בזיהוי רגיל.</b> לבדיקה בלי פתיחת דלת השתמשו בבדיקת ההליכה בשלב 6.</p>
     <p className="workspace-info-line">עמדו במקום שבו מזהים אנשים בדרך כלל ולחצו "מדידת פנים". פנים מתחת לסף מסומנות באדום: קרבו את המצלמה או את נקודת העמידה.</p>
     {current?.changes?.length > 0 && <div className="safety-note"><CircleAlert /><span><b>{current.changes.map(item => item.text).join(" · ")}</b><small>{current.message}</small></span></div>}
     {current?.status === "unvalidated" && <p className="workspace-info-line">{current.message}</p>}
+    {choices.length > 1 && <div className="verify-box"><h4>זרם הווידאו של FaceID</h4>
+      <label>Restream מ־Frigate<select value={alias} onChange={event => chooseStream(event.target.value)} aria-label="בחירת זרם">
+        {choices.map(item => <option key={item.alias} value={item.alias}>{item.label === item.alias ? item.alias : `${item.label} · ${item.alias}`}{item.alias === info.default_restream ? " (ברירת מחדל)" : ""}{item.alias === info.restream ? " · בשימוש" : ""}</option>)}</select></label>
+      <small>בחרו זרם ולחצו "בדיקת הזרם". הבחירה נשמרת יחד עם המלצת הפענוח. בזרם משנה הפנים קטנות יותר: מדדו פנים אחרי ההחלפה. החלפת זרם מחייבת לאשר את המצלמה שוב.</small></div>}
+    {choices.length <= 1 && <p className="workspace-info-line">ב־Frigate יש זרם אחד בלבד למצלמה זו. כדי לבחור זרם משנה, הוסיפו אותו ל־go2rtc של Frigate (למשל {camera}_sub) ופתחו את האשף מחדש.</p>}
     <div className="button-row">
       <button className="button secondary" disabled={busy} onClick={probe}>בדיקת הזרם</button>
       <button className="button primary" disabled={busy} onClick={validate}>התמונה נכונה: אשר מצלמה</button>
@@ -163,8 +264,10 @@ export function ViewStep({ discovery, status, reloadStatus }) {
         <label>קידוד<select value={manual.codec} onChange={event => setManual({ ...manual, codec: event.target.value })}><option value="h264">H.264</option><option value="hevc">H.265</option><option value="mjpeg">MJPEG</option></select></label>
       </div>
       <button className="button secondary" disabled={busy || !Number(manual.width)} onClick={recommendManual}>קבל המלצה</button></div>}
-    {facts?.recommendation && <Recommendation camera={camera} facts={facts} onApplied={setApplied} />}
-    {applied && <p className="workspace-info-line">נשמר. ההגדרה תיכנס לתוקף כשזרם המצלמה ייפתח מחדש (אחרי החזקה חמה או הפעלה מחדש).</p>}
+    {facts?.box_matching === false && <div className="safety-note" role="alert"><CircleAlert /><span><b>צורת הזרם ({facts.width}×{facts.height}) שונה מגודל הזיהוי של Frigate ({facts.detect?.width}×{facts.detect?.height})</b>
+      <small>במצלמה זו לא תפעל התאמה לתיבת האדם של Frigate: פנים יקושרו לאירוע רק לפי התאמה לתמונה שמורה, והזיהוי עלול להיות איטי יותר או להיכשל. עדיף זרם באותו יחס רוחב־גובה כמו הזיהוי של Frigate.</small></span></div>}
+    {facts?.recommendation && <Recommendation key={`${camera}-${facts.width}`} camera={camera} facts={facts} stream={stream} onApplied={result => { setApplied(result); if (result?.streamChanged) { reload?.(); reloadStatus?.(); } }} />}
+    {applied && <p className="workspace-info-line">נשמר. ההגדרה תיכנס לתוקף כשזרם המצלמה ייפתח מחדש (אחרי החזקה חמה או הפעלה מחדש).{applied.streamChanged ? " הזרם הוחלף: מדדו פנים ואשרו את המצלמה שוב." : ""}</p>}
     <p className="workspace-info-line">אשרו את המצלמה כשהתמונה מראה את אזור הכניסה כרגיל. אישור מפעיל התאמה מהירה לתיבת האדם של Frigate.</p>
   </Panel>;
 }
@@ -254,8 +357,12 @@ export function ReviewStep({ status, reloadStatus, walkTest }) {
       <Row ok={!e.setup_mode.length} title="חיבורים" text={e.setup_mode.length ? `חסר: ${e.setup_mode.join(", ")}` : `Frigate ${e.connection.frigate.url} · MQTT ${e.connection.mqtt.host}`} />
       <Row ok={Boolean(e.engine.active_backend)} title="מנוע זיהוי" text={`${e.engine.active_backend || "—"}${e.engine.native_device ? ` · ${e.engine.native_device}` : ""}`} />
       <Row ok={e.gallery.persons > 0} title="גלריה" text={`${e.gallery.persons} אנשים · ${e.gallery.reference_photos} תמונות ייחוס`} />
-      {cameras.map(([name, camera]) => <Row key={name} ok={camera.box_association} title={name}
-        text={`פענוח ${camera.decode.gpu_decode ? "GPU" : "מעבד"} · ${camera.decode.decode_width || "רוחב מקורי"} · כל פריים ${camera.decode.decode_step} (${camera.decode_source === "camera" ? "הגדרת מצלמה" : "הגדרה כללית"}) · ${camera.box_association ? "התאמה לתיבת Frigate פעילה" : "ממתינה לאישור תמונה"}`} />)}
+      {cameras.map(([name, camera]) => {
+        // 6.10.1: FaceID wake-up marks the face in the frame it reads: no Frigate box, no picture approval.
+        const native = camera.wakeup?.event_source === "native";
+        return <Row key={name} ok={native || camera.box_association} title={name}
+          text={`פענוח ${camera.decode.gpu_decode ? "GPU" : "מעבד"} · ${camera.decode.decode_width || "רוחב מקורי"} · כל פריים ${camera.decode.decode_step} (${camera.decode_source === "camera" ? "הגדרת מצלמה" : "הגדרה כללית"}) · ${native ? "FaceID מעיר: אין צורך באישור תמונה" : camera.box_association ? "התאמה לתיבת Frigate פעילה" : "ממתינה לאישור תמונה"}`} />;
+      })}
       {e.access1 && <Row ok={e.access1.state === "ready"} title="Access1" text={e.access1.enabled ? `מצב: ${e.access1.state}` : "לא מחובר"} />}
     </div>
     <WalkTest cameras={cameras.map(([name]) => name)} test={walkTest} />

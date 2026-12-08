@@ -160,6 +160,16 @@ def register_acquisition_routes(app, processor, static_dir):
             names.update(discovery['names'])
         return sorted(names)
 
+    def camera_sources():
+        # 6.10.1: each camera's saved video source, so the capture's expected source starts right.
+        profiles = getattr(processor, 'camera_profiles', None)
+        try:
+            values = profiles.all() if profiles else {}
+            return {name: value.get('observation_source', 'snapshots') for name, value in values.items()
+                    if isinstance(name, str) and isinstance(value, dict)} if isinstance(values, dict) else {}
+        except Exception:
+            return {}
+
     def capture_status(owner):
         capture = getattr(processor, 'recognition_capture', None)
         if capture is None:
@@ -254,6 +264,7 @@ def register_acquisition_routes(app, processor, static_dir):
         if manager and hasattr(manager,'request_preview'):
             manager.request_preview(request.query_params.get('preview_event',''))
         return {**diagnostic.status(owner), 'build': VERSION, 'cameras': await asyncio.to_thread(cameras),
+                'camera_sources': camera_sources(),
                 'preview':previews.status(owner),
                 'operational_sessions':processor.stream_observations.report() if hasattr(processor,'stream_observations') else {},
                 'recognition_capture':capture_status(owner),

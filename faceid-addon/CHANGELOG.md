@@ -1,3 +1,11 @@
+## 6.10.3 — 2026-12-08
+- Frigate remains the default event source. Setup adds opt-in native face detection, shadow comparison, direct RTSP cameras, restream selection and geometry diagnostics.
+- Up to two cameras can reserve a native or shadow watcher. A camera-wide pause after recognition is configurable per camera and defaults to zero, allowing the next arrival to wake recognition immediately.
+- Keep-open is optional. Native recognition reuses its watcher reader. Resources includes native and Frigate decoders, including both readers when a shadow camera is also processing a Frigate event.
+- Strict stream timing remains the upgrade default. Settings can select drift following for comparison. A stream reads the selection at reconnect. Strict timing can reject fresh frames when clocks drift, while drift following can accept delayed frames when decoding falls behind.
+- Include FaceID-only cameras in the Access1 directory and count failed native hardware decodes toward the existing CPU fallback.
+- Under the gallery cap, trim an isolated reference, protect the newly added photo and preserve its source on restore. Sample recording frames sequentially at the same selected positions.
+
 ## 6.9.5 — 2026-11-22
 - Integrate native OpenVINO inference, VAAPI decoding, anchor refresh, setup wizard and site settings transfer from the 6.9.4 handoff.
 - Reject gradual video backlog even when decoder reads block. Stream clock drift can trigger a reconnect instead of accepting increasingly old frames.

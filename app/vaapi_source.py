@@ -36,14 +36,22 @@ def parse_showinfo(line):
 
 
 def command(url, *, width, step, device, checksum_option=True):
-    scale = [f'scale_vaapi=w={int(width)}:h=-2'] if width else []
     showinfo = 'showinfo=checksum=0' if checksum_option else 'showinfo'
-    # Thin by frame count after hwdownload: timestamp-based pacing reacts to the
-    # restream's connect-time timestamp jumps, and GPU-side filters hold surfaces.
-    chain = ','.join([*scale, 'hwdownload', 'format=nv12', f'framestep={int(step)}', showinfo])
+    if device:
+        scale = [f'scale_vaapi=w={int(width)}:h=-2'] if width else []
+        # Thin by frame count after hwdownload: timestamp-based pacing reacts to the
+        # restream's connect-time timestamp jumps, and GPU-side filters hold surfaces.
+        chain = ','.join([*scale, 'hwdownload', 'format=nv12', f'framestep={int(step)}', showinfo])
+        acceleration = ['-hwaccel', 'vaapi', '-hwaccel_device', device, '-hwaccel_output_format', 'vaapi',
+                        '-extra_hw_frames', '8']
+    else:
+        # S4: no GPU. FFmpeg decodes on the processor and hands over only every step-th
+        # frame (scaled after thinning), instead of every frame through OpenCV.
+        scale = [f'scale=w={int(width)}:h=-2'] if width else []
+        chain = ','.join([f'framestep={int(step)}', *scale, showinfo])
+        acceleration = ['-threads', '2']
     return ['ffmpeg', '-hide_banner', '-nostdin', '-nostats', '-loglevel', 'info',
-            '-hwaccel', 'vaapi', '-hwaccel_device', device, '-hwaccel_output_format', 'vaapi',
-            '-extra_hw_frames', '8',
+            *acceleration,
             '-rtsp_transport', 'tcp', '-timeout', '5000000', '-i', url,
             # One output frame per showinfo line: the reader takes exactly one frame per
             # report, so FFmpeg must never duplicate or drop frames at the output.
@@ -62,6 +70,7 @@ class VaapiCapture:
                                      checksum_option=checksum_option),
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, env=env, bufsize=0)
+        self.device = device
         self.checksum_option = checksum_option
         self.decode_width, self.decode_step = width, step
         self.stalled = False

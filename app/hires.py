@@ -39,33 +39,42 @@ def _pick(engine, frame, ref_embedding, min_px, identity_min, min_det=0.55):
     return best
 
 
-def _scan_clip(engine, frigate, event_id, ref_embedding, max_frames, min_px, identity_min,
-               min_det):
+def _clip_frames(frigate, event_id, max_frames):
+    """Gleichmäßig über den Clip verteilte Frames — der Generator raeumt selbst auf.
+
+    Wird bewusst immer vollstaendig durchlaufen (kein ``break`` beim Aufrufer), damit
+    das ``finally`` die heruntergeladene Datei sicher wieder loescht.
+    """
     fd, path = tempfile.mkstemp(suffix=".mp4", prefix="faceid-clip-")
     os.close(fd)
     try:
         if not frigate.download_clip(event_id, path):
-            return None
+            return
         cap = cv2.VideoCapture(path)
         try:
             total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             if total <= 0:
-                return None
-            # Gleichmäßig über den Clip abtasten — Frigate wählt für den Snapshot den
-            # besten Moment, den kennen wir nicht.
-            idxs = np.linspace(0, total - 1, min(max_frames, total)).astype(int)
-            best = None
-            for i in idxs:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, int(i))
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    continue
-                cand = _pick(engine, frame, ref_embedding, min_px, identity_min, min_det)
-                if cand is None:
-                    continue
-                if best is None or cand[1] > best[0][1]:
-                    best = (cand, frame)
-            return (best[0][2], best[1]) if best else None
+                return
+            # Frigate waehlt fuer den Snapshot den besten Moment nach seinem Kriterium,
+            # den kennen wir nicht — also gleichmaessig abtasten.
+            #
+            # Ein forward pass statt eines Seeks pro Frame: cap.set(POS_FRAMES) springt
+            # jedes Mal zum vorherigen Keyframe zurueck und dekodiert vorwaerts bis zum
+            # Ziel, also ~0,25 s pro Sample. Stattdessen einmal durchlaufen, mit grab()
+            # jeden Frame ueberspringen und nur die gesuchten mit retrieve() dekodieren.
+            # Liefert dieselben Frames (gleiche Indizes), auf kurzen Clips ~3,5x schneller.
+            wanted = sorted(set(int(i) for i in
+                                np.linspace(0, total - 1, min(max_frames, total))))
+            idx, pos = 0, 0
+            while pos < len(wanted):
+                if not cap.grab():
+                    break
+                if idx == wanted[pos]:
+                    ok, frame = cap.retrieve()
+                    if ok and frame is not None:
+                        yield frame
+                    pos += 1
+                idx += 1
         finally:
             cap.release()
     finally:
@@ -73,6 +82,16 @@ def _scan_clip(engine, frigate, event_id, ref_embedding, max_frames, min_px, ide
             os.unlink(path)
         except OSError:
             pass
+
+
+def _scan_clip(engine, frigate, event_id, ref_embedding, max_frames, min_px, identity_min,
+               min_det):
+    best = None
+    for frame in _clip_frames(frigate, event_id, max_frames):
+        cand = _pick(engine, frame, ref_embedding, min_px, identity_min, min_det)
+        if cand is not None and (best is None or cand[1] > best[0][1]):
+            best = (cand, frame)
+    return (best[0][2], best[1]) if best else None
 
 
 def _scan_recordings(engine, frigate, camera, start_time, end_time, ref_embedding,

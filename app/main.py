@@ -126,6 +126,10 @@ def main():
     live_frames.DECODE_THREADS = max(1, min(4, int(cfg["faceid"].get("stream_decode_threads", 2))))
     live_frames.GPU_DECODE = bool(cfg["faceid"].get("stream_gpu_decode", True))
     live_frames.DECODE_WIDTH = max(0, min(4096, int(cfg["faceid"].get("stream_decode_width", 0))))
+    # 6.9.9 test toggle (Settings page): 6.9.5 strict lag check; off is exactly 6.9.4.
+    live_frames.STRICT_LAG = cfg["faceid"].get("stream_lag_check") != "follow"
+    if live_frames.STRICT_LAG:
+        log.warning("Stream readers: 6.9.5 strict lag check ON (test toggle on the Settings page)")
     log.info("Stream readers: warm hold %.0f s after an event, %s decode%s, %d CPU decoder threads",
              frigate.live_frames.observation_linger,
              "GPU (VAAPI) when available" if live_frames.GPU_DECODE else "CPU",
@@ -209,6 +213,8 @@ def main():
         data_dir / "camera_profiles.json", default_min_face_px=processor.min_face_px
     )
     live_frames.CAMERA_DECODE = processor.camera_profiles.decode_map()
+    if frigate is not None:
+        frigate.restream_overrides = processor.camera_profiles.restream_map()  # 6.9.8 stream picker
     from .face_search import recognition_active
     processor.setup_missing = setup_missing
     processor.setup_walk_test = setup_wizard.WalkTest()
@@ -271,6 +277,10 @@ def main():
         log.warning('DIAGNOSTIC-ONLY BUILD: automatic recognition and Access1 connector are NOT started; saved settings unchanged')
     if "frigate" not in setup_missing:
         processor.setup_geometry.start()
+    if not setup_missing and not DIAGNOSTIC_ONLY:
+        from .keep_open import KeepOpen
+        processor.keep_open = KeepOpen(processor)
+        processor.keep_open.start()
     log.info("effective configuration: %s", json.dumps(
         setup_wizard.effective_config(cfg, processor, engine, gallery), sort_keys=True, default=str))
     start_auto_backup(cfg["faceid"], data_dir)

@@ -16,8 +16,9 @@ import { CamerasPage, GuestsPage, IntercomPage, LivenessPage } from "./pages/Sec
 import { AutomationsPage, HealthPage } from "./pages/Management.jsx";
 import { AdvancedPage, CalibrationPage, LearningPage, SettingsPage } from "./pages/Advanced.jsx";
 import { SetupPage } from "./pages/Setup.jsx";
+import { ResourceDial, ResourcesPage } from "./pages/Resources.jsx";
 
-const VERSION = "6.9.5 • CLAUDE TEST BUILD";
+const VERSION = "6.10.3";
 const pages = {
   home: { title: "מבט כללי", subtitle: "אירועים ומיקומים אחרונים", icon: Home, component: DashboardPage },
   review: { title: "דורש טיפול", subtitle: "אישור מהיר של אירועים לא ודאיים", icon: ClipboardCheck, component: ReviewPage },
@@ -35,6 +36,7 @@ const pages = {
   learning: { title: "למידה מבוקרת", subtitle: "כלי שיפור שאינם משנים זהות לבד", icon: BookOpenCheck, component: LearningPage },
   calibration: { title: "כיול דיוק", subtitle: "המלצות המבוססות על אימותים שלך", icon: Sparkles, component: CalibrationPage },
   setup: { title: "אשף הגדרה", subtitle: "חיבור, מצלמות ובדיקת הליכה", icon: WandSparkles, component: SetupPage },
+  resources: { title: "משאבים ואבחון", subtitle: "מעבד ו־GPU לפי מצלמה, מד צף ובדיקת גלאי", icon: Gauge, component: ResourcesPage },
   settings: { title: "הגדרות", subtitle: "ברירות מחדל, פרטיות וגיבוי", icon: Settings, component: SettingsPage },
   advanced: { title: "כלים מתקדמים", subtitle: "גוף, סנכרון, מפה, לוגים וכלי מנוע", icon: Wrench, component: AdvancedPage },
 };
@@ -43,13 +45,13 @@ const workspaces = [
   { id: "activity", title: "פעילות", icon: Activity, home: "home", pages: ["home", "review", "events"] },
   { id: "people", title: "אנשים", icon: Users, home: "people", pages: ["people", "faces"] },
   { id: "cameras", title: "מצלמות", icon: Camera, home: "live", pages: ["live", "intercom"] },
-  { id: "management", title: "ניהול", icon: Settings, home: "management", pages: ["management", "setup", "health", "access1", "guests", "automations", "settings"] },
+  { id: "management", title: "ניהול", icon: Settings, home: "management", pages: ["management", "setup", "health", "resources", "access1", "guests", "automations", "settings"] },
 ];
 const expertPages = ["liveness", "learning", "calibration", "advanced"];
 const managementItems = [
   ["setup", "אשף הגדרה", "green"], ["live", "מצלמות", "blue"], ["access1", "בקרת כניסה", "orange"],
   ["people", "אנשים ותמונות ייחוס", "rose"], ["automations", "חיבורים ואוטומציות", "green"],
-  ["guests", "אורחים", "violet"], ["health", "מצב המערכת", "gold"],
+  ["guests", "אורחים", "violet"], ["health", "מצב המערכת", "gold"], ["resources", "משאבים ואבחון", "blue"],
   ["events", "יומן אירועים", "neutral"], ["settings", "הגדרות", "orange"],
 ];
 function ManagementMenu({ navigate }) {
@@ -149,6 +151,7 @@ function Shell() {
     <main className="workspace-content" id="workspace-content" tabIndex={-1}>
       <PageBoundary page={page}><CurrentPage navigate={navigate} /></PageBoundary>
     </main>
+    {page === "home" && <ResourceDial navigate={navigate} />}
     <footer className="workspace-footer"><span>FaceID {VERSION}</span><span>{session.data?.role === "admin" ? "מנהל מערכת" : session.data?.role || "משתמש"} · {session.data?.name || "Home Assistant"}</span></footer>
     {searchOpen && <div className="workspace-search-backdrop" onMouseDown={() => setSearchOpen(false)}>
       <section className="workspace-search-dialog" role="dialog" aria-modal="true" aria-label="חיפוש מסך או פעולה" onMouseDown={event => event.stopPropagation()} onKeyDown={event => {
