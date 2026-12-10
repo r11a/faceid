@@ -1,3 +1,39 @@
+FaceID 7.0.2 — live input and PAD verification, 2026-12-10
+
+FINAL LOCAL VALIDATION
+Backend: 1,104 passed, zero skipped, zero failures, 113.07 seconds.
+Python 3.14.3; OpenSSL, jq and cached genuine buffalo_l checks enabled together.
+Existing dependency deprecation warnings remain; no dependency changes were made.
+Frontend: 207 passed across 21 files; production Vite build passed.
+Imports, syntax, inline JavaScript, 7.0.2 metadata and byte-for-byte mirrors passed
+(79 app files, 35 static files, requirements and CHANGELOG).
+
+Red/green regressions reproduced early unusable anchors exhausting recovery,
+configured snapshot height discarding native pixels, misleading PAD sample counts,
+invalid PAD configuration/boxes, and snapshot requests surviving event expiry or
+subject invalidation while queued. A reviewer reproduced a further race during
+the final identity lookup; its test failed before the ordering fix and passed
+afterward. The final full suite above ran after that fix. Independent review
+reported no remaining material findings.
+
+Recovered anchors contribute no PAD samples. Tests require three new, distinct,
+fresh same-subject live samples and verify the original guard remains valid after
+recognition completion but rejects the event after it ends. Missing/invalid guards,
+stale evidence, archive sources, subject changes and duplicate proof fail closed.
+
+The exact pinned PAD model (SHA256 fde20585635cae62ed1d41796f76b6f8bc4b92cd91ec1cf0f1bc6485d2d587a9)
+passed real local inference through the new check_liveness_model smoke check.
+This checks crop/RGB tensor/output contracts with synthetic pixels, not accuracy.
+The same check is part of the existing actual add-on Docker CI release gate,
+alongside genuine SCRFD/ArcFace ORT/OpenVINO CPU comparisons.
+
+No live installation, camera policy, door operation or PAD threshold was changed.
+The DoorBell rejection has no established human ground truth and was not relabeled
+as live. Native detect frames may still contain faces smaller than 64 pixels;
+field recognition and physical entry must be checked after installation.
+
+Previous release verification follows.
+
 FaceID 7.0.1 — UI image delivery verification, 2026-12-10
 
 Backend: 1,082 passed in the full suite (Python 3.14.3); the three optional

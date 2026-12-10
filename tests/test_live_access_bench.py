@@ -161,7 +161,7 @@ class LiveFrameHttpTests(unittest.TestCase):
         self.assertEqual(img.shape,(64,80,3))
         args,kwargs=api.request.call_args
         self.assertEqual(args,('GET','/api/events/e%2Fid/snapshot.jpg'))
-        self.assertEqual(kwargs['params'],{'crop':0,'timestamp':0,'bbox':0,'quality':100})
+        self.assertEqual(kwargs['params'],{'crop':0,'timestamp':0,'bbox':0,'quality':100,'height':0})
         self.assertEqual(kwargs['timeout'],2.0)
         self.assertTrue(api.session.verify);r.close.assert_called_once()
 

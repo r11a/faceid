@@ -1,4 +1,5 @@
 import React, { Component, useEffect, useMemo, useRef, useState } from "react";
+import { version as VERSION } from "../package.json";
 import {
   Activity, AlertTriangle, BookOpenCheck, Bot, Camera, ChevronDown, ChevronLeft,
   ClipboardCheck, DoorOpen, Gauge, Home, Images, MessageCircle, Moon, Search, Settings,
@@ -19,7 +20,6 @@ import { BotsPage } from "./pages/Bots.jsx";
 import { SetupPage } from "./pages/Setup.jsx";
 import { ResourcesPage } from "./pages/Resources.jsx";
 
-const VERSION = "7.0.0";
 const pages = {
   home: { title: "מבט כללי", subtitle: "אירועים ומיקומים אחרונים", icon: Home, component: DashboardPage },
   review: { title: "דורש טיפול", subtitle: "אישור מהיר של אירועים לא ודאיים", icon: ClipboardCheck, component: ReviewPage },

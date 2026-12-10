@@ -3,6 +3,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
+import cv2
+
+from app.frigate_api import FrigateAPI
 
 try:
     from app.mqtt_listener import EventProcessor
@@ -34,6 +37,26 @@ class Frigate:
 
 @unittest.skipIf(EventProcessor is None, "MQTT runtime dependencies are not installed")
 class SecureHighResolutionTests(unittest.TestCase):
+    def test_live_frame_preserves_native_pixels_despite_snapshot_height_setting(self):
+        api = FrigateAPI('https://fixture.invalid', verify_tls=True)
+        native = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        def request(_method, _path, **kwargs):
+            # Frigate uses snapshots.height when height is omitted; zero keeps
+            # its existing full frame without adding pixels by upscaling.
+            height = kwargs['params'].get('height', 360)
+            frame = (cv2.resize(native, (int(1920 * height / 1080), height))
+                     if height else native)
+            return Mock(status_code=200,
+                        content=cv2.imencode('.jpg', frame)[1].tobytes(),
+                        headers={'Cache-Control': 'no-store', 'Age': '0'})
+
+        api.request = Mock(side_effect=request)
+        image = api.live_event_frame('doorbell')
+        self.assertEqual(image.shape, native.shape)
+        self.assertEqual(api.request.call_args.kwargs['params']['crop'], 0)
+        self.assertTrue(api.session.verify)
+
     def test_selected_camera_uses_authenticated_frigate_recording_path(self):
         detected = SimpleNamespace(
             bbox=np.asarray([20, 20, 140, 140], dtype=np.float32),

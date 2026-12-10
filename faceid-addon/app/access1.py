@@ -356,6 +356,14 @@ class Access1Integration:
                      event.get('liveness_confirmed') is True)
             return result
 
+    @staticmethod
+    def _snapshot_guard_valid(event):
+        guard = event.get('_snapshot_guard')
+        try:
+            return callable(guard) and guard() is True
+        except Exception:
+            return False
+
     def _present(self,event,*,defer=False):
         prepare_started=time.perf_counter()
         stream = event.get('evidence_source') == 'bounded_local_stream'
@@ -389,7 +397,10 @@ class Access1Integration:
                 elif not fresh:reason='evidence_expired_or_missing'
                 else:reason='liveness_unconfirmed'
                 return {'state':'blocked','reason':reason}
+            if not self._snapshot_guard_valid(event):
+                return {'state':'blocked','reason':'live_context_changed'}
             expires_at=evidence_ts+10
+        transport=self.transport
         with self._lock:
             camera_id=self.config['cameras'].get(event.get('camera'))
             if not self.processor.camera_enabled(event.get('camera')):
@@ -423,7 +434,6 @@ class Access1Integration:
         self._timing(event,'access1_attempt_insert',insert_started)
         result=None
         failure_reason=None
-        transport=self.transport
         started=time.perf_counter()
         if stream:
             remaining,reason=manager.evidence(event)
@@ -438,8 +448,27 @@ class Access1Integration:
         walk = getattr(self.processor, 'setup_walk_test', None)
         delivery = walk.delivery(event.get('camera')) if walk is not None else nullcontext(True)
         with delivery as allowed:
-            if not allowed:
-                reason = 'walk_test_active'
+            reason = 'walk_test_active' if not allowed else None
+            if allowed and not stream:
+                # Gallery locks and identity disk reads may wait; finish them
+                # before the final live-context and expiry checks.
+                with self._lock:
+                    unchanged = (self.processor.camera_enabled(event.get('camera'))
+                                 and self.config['cameras'].get(event.get('camera')) == camera_id
+                                 and self.person_id(event.get('slug')) == person_id)
+                # Frozen enqueue flags cannot prove that the same person/event
+                # remains current after queueing and database work.
+                if not self._snapshot_guard_valid(event):
+                    reason = 'live_context_changed'
+                elif not evidence_ts <= time.time() < expires_at:
+                    reason = 'evidence_expired_or_missing'
+                elif self.transport is not transport:
+                    reason = 'access1_connector_changed'
+                elif not self.camera_evidence_ready(strict=self.secure):
+                    reason = 'camera_transport_untrusted'
+                elif not unchanged:
+                    reason = 'mapping_or_camera_changed'
+            if reason:
                 self._release_post_gate(event)
                 with self.audit._connection() as con:
                     con.execute('UPDATE access1_attempts SET state=?,result=? WHERE request_id=?',

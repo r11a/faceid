@@ -587,6 +587,9 @@ class EventProcessor:
                         or timestamp < st["start_time"] or not 0 <= now - timestamp < 10):
                     timing_frame_wait(self, eid, st, "capture_timestamp_missing_or_stale")
                     continue
+                if st.get("snapshot_anchor_retry_at") is not None and not self._anchor_retry_due(st):
+                    timing_frame_wait(self, eid, st, "association_anchor_pending")
+                    continue
                 if timestamp <= st.get("live_snapshot_consumed_ts", 0) and not self._anchor_retry_due(st):
                     timing_frame_wait(self, eid, st, "unchanged_capture_timestamp")
                     continue
@@ -898,7 +901,7 @@ class EventProcessor:
             if time.monotonic() < st.get("snapshot_anchor_retry_at", 0):
                 return False
             st.pop("snapshot_anchor_retry_at", None)
-            if st.get("snapshot_anchor_attempts", 0) >= 2:
+            if st.get("snapshot_anchor_attempts", 0) >= 12:
                 self._snapshot_reset(eid, st, "association_anchor_unavailable")
                 return False
             st["snapshot_anchor_attempts"] = st.get("snapshot_anchor_attempts", 0) + 1
@@ -913,11 +916,18 @@ class EventProcessor:
                 self._snapshot_reset(eid, st, "association_context_changed")
                 return False
             if image is None:
-                if reason in TRANSIENT_ANCHOR and st['snapshot_anchor_attempts'] < 2:
+                failures = st.get("snapshot_anchor_transient_failures", 0) + 1
+                st["snapshot_anchor_transient_failures"] = failures
+                if reason in TRANSIENT_ANCHOR and failures < 2:
                     st['snapshot_anchor_retry_at'] = time.monotonic() + ANCHOR_RETRY_SECONDS
                 else:
                     st['snapshot_anchor_terminal_reason'] = reason
                 self._snapshot_reset(eid, st, reason)
+                return False
+            st["snapshot_anchor_transient_failures"] = 0
+            digest = hashlib.sha256(np.ascontiguousarray(image)).hexdigest()
+            if digest == st.get("snapshot_anchor_digest"):
+                st["snapshot_anchor_retry_at"] = time.monotonic() + ANCHOR_RETRY_SECONDS
                 return False
             capture_preview(self, eid, st['camera'], image, 'anchor')
             anchor_diagnostics = {} if capture_active(self, st['camera']) else None
@@ -925,12 +935,17 @@ class EventProcessor:
                 anchor, reason = single_anchor(self.engine, image, profile,
                     min_face_px=self.min_face_px, min_quality=self.min_face_quality,
                     diagnostics=anchor_diagnostics)
+            # Cache only completed inference, so a model exception stays retryable.
+            st["snapshot_anchor_digest"] = digest
             capture_emit(self, eid, st['camera'], 'anchor_result',
                          **(anchor_diagnostics or {}), accepted=anchor is not None)
             if not valid():
                 self._snapshot_reset(eid, st, "association_context_changed")
                 return False
             if anchor is None:
+                # An early bad pose is not terminal. Retry only association,
+                # within the existing context lifetime and a bounded fetch count.
+                st["snapshot_anchor_retry_at"] = time.monotonic() + ANCHOR_RETRY_SECONDS
                 self._snapshot_reset(eid, st, reason)
                 return False
             st["snapshot_anchor"] = anchor
@@ -952,6 +967,8 @@ class EventProcessor:
             st.pop("snapshot_tracker", None)
             st.pop("snapshot_anchor_retry_at", None)
             st.pop("snapshot_anchor_terminal_reason", None)
+            st.pop("snapshot_anchor_digest", None)
+            st.pop("snapshot_anchor_transient_failures", None)
             st["snapshot_anchor_attempts"] = 0
             st["snapshot_anchor_profile"] = profile_key
         if not self._obtain_snapshot_anchor(eid, st, profile, valid):
@@ -1062,13 +1079,15 @@ class EventProcessor:
                              capture_timestamp=timestamp)
                 return
             st["live_timestamp_warned"] = False
-            if timestamp <= st.get("live_snapshot_consumed_ts", 0):
+            if st.get("snapshot_anchor_retry_at") is not None:
                 if self._anchor_retry_due(st):
                     profile_key = st.get("snapshot_anchor_profile")
                     self._obtain_snapshot_anchor(eid, st, camera_profile,
                         lambda: self._snapshot_context_valid(eid, st, profile_key, timestamp))
-                    # Only association may advance. This used frame cannot count again.
-                    return
+                # Do not spend live sample/fetch budgets while no anchor can
+                # bind them. An anchor retry itself never collects evidence.
+                return
+            if timestamp <= st.get("live_snapshot_consumed_ts", 0):
                 timing_frame_wait(self, eid, st, "unchanged_capture_timestamp")
                 return
             st["live_fetches"] = st.get("live_fetches", 0) + 1
@@ -1322,6 +1341,9 @@ class EventProcessor:
             "score": decision.score, "occurred_at": st.get("start_time"),
             "queued_at": time.time(),
             "evidence_source": source,
+            # Keep the original subject/freshness proof alive through queue and
+            # database delays. The connector never serializes this callback.
+            "_snapshot_guard": guard if source == "secure_live_snapshot" else None,
             "stream_proof": st.get("stream_proof") if source == STREAM_SOURCE else None,
             "evidence_ts": st.get("access1_evidence_ts"),
             "event_ended": bool(st.get("end_time")),

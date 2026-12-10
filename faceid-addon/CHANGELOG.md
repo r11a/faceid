@@ -1,3 +1,13 @@
+## 7.0.2 — 2026-12-10 (testing)
+
+- Preserve native Frigate detect-frame pixels in live snapshot requests instead of inheriting the configured display-image height. No upscaling and no camera source changes.
+- Recover from early unusable subject anchors with paced, bounded retries. Waiting for an anchor no longer exhausts the live sample budget; repeated identical rejected crops do not repeat model inference. Anchors still contribute zero liveness evidence.
+- Keep the original subject/freshness guard through the Access1 queue and revalidate it immediately before submission, together with expiry, connector and mappings. An event ending or changing while queued cannot authorize entry using frozen flags.
+- Make PAD fail closed on invalid thresholds and malformed face boxes; only actual visible face pixels count toward the unchanged 64px minimum. Report live/spoof/unavailable sample progress accurately without weakening consensus.
+- Add regression coverage and run the actual pinned PAD model in the packaged add-on check. Preserve the model, threshold, RGB preprocessing, three-frame automatic-entry minimum and rejection of archived evidence.
+- Correct the displayed UI version to use the package version. Retain the 7.0.1 image-delivery improvements.
+- DoorBell's previous spoof classification is not overridden. Real-person accuracy, live recognition and physical entry require verification after installation; genuinely small native faces still require better camera input.
+
 ## 7.0.1 — 2026-12-10 (testing)
 
 - Load small activity thumbnails in queues and compact event lists while retaining the original evidence for inspection and larger views. Cache generated thumbnails with bounded memory and refresh them when the original evidence changes.

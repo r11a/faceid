@@ -1,3 +1,34 @@
+FaceID 7.0.2 development handoff — 2026-12-10
+
+LIVE INPUT / PAD PATCH
+Live Frigate event snapshots explicitly request height=0, preserving native detect
+pixels (not main-stream capture or upscaling). Snapshot timestamp and fingerprint
+checks still describe Frigate's selected best frame, not request arrival time.
+Unusable anchors retry at two-second intervals within the existing context window,
+at most 12 requests. Repeated rejected crops skip inference; two consecutive
+transient transport failures still stop. Waiting does not spend live sample/fetch
+budgets. Anchor recovery contributes no identity/PAD confirmations by itself.
+
+Access1 receives an internal _snapshot_guard callback and validates it both before
+preparation and after the last potentially blocking identity/mapping lookup, just
+before delivery. Missing or invalid guards fail closed. The callback is never
+serialized into the outbound payload. Existing expiry, camera/identity mapping,
+transport, walk-test and idempotency protections remain. Recording/clip evidence
+cannot authorize entry.
+
+Liveness model, RGB normalization, real/spoof ordering, threshold, minimum 64px and
+automatic-entry minimum 3 frames are unchanged. Invalid config/boxes fail closed;
+reflected padding cannot satisfy visible-face size. Qualified consensus reports
+actual live/spoof counts and preserves unavailable/spoof states. The packaged CI
+now runs the exact pinned PAD graph as well as the recognition model contracts.
+DoorBell's previous rejection is not proven false and is not overridden.
+
+All 1,104 backend tests and 207 frontend tests passed; see TEST-RESULTS.txt.
+Branch: codex/faceid-live-liveness-7.0.2. Publish only after real add-on CI passes.
+Field acceptance remains necessary; native small faces need better camera input.
+
+Previous release handoff follows.
+
 FaceID 7.0.1 development handoff — 2026-12-10
 
 UI PERFORMANCE PATCH
