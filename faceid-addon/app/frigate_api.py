@@ -275,7 +275,9 @@ class FrigateAPI:
         try:
             r = self.request(
                 "GET", f"/api/events/{quote(event_id, safe='')}/snapshot.jpg",
-                params={"crop": 0, "timestamp": 0, "bbox": 0, "quality": 100},
+                # An omitted height inherits Frigate's display snapshot height.
+                # Keep native detect pixels for quality/PAD without upscaling.
+                params={"crop": 0, "timestamp": 0, "bbox": 0, "quality": 100, "height": 0},
                 headers={"Cache-Control": "no-cache, no-store"}, timeout=2.0,
             )
             cache = {part.strip().lower() for part in r.headers.get("Cache-Control", "").split(",")}

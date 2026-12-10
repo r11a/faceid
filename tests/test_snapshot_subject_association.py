@@ -167,6 +167,70 @@ class SnapshotAttributionTests(unittest.TestCase):
         self.assertEqual(self.p.frigate.association_frame.call_count, 2)
         self.p._process_face.assert_not_called()
 
+    def test_bad_early_crops_recover_without_spending_live_sample_budget(self):
+        self.anchor_faces = []
+        self.run_frame()
+        self.assertIsNotNone(self.st.get('snapshot_anchor_retry_at'))
+        for _ in range(8):
+            self.run_frame()
+        self.assertEqual(self.st['attempts'], 1)
+        self.assertEqual(self.st['live_fetches'], 1)
+        self.p.frigate.association_frame.assert_called_once()
+
+        # A second distinct bad pose still leaves room for a later usable crop.
+        self.anchor_image = np.full((100, 100, 3), 200, dtype=np.uint8)
+        self.p.frigate.association_frame.return_value = self.anchor_image
+        self.st['snapshot_anchor_retry_at'] = time.monotonic() - 1
+        self.run_frame()
+        self.assertEqual(self.st['snapshot_anchor_attempts'], 2)
+        self.anchor_image = np.full((100, 100, 3), 150, dtype=np.uint8)
+        self.anchor_faces = [face()]
+        self.p.frigate.association_frame.return_value = self.anchor_image
+        self.st['snapshot_anchor_retry_at'] = time.monotonic() - 1
+        self.run_frame()
+        self.assertIsNotNone(self.st.get('snapshot_anchor'))
+        self.assertEqual(self.st['attempts'], 1)
+        self.assertEqual(self.st['liveness_history'], [])
+        self.p._process_face.assert_not_called()  # An anchor is never evidence.
+        self.run_frame()
+        self.p._process_face.assert_called_once()
+
+    def test_unchanged_rejected_anchor_skips_repeat_inference(self):
+        self.anchor_faces = []
+        self.run_frame()
+        self.p.engine.detect_faces.reset_mock()
+        self.st['snapshot_anchor_retry_at'] = time.monotonic() - 1
+        self.p._process('e')
+        self.p.engine.detect_faces.assert_not_called()
+        self.assertIsNotNone(self.st.get('snapshot_anchor_retry_at'))
+        self.assertEqual(self.st['attempts'], 1)
+        self.p._process_face.assert_not_called()
+
+    def test_anchor_retry_keeps_original_context_and_request_bounds(self):
+        self.anchor_faces = []
+        self.run_frame()
+        self.st['snapshot_anchor_attempts'] = 12
+        self.st['snapshot_anchor_retry_at'] = time.monotonic() - 1
+        self.p._process('e')
+        self.p.frigate.association_frame.assert_called_once()
+        self.p._process_face.assert_not_called()
+        self.assertEqual(self.st['snapshot_association_reason'], 'association_anchor_unavailable')
+
+    def test_waiting_for_anchor_never_queues_early_or_refreshes_capture_time(self):
+        self.anchor_faces = []
+        self.run_frame()
+        consumed = self.st['live_snapshot_consumed_ts']
+        self.st['last_try'] = 0
+        self.st['live_snapshot_ts'] = time.time()
+        self.p._schedule_live_jobs()
+        self.assertTrue(self.p.queue.empty())
+        self.st['snapshot_anchor_retry_at'] = time.monotonic() - 1
+        self.st['live_snapshot_ts'] = time.time() - 11
+        self.p._process('e')
+        self.p.frigate.association_frame.assert_called_once()
+        self.assertEqual(self.st['live_snapshot_consumed_ts'], consumed)
+        self.assertEqual(self.st['liveness_history'], [])
+
     def test_anchor_retry_with_same_timestamp_collects_no_live_evidence(self):
         self.p.frigate.association_frame.side_effect = [None, self.anchor_image]
         self.run_frame()
@@ -261,6 +325,43 @@ class SnapshotAttributionTests(unittest.TestCase):
         self.assertEqual(self.p.access1.enqueue.call_args.args[0]['liveness_frames'], 3)
         self.assertEqual(self.p.access1.enqueue.call_args.args[0]['evidence_source'], 'secure_live_snapshot')
         self.p.frigate.association_frame.assert_called_once()
+
+    def test_recovered_anchor_still_requires_three_fresh_same_subject_live_samples(self):
+        self.anchor_faces = []
+        self.run_frame()
+        self.anchor_faces = [face()]
+        self.anchor_image = np.full((100, 100, 3), 150, dtype=np.uint8)
+        self.p.frigate.association_frame.return_value = self.anchor_image
+        self.st['snapshot_anchor_retry_at'] = time.monotonic() - 1
+        self.p._process('e')  # Retry with the already-consumed live timestamp.
+        del self.p._process_face
+        self.p.liveness = LivenessDetector(required_frames=2)
+        self.p.liveness.analyze = Mock(return_value={'state': 'live', 'live': True, 'score': .9, 'face_px': 80})
+        self.p.gallery = Mock()
+        self.p.gallery.match_candidates.return_value = [('subject', 'Subject', .8), ('other', 'Other', .1)]
+        self.p.gallery.match_ignored_detail.return_value = (0, None, None)
+        self.p.access1.enqueue = Mock()
+        self.p._publish_notification = Mock()
+        self.p._publish_recognition = Mock()
+        self.p._process('e')
+        self.p.liveness.analyze.assert_not_called()
+        for number in (1, 2):
+            self.run_frame(faces=[face((1, number / 100., 0))])
+            self.p.access1.enqueue.assert_not_called()
+        self.run_frame(faces=[face((1, .03, 0))])
+        self.p.access1.enqueue.assert_called_once()
+        evidence = self.p.access1.enqueue.call_args.args[0]
+        self.assertEqual(evidence['liveness_frames'], 3)
+        self.assertEqual(evidence['evidence_source'], 'secure_live_snapshot')
+        self.assertEqual(evidence['evidence_ts'], self.st['live_snapshot_ts'])
+        # Successful recognition may finish processing, but the original
+        # subject proof must survive in the queue and expire with the event.
+        guard = evidence['_snapshot_guard']
+        self.assertTrue(callable(guard))
+        self.assertTrue(self.st['done'])
+        self.assertTrue(guard())
+        self.st['ended'] = True
+        self.assertFalse(guard())
 
 
 if __name__ == '__main__':

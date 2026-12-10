@@ -51,6 +51,92 @@ class ReceiptTests(unittest.TestCase):
     ready=baseline.Access1Tests.ready
     event=baseline.Access1Tests.event
 
+    def test_snapshot_context_lost_while_queued_never_posts(self):
+        self.ready()
+        state = {'ended': False}
+        event = self.event()
+        event['_snapshot_guard'] = lambda: not state['ended']
+        self.integration.enqueue(event)
+        queued = self.integration._queue.get_nowait()
+        state['ended'] = True
+        result = self.integration.present(queued)
+        self.assertEqual((result['state'], result['reason']), ('blocked', 'live_context_changed'))
+        self.integration.transport.call.assert_not_called()
+
+    def test_snapshot_guard_missing_invalid_or_failed_cannot_authorize(self):
+        self.ready()
+        def broken():
+            raise RuntimeError('subject context unavailable')
+        for guard in (None, True, lambda: None, lambda: 1, broken):
+            with self.subTest(guard=guard):
+                event = self.event()
+                event['_snapshot_guard'] = guard
+                self.assertEqual(self.integration.present(event)['state'], 'blocked')
+        self.integration.transport.call.assert_not_called()
+
+    def test_snapshot_context_change_after_attempt_insert_never_posts(self):
+        self.ready()
+        state = {'valid': True}
+        event = self.event()
+        event['_snapshot_guard'] = lambda: state['valid']
+        original_timing = self.integration._timing
+        def during_prepare(event, stage, started):
+            original_timing(event, stage, started)
+            if stage == 'access1_pre_post':
+                state['valid'] = False
+        with patch.object(self.integration, '_timing', side_effect=during_prepare):
+            result = self.integration.present(event)
+        self.assertEqual((result['state'], result['reason']), ('blocked', 'live_context_changed'))
+        self.integration.transport.call.assert_not_called()
+        with self.audit._connection() as con:
+            self.assertEqual(con.execute('SELECT state FROM access1_attempts').fetchone(), ('blocked',))
+
+    def test_snapshot_expiry_during_database_work_never_posts(self):
+        self.ready()
+        event = self.event()
+        now = [event['evidence_ts']]
+        original_timing = self.integration._timing
+        def during_prepare(event, stage, started):
+            original_timing(event, stage, started)
+            if stage == 'access1_pre_post':
+                now[0] += 11
+        with patch('app.access1.time.time', side_effect=lambda: now[0]), \
+                patch.object(self.integration, '_timing', side_effect=during_prepare):
+            result = self.integration.present(event)
+        self.assertEqual(result['state'], 'blocked')
+        self.integration.transport.call.assert_not_called()
+
+    def test_snapshot_guard_remains_private_and_valid_request_still_posts_once(self):
+        self.ready()
+        event = self.event()
+        self.assertEqual(self.integration.present(event)['state'], 'accepted')
+        self.assertEqual(self.integration.present(event)['state'], 'duplicate')
+        self.integration.transport.call.assert_called_once()
+        payload = self.integration.transport.call.call_args.args[2]
+        self.assertNotIn('_snapshot_guard', payload)
+
+    def test_mapping_lookup_delay_cannot_outlive_snapshot_proof(self):
+        self.ready()
+        event = self.event()
+        now = [event['evidence_ts']]
+        valid = [True]
+        event['_snapshot_guard'] = lambda: valid[0]
+        original_person_id = self.integration.person_id
+        calls = [0]
+        def delayed_lookup(slug):
+            value = original_person_id(slug)
+            calls[0] += 1
+            if calls[0] == 2:
+                # The final mapping lookup can wait on the gallery lock/disk.
+                valid[0] = False
+                now[0] += 11
+            return value
+        with patch('app.access1.time.time', side_effect=lambda: now[0]), \
+                patch.object(self.integration, 'person_id', side_effect=delayed_lookup):
+            result = self.integration.present(event)
+        self.assertEqual(result['state'], 'blocked')
+        self.integration.transport.call.assert_not_called()
+
     def test_native_status_contract_and_unknown_rejection(self):
         transport=Transport.__new__(Transport)
         event_id='12345678-1234-1234-1234-123456789abc'

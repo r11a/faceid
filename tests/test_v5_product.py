@@ -89,6 +89,49 @@ class ProductV5Tests(unittest.TestCase):
         self.assertGreater(detector._session.tensor[0, 0].mean(), .9)
         self.assertLess(detector._session.tensor[0, 2].mean(), .1)
 
+    def test_liveness_rejects_invalid_thresholds_before_loading_model(self):
+        for threshold in (-.01, 1.01, float('-inf'), float('inf'), float('nan')):
+            with self.subTest(threshold=threshold), self.assertRaises(ValueError):
+                LivenessDetector(threshold=threshold)
+        for threshold in (0, .5, 1):
+            self.assertEqual(LivenessDetector(threshold=threshold).threshold, threshold)
+
+    def test_liveness_invalid_bbox_fails_closed_without_inference(self):
+        image = np.zeros((128, 128, 3), dtype=np.uint8)
+        for bbox in ([float('nan'), 20, 100, 100], [20, 20, float('inf'), 100],
+                     [20, 20, 100], [100, 20, 20, 100], [20, 20, 20, 100]):
+            with self.subTest(bbox=bbox):
+                detector = LivenessDetector()
+                detector._session = self._FakeSession([2., -1.])
+                face = type('Face', (), {'bbox': np.asarray(bbox)})()
+                result = detector.analyze(image, face)
+                self.assertEqual(result['state'], 'unavailable')
+                self.assertIsNone(result['live'])
+                self.assertIsNone(detector._session.tensor)
+                self.assertTrue(detector.last_error)
+
+    def test_liveness_minimum_size_counts_visible_pixels_before_reflection(self):
+        image = np.zeros((128, 128, 3), dtype=np.uint8)
+        for bbox in ([-37, 20, 63, 120], [65, 20, 165, 120],
+                     [20, -37, 120, 63], [20, 65, 120, 165]):
+            with self.subTest(bbox=bbox):
+                detector = LivenessDetector()
+                detector._session = self._FakeSession([2., -1.])
+                face = type('Face', (), {'bbox': np.asarray(bbox)})()
+                result = detector.analyze(image, face)
+                self.assertEqual(result['state'], 'insufficient')
+                self.assertEqual(result['face_px'], 63)
+                self.assertIsNone(result['live'])
+                self.assertIsNone(detector._session.tensor)
+
+    def test_liveness_edge_crop_with_64_visible_pixels_keeps_normal_inference(self):
+        detector = LivenessDetector()
+        detector._session = self._FakeSession([2., -1.])
+        face = type('Face', (), {'bbox': np.asarray([-36, 20, 64, 120])})()
+        result = detector.analyze(np.zeros((128, 128, 3), dtype=np.uint8), face)
+        self.assertEqual(result['state'], 'live')
+        self.assertEqual(result['face_px'], 64)
+
 
 if __name__ == "__main__":
     unittest.main()

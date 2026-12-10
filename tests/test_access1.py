@@ -47,6 +47,7 @@ class Access1Tests(unittest.TestCase):
     def event(self,**changes):
         return dict(event_id='frigate-event',slug='alice',camera='front',score=.8,evidence_ts=time.time(),
             evidence_source='secure_live_snapshot',liveness_confirmed=True,liveness_score=.9,liveness_frames=3,
+            _snapshot_guard=lambda: True,
             person_id=self.integration.person_id('alice'),camera_id=self.integration.config['cameras'].get('front'),**changes)
     def ready(self):
         self.integration.directory();self.integration.transport=Mock()

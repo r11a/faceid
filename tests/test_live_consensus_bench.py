@@ -5,8 +5,56 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 import numpy as np
 from app.mqtt_listener import EventProcessor
-from app.liveness import LivenessDetector
+from app.liveness import LivenessDetector, qualified_live_consensus
 from urllib3.exceptions import InsecureRequestWarning
+
+class QualifiedLiveConsensusTests(unittest.TestCase):
+    live = {'state': 'live', 'live': True, 'score': .9}
+
+    def test_failed_sample_keeps_its_state_and_does_not_count_as_live(self):
+        detector = LivenessDetector()
+        for failed, expected_state in (
+            ({'state': 'spoof', 'live': False, 'score': .1}, 'spoof'),
+            ({'state': 'unavailable', 'live': None, 'score': None}, 'unavailable'),
+            ({'state': 'insufficient', 'live': None, 'score': None}, 'pending'),
+        ):
+            with self.subTest(state=expected_state):
+                result = qualified_live_consensus(detector, [self.live, failed, self.live])
+                self.assertFalse(result['confirmed'])
+                self.assertEqual(result['state'], expected_state)
+                self.assertEqual(result['live_frames'], 2)
+                self.assertEqual(result['spoof_frames'], int(failed['live'] is False))
+
+    def test_stricter_window_retains_failure_until_three_new_live_samples(self):
+        detector = LivenessDetector(required_frames=2)
+        for failed, expected_state in (
+            ({'state': 'spoof', 'live': False, 'score': .1}, 'spoof'),
+            ({'state': 'unavailable', 'live': None, 'score': None}, 'unavailable'),
+        ):
+            with self.subTest(state=expected_state):
+                history = [failed, self.live, self.live]
+                result = qualified_live_consensus(detector, history)
+                self.assertFalse(result['confirmed'])
+                self.assertEqual(result['state'], expected_state)
+                self.assertEqual(result['live_frames'], 2)
+                history.append(self.live)
+                result = qualified_live_consensus(detector, history)
+                self.assertTrue(result['confirmed'])
+                self.assertEqual(result['state'], 'live')
+                self.assertEqual(result['live_frames'], 3)
+                self.assertEqual(result['spoof_frames'], 0)
+
+    def test_progress_counts_only_the_required_window_and_keeps_stricter_requirements(self):
+        for configured, requested, required in ((2, 2, 3), (4, 3, 4), (3, 5, 5)):
+            with self.subTest(configured=configured, requested=requested):
+                detector = LivenessDetector(required_frames=configured)
+                result = qualified_live_consensus(detector, [self.live] * (required - 1), requested)
+                self.assertFalse(result['confirmed'])
+                self.assertEqual(result['state'], 'pending')
+                self.assertEqual(result['required_frames'], required)
+                result = qualified_live_consensus(detector, [self.live] * (required + 2), requested)
+                self.assertTrue(result['confirmed'])
+                self.assertEqual(result['live_frames'], required)
 
 class LiveConsensusTests(unittest.TestCase):
     def setup_processor(self):

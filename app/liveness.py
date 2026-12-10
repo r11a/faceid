@@ -33,6 +33,8 @@ class LivenessDetector:
         self.model_path = Path(model_path)
         self.enabled = bool(enabled)
         self.threshold = float(threshold)
+        if not math.isfinite(self.threshold) or not 0 <= self.threshold <= 1:
+            raise ValueError("threshold must be a finite number from 0 to 1")
         self.required_frames = max(2, min(int(required_frames), 8))
         self._session = None
         self._lock = threading.RLock()
@@ -78,7 +80,11 @@ class LivenessDetector:
     def _crop(image: np.ndarray, bbox, expansion: float = 1.5):
         height, width = image.shape[:2]
         x1, y1, x2, y2 = (float(value) for value in bbox)
-        face_size = int(min(x2 - x1, y2 - y1))
+        if not all(math.isfinite(value) for value in (x1, y1, x2, y2)) or x2 <= x1 or y2 <= y1:
+            raise ValueError("invalid liveness face bounding box")
+        # Reflected context must never count as captured face detail.
+        face_size = int(min(max(0, min(width, x2) - max(0, x1)),
+                            max(0, min(height, y2) - max(0, y1))))
         if face_size < MIN_PAD_FACE_PX:
             return None, face_size
         size = max(1, int(max(x2 - x1, y2 - y1) * expansion))
@@ -118,13 +124,14 @@ class LivenessDetector:
     def analyze(self, image: np.ndarray, face) -> dict:
         if not self.enabled:
             return {"state": "disabled", "live": None, "score": None}
-        crop, face_px = self._crop(image, face.bbox)
-        if crop is None:
-            return {
-                "state": "insufficient", "live": None, "score": None,
-                "face_px": face_px, "message": f"face must be at least {MIN_PAD_FACE_PX}px",
-            }
+        face_px = None
         try:
+            crop, face_px = self._crop(image, face.bbox)
+            if crop is None:
+                return {
+                    "state": "insufficient", "live": None, "score": None,
+                    "face_px": face_px, "message": f"face must be at least {MIN_PAD_FACE_PX}px",
+                }
             session = self._runtime()
             input_name = session.get_inputs()[0].name
             logits = session.run(None, {input_name: self._preprocess(crop)})[0][0]
@@ -184,7 +191,12 @@ def qualified_live_consensus(detector, history, required=3):
     """Shared diagnostic/stream minimum; caller owns subject and frame uniqueness."""
     required=max(3,int(required),int(detector.required_frames))
     result=detector.consensus(history)
-    confirmed=len(history)>=required and all(item.get('live') is True for item in history[-required:])
-    result.update(confirmed=confirmed,required_frames=required,live_frames=len(history),
-                  state='live' if confirmed else 'pending')
+    recent=history[-required:]
+    live_count=sum(item.get('live') is True for item in recent)
+    spoof_count=sum(item.get('live') is False for item in recent)
+    unavailable=any(item.get('state') == 'unavailable' for item in recent)
+    confirmed=len(history)>=required and all(item.get('live') is True for item in recent)
+    result.update(confirmed=confirmed,required_frames=required,live_frames=live_count,
+                  spoof_frames=spoof_count,
+                  state='live' if confirmed else 'unavailable' if unavailable else 'spoof' if spoof_count else 'pending')
     return result
