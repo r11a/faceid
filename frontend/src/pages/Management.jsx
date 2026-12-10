@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { assetUrl } from "../api.js";
 import { useResource } from "../hooks.js";
+import { hasPermission } from "../permissions.js";
 import { Badge, Empty, ErrorState, Loading, Metric, PageHeader, Panel, dateTime, percent, useToast } from "../ui.jsx";
 
 const BACKEND_LABELS = {
@@ -25,12 +26,18 @@ const FALLBACK_LABELS = {
   openvino_cpu_runtime_failed: "מנוע OpenVINO במעבד הפסיק לפעול במהלך הזיהוי",
 };
 
-export function HealthPage() {
+export function HealthPage({ session } = {}) {
+  const canAdmin = hasPermission(session, '*');
   const health = useResource("health", { poll: 10000 });
-  const report = useResource("system-report", { poll: 20000 });
-  if (health.loading || report.loading) return <Loading text="בודק את כל רכיבי המערכת…" />;
-  if (health.error || report.error) return <ErrorState error={health.error || report.error} retry={() => { health.reload(); report.reload(); }} />;
+  const report = useResource("system-report", { poll: 20000, enabled: canAdmin });
+  if (health.loading || (canAdmin && report.loading)) return <Loading text="בודק את כל רכיבי המערכת…" />;
+  if (health.error || (canAdmin && report.error)) return <ErrorState error={health.error || report.error} retry={() => { health.reload(); if (canAdmin) report.reload(); }} />;
   const h = health.data || {};
+  if (!canAdmin) return <>
+    <PageHeader eyebrow="תקינות" title="מצב FaceID" description="בדיקת זמינות בסיסית. פרטי חיבורים ואבחון זמינים למנהל המערכת." actions={<button className="button secondary" onClick={health.reload}><RefreshCw />רענון</button>} />
+    <Panel><h2>{h.status === 'ok' ? 'FaceID זמין' : 'מצב השירות לא דווח'}</h2><p>גרסה {h.version || '—'}</p></Panel>
+    <Metric icon={Gauge} label="ממתינים לבדיקה" value={h.queue ?? '—'} />
+  </>;
   const r = report.data || {};
   const frigateOk = r.frigate?.reachable === true;
   const mqttOk = r.mqtt?.connected === true;
@@ -77,11 +84,12 @@ export function AutomationsPage() {
   const toast = useToast();
   const copy = async (value, id) => { await navigator.clipboard.writeText(value); setCopied(id); toast("שם הישות הועתק"); window.setTimeout(() => setCopied(""), 1800); };
   const mqtt = health.data?.mqtt || {};
+  const mqttKnown = typeof mqtt.connected === "boolean";
   if (health.loading || users.loading) return <Loading />;
   if (health.error || users.error) return <ErrorState error={health.error || users.error} retry={() => { health.reload(); users.reload(); }} />;
   return <>
     <PageHeader eyebrow="Home Assistant" title="אוטומציות" description="אירוע הזיהוי נשלח מיד לאחר אישור הזהות, ללא המתנה לסיום האירוע." />
-    <Panel className="integration-status"><span className={`integration-icon ${mqtt.connected !== true ? "bad" : "good"}`}><Radio /></span><div><h2>{mqtt.connected !== true ? "MQTT אינו מחובר" : "Home Assistant מחובר"}</h2><p>{mqtt.connected !== true ? "בדוק את פרטי MQTT בהגדרות התוסף." : "החיבור לברוקר פעיל. בדוק את הישויות באינטגרציית MQTT ב־Home Assistant."}</p></div><Badge tone={mqtt.connected !== true ? "danger" : "success"}>{mqtt.connected !== true ? "דורש טיפול" : "פעיל"}</Badge></Panel>
+    <Panel className="integration-status"><span className={`integration-icon ${mqttKnown ? mqtt.connected ? "good" : "bad" : ""}`}><Radio /></span><div><h2>{!mqttKnown ? "מצב החיבור אינו זמין" : mqtt.connected ? "Home Assistant מחובר" : "MQTT אינו מחובר"}</h2><p>{!mqttKnown ? "מנהל המערכת יכול לבדוק את מצב MQTT במסך התקינות." : mqtt.connected ? "החיבור לברוקר פעיל. בדוק את הישויות באינטגרציית MQTT ב־Home Assistant." : "בדוק את פרטי MQTT בהגדרות התוסף."}</p></div><Badge tone={!mqttKnown ? "neutral" : mqtt.connected ? "success" : "danger"}>{!mqttKnown ? "לא דווח" : mqtt.connected ? "פעיל" : "דורש טיפול"}</Badge></Panel>
     <div className="automation-grid">{automationIdeas.map((item, index) => <Panel key={item.title}><span className={`automation-icon tone-${index}`}><item.icon /></span><h2>{item.title}</h2><div className="automation-flow"><span><small>כאשר</small>{item.trigger}</span><i>←</i><span><small>אז</small>{item.action}</span></div><button className="entity-copy" onClick={() => copy(item.sensor, String(index))}><code>{item.sensor}</code>{copied === String(index) ? <Check /> : <Copy />}</button></Panel>)}</div>
     <Panel><div className="panel-heading"><div><span className="eyebrow">ישויות לפי אדם</span><h2>{users.data?.users?.length || 0} אנשים זמינים לאוטומציות</h2></div></div><div className="entity-table">{(users.data?.users || []).map((person) => <div key={person.slug}><span className="entity-avatar">{person.photo ? <img src={assetUrl(person.photo)} alt="" /> : person.name.slice(0, 2)}</span><span><b>{person.name}</b><small>מיקום אחרון, זמן, נוכחות, הופעות וציון ממוצע</small></span><code>sensor.faceid_{person.slug}_last_seen</code><button className="icon-button" onClick={() => copy(`sensor.faceid_${person.slug}_last_seen`, person.slug)}>{copied === person.slug ? <Check /> : <Copy />}</button></div>)}</div></Panel>
   </>;

@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { AlertCircle, CheckCircle2, Info, LoaderCircle, MoreHorizontal, X } from "lucide-react";
 
 const ToastContext = createContext(() => {});
@@ -19,7 +20,7 @@ export function ToastProvider({ children }) {
       {items.map((item) => <div className={`toast ${item.kind}`} key={item.id}>
         {item.kind === "error" ? <AlertCircle /> : item.kind === "info" ? <Info /> : <CheckCircle2 />}
         <span>{item.message}</span>
-        <button onClick={() => setItems((current) => current.filter((row) => row.id !== item.id))}><X /></button>
+        <button aria-label="סגירת הודעה" onClick={() => setItems((current) => current.filter((row) => row.id !== item.id))}><X /></button>
       </div>)}
     </div>
   </ToastContext.Provider>;
@@ -109,11 +110,11 @@ export function Empty({ icon: Icon = Info, title, text, action }) {
 }
 
 export function Loading({ text = "טוען נתונים…" }) {
-  return <div className="loading"><LoaderCircle className="spin" /><span>{text}</span></div>;
+  return <div className="loading" role="status"><LoaderCircle className="spin" /><span>{text}</span></div>;
 }
 
 export function ErrorState({ error, retry }) {
-  return <div className="error-state"><AlertCircle /><div><b>לא הצלחנו לטעון את המסך</b><p>{error?.message || "שגיאה לא ידועה"}</p></div>{retry && <button className="button secondary" onClick={retry}>נסה שוב</button>}</div>;
+  return <div className="error-state" role="alert"><AlertCircle /><div><b>לא הצלחנו לטעון את המסך</b><p>{error?.message || "שגיאה לא ידועה"}</p></div>{retry && <button className="button secondary" onClick={retry}>נסה שוב</button>}</div>;
 }
 
 export function Badge({ children, tone = "neutral" }) {
@@ -127,27 +128,39 @@ export function Metric({ icon: Icon, label, value, note, tone = "green" }) {
 }
 
 export function Modal({ title, subtitle, children, onClose, wide = false }) {
+  const titleId = useId();
+  const dialog = useRef(null);
+  const overlay = typeof document === "undefined" ? null : document.getElementById?.("workspace-dialogs");
   useEffect(() => {
-    if (typeof document === "undefined") return undefined;
+    if (!dialog.current || typeof document === "undefined") return undefined;
+    const previous = document.activeElement;
     if (modalScrollLocks++ === 0) {
       previousBodyOverflow = document.body.style.overflow;
       document.body.style.overflow = "hidden";
     }
+    if (!dialog.current.contains(previous)) dialog.current.focus();
     return () => {
       if (--modalScrollLocks === 0) document.body.style.overflow = previousBodyOverflow;
+      if (previous?.isConnected) previous.focus();
     };
   }, []);
-  useEffect(() => {
-    const close = (event) => event.key === "Escape" && onClose();
-    window.addEventListener("keydown", close);
-    return () => window.removeEventListener("keydown", close);
-  }, [onClose]);
-  return <div className="modal-backdrop" onMouseDown={onClose}>
-    <div className={`modal ${wide ? "wide" : ""}`} onMouseDown={(event) => event.stopPropagation()} role="dialog" aria-modal="true">
-      <header><div><h2>{title}</h2>{subtitle && <p>{subtitle}</p>}</div><button className="icon-button" onClick={onClose} aria-label="סגירה"><X /></button></header>
+  const onKeyDown = event => {
+    if (event.defaultPrevented) return;
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); return; }
+    if (event.key !== "Tab") return;
+    const elements = [...dialog.current.querySelectorAll('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),summary,[tabindex="0"]')]
+      .filter(element => element.getClientRects().length > 0);
+    const first = elements[0], last = elements[elements.length - 1];
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog.current)) { event.preventDefault(); last?.focus(); }
+    if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+  };
+  const content = <div className="modal-backdrop" onMouseDown={onClose}>
+    <div ref={dialog} tabIndex={-1} aria-labelledby={titleId} className={`modal ${wide ? "wide" : ""}`} onMouseDown={event => event.stopPropagation()} onKeyDown={onKeyDown} role="dialog" aria-modal="true">
+      <header><div><h2 id={titleId}>{title}</h2>{subtitle && <p>{subtitle}</p>}</div><button className="icon-button" onClick={onClose} aria-label="סגירה"><X /></button></header>
       <div className="modal-body" tabIndex={0} aria-label="תוכן החלון">{children}</div>
     </div>
   </div>;
+  return overlay ? createPortal(content, overlay) : content;
 }
 
 export function Segmented({ value, onChange, options }) {

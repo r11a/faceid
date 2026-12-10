@@ -49,10 +49,15 @@ def sighting(*, source, event_id, camera, kind, label='person', start_time=None,
 
 def from_frigate(after, kind, retained=False) -> dict:
     after = after if isinstance(after, dict) else {}
-    return sighting(source=FRIGATE, event_id=after.get('id'), camera=after.get('camera'), kind=kind,
+    result = sighting(source=FRIGATE, event_id=after.get('id'), camera=after.get('camera'), kind=kind,
                     label=after.get('label'), start_time=after.get('start_time'),
                     ended=bool(after.get('end_time')), false_positive=bool(after.get('false_positive')),
                     retained=retained, box=frigate_box(after))
+    if not result['box'] and after.get('frame_time') is not None:
+        result['frame_time'] = after['frame_time']
+    if type(after.get('end_time')) in (int, float) and math.isfinite(after['end_time']) and after['end_time'] > 0:
+        result['end_time'] = after['end_time']
+    return result
 
 
 class FrigateMqttSource:

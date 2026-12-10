@@ -14,7 +14,7 @@ import numpy as np
 import requests
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from . import logbuffer, VERSION
 from .engine import FaceEngine, crop_face, find_face_padded
@@ -33,6 +33,7 @@ from .acquisition_diagnostics import register_acquisition_routes
 from .recognition_capture import emit as recognition_capture_emit, active as recognition_capture_active
 from .camera_profiles import profile_capture_fields
 from .camera_calibration import CameraCalibration, CalibrationUnavailable
+from .bot_api import register as register_bot_routes, WEBHOOK_PATH as BOT_WEBHOOK_PATH
 from pathlib import Path as _P
 
 log = logging.getLogger("faceid.web")
@@ -59,6 +60,7 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
     register_realtime_routes(app, processor)
     register_alert_routes(app, processor, gallery)
     register_acquisition_routes(app, processor, static_dir)
+    register_bot_routes(app, cfg, engine, gallery, processor, data_dir)
     capture_previews: dict[str, tuple[float, bytes]] = {}
     capture_preview_lock = threading.Lock()
 
@@ -71,23 +73,15 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
 
         @app.middleware("http")
         async def basic_auth(request, call_next):
+            if request.url.path == BOT_WEBHOOK_PATH:
+                return await call_next(request)  # Exact provider endpoint verifies challenge/HMAC itself.
             header = request.headers.get("authorization", "")
             if header.startswith("Basic ") and secrets.compare_digest(header[6:], expected):
                 return await call_next(request)
             return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="FaceID"'})
 
-    access_control = getattr(processor, "access_control", None)
-    if access_control is not None:
-        @app.middleware("http")
-        async def role_guard(request, call_next):
-            if not access_control.allowed(
-                request.headers, path=request.url.path, method=request.method,
-            ):
-                return JSONResponse(
-                    {"detail": "Your FaceID role does not allow this action"},
-                    status_code=403,
-                )
-            return await call_next(request)
+    from .access_control import register as register_roles
+    register_roles(app, processor)
 
     @app.get("/media/{kind}/{item_path:path}")
     def media(kind: str, item_path: str):
@@ -1342,14 +1336,6 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
             ),
         }
 
-    @app.get("/api/session")
-    def session(request: Request):
-        service = getattr(processor, "access_control", None)
-        return service.session(request.headers) if service else {
-            "id": "local", "name": "Home Assistant", "role": "admin",
-            "tabs": ["*"], "enforced": False,
-        }
-
     @app.get("/api/access-policy")
     def access_policy():
         service = getattr(processor, "access_control", None)
@@ -1452,6 +1438,10 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         require_second_factor: bool = True
         liveness_mode: str | None = None
         roi: list[float] | None = None
+
+    class CameraRoleBody(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        role: str
 
     def _camera_names():
         names = set(getattr(processor, "cameras", set()) or set())
@@ -1589,8 +1579,13 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
             raise HTTPException(400, str(exc)) from exc
 
     @app.get("/api/cameras/studio")
-    def camera_studio(days: int = 7):
+    def camera_studio(request: Request, days: int = 7):
         profiles = getattr(processor, "camera_profiles", None)
+        session = getattr(request.state, "faceid_session", {})
+        if session.get("enforced") and session.get("role") == "viewer":
+            cameras = [{"camera":camera, "liveness_mode":profiles.get(camera)["liveness_mode"] if profiles else "advisory"}
+                       for camera in _camera_names()]
+            return {"window_days":max(1, min(days, 90)), "cameras":cameras}
         funnels = {
             row["camera"]: row for row in (
                 processor.audit.camera_funnels(days) if processor.audit else []
@@ -1629,49 +1624,62 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         return await request_validation_exception_handler(request,exc)
 
     @app.post("/api/cameras/{camera}/profile")
-    async def save_camera_profile(camera: str, body: CameraProfileBody, request: Request):
+    async def save_camera_profile(camera: str, body: CameraProfileBody | CameraRoleBody, request: Request):
+        role_only = isinstance(body, CameraRoleBody)
+        requested_source = None if role_only else body.observation_source
+        requested_trust = None if role_only else body.trust_local_video_network
         recognition_capture_emit(processor, None, camera, 'profile_save_requested',
-            requested_source=body.observation_source, requested_trust=body.trust_local_video_network)
+            requested_source=requested_source, requested_trust=requested_trust)
         profiles = getattr(processor, "camera_profiles", None)
         if profiles is None:
             recognition_capture_emit(processor, None, camera, 'profile_save_failed',
                                      http_status=503, reason='profiles_unavailable')
             raise HTTPException(503, "Camera profiles are unavailable")
         try:
-            existing = profiles.get(camera)
+            existing = None if role_only else profiles.get(camera)
         except Exception:
             recognition_capture_emit(processor, None, camera, 'profile_save_failed',
                                      http_status=500, reason='profile_read_failed')
             raise
-        if ((body.observation_source is not None and body.observation_source != existing.get('observation_source','snapshots'))
-                or (body.trust_local_video_network is not None and body.trust_local_video_network != existing.get('trust_local_video_network',False))
+        if (role_only
+                or (requested_source is not None and requested_source != existing.get('observation_source','snapshots'))
+                or (requested_trust is not None and requested_trust != existing.get('trust_local_video_network',False))
                 or body.direct_rtsp_url is not None or body.clear_direct_rtsp):
-            from .access1_admin import require_pairing_admin
+            from .access1_admin import require_pairing_admin, require_setup_admin
             try:
-                await require_pairing_admin(request)
+                require_admin = require_setup_admin if role_only else require_pairing_admin
+                await require_admin(request)
             except HTTPException as exc:
                 recognition_capture_emit(processor, None, camera, 'profile_save_failed',
                                          http_status=exc.status_code, reason='profile_admin_required')
                 raise
         try:
-            profile = profiles.update(
-                camera, min_face_px=body.min_face_px, role=body.role,
-                observation_source=body.observation_source,
-                trust_local_video_network=body.trust_local_video_network,
-                direct_rtsp_url=body.direct_rtsp_url, clear_direct_rtsp=body.clear_direct_rtsp,
-                mode=body.mode, night_min_face_px=body.night_min_face_px,
-                burst_frames=body.burst_frames,
-                high_resolution=body.high_resolution,
-                fast_recognition=body.fast_recognition,
-                recognition_mode=body.recognition_mode,
-                recognition_interval_seconds=body.recognition_interval_seconds,
-                recognition_rearm_seconds=body.recognition_rearm_seconds,
-                critical=body.critical,
-                require_second_factor=body.require_second_factor,
-                liveness_mode=body.liveness_mode,
-                roi=body.roi,
-                enabled=body.enabled,
-            )
+            if role_only:
+                try:
+                    profile = profiles.set_role(camera, body.role)
+                except OSError:
+                    recognition_capture_emit(processor, None, camera, 'profile_save_failed',
+                                             http_status=503, reason='profile_persistence_failed')
+                    raise HTTPException(503, "Camera profiles are unavailable") from None
+            else:
+                profile = profiles.update(
+                    camera, min_face_px=body.min_face_px, role=body.role,
+                    observation_source=requested_source,
+                    trust_local_video_network=requested_trust,
+                    direct_rtsp_url=body.direct_rtsp_url, clear_direct_rtsp=body.clear_direct_rtsp,
+                    mode=body.mode, night_min_face_px=body.night_min_face_px,
+                    burst_frames=body.burst_frames,
+                    high_resolution=body.high_resolution,
+                    fast_recognition=body.fast_recognition,
+                    recognition_mode=body.recognition_mode,
+                    recognition_interval_seconds=body.recognition_interval_seconds,
+                    recognition_rearm_seconds=body.recognition_rearm_seconds,
+                    critical=body.critical,
+                    require_second_factor=body.require_second_factor,
+                    liveness_mode=body.liveness_mode,
+                    roi=body.roi,
+                    enabled=body.enabled,
+                )
         except ValueError as exc:
             recognition_capture_emit(processor, None, camera, 'profile_save_failed',
                                      http_status=400, reason='profile_validation_failed')
@@ -1690,10 +1698,10 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
                 status = profiles.read_status() if hasattr(profiles, 'read_status') else {}
                 recognition_capture_emit(processor, None, camera, 'profile_save_result', http_status=200,
                     saved_source=safe['source'], saved_trust=safe['trust'],
-                    requested_source=body.observation_source, requested_trust=body.trust_local_video_network,
+                    requested_source=requested_source, requested_trust=requested_trust,
                     persisted_source=persisted_safe['source'], persisted_trust=persisted_safe['trust'],
-                    source_matches_request=body.observation_source is None or persisted_safe['source'] == body.observation_source,
-                    trust_matches_request=body.trust_local_video_network is None or persisted_safe['trust'] == body.trust_local_video_network,
+                    source_matches_request=requested_source is None or persisted_safe['source'] == requested_source,
+                    trust_matches_request=requested_trust is None or persisted_safe['trust'] == requested_trust,
                     profile_read_status=status.get('status', 'unknown'), profile_fallback_used=status.get('fallback_used', False),
                     profile_revision=persisted_safe['profile_revision'])
             except Exception:
@@ -2007,7 +2015,10 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         )
 
     @app.get("/api/health")
-    def health():
+    def health(request: Request):
+        session = getattr(request.state, "faceid_session", {})
+        if session.get("enforced") and session.get("role") != "admin":
+            return {"status":"ok","version":VERSION,"queue":len(list((data_dir / "unknowns").glob("*.json")))}
         # "queue" ist die Review-Queue — das ist es, was der Header zeigt. Die interne
         # Verarbeitungs-Warteschlange steht separat unter "processing".
         jobs = processor.audit.pending_jobs() if processor.audit else []

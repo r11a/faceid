@@ -33,7 +33,7 @@ class Gallery:
 class Access1Tests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
-        self.gallery=Gallery(self.root);self.audit=Audit(self.root/'audit.db');self.processor=Mock()
+        self.gallery=Gallery(self.root);self.audit=Audit(self.root/'audit.db');self.processor=Mock(setup_walk_test=None)
         self.processor.frigate.base='https://frigate.internal:8971'
         self.processor.frigate.secure_mode=True
         self.processor.frigate.verify_tls=True
@@ -51,6 +51,32 @@ class Access1Tests(unittest.TestCase):
     def ready(self):
         self.integration.directory();self.integration.transport=Mock()
         self.integration.transport.call.return_value={'status':'accepted'}
+
+    def test_walk_test_started_after_enqueue_blocks_pending_post(self):
+        from app.setup_wizard import WalkTest
+        self.ready()
+        walk = self.processor.setup_walk_test = WalkTest()
+        self.integration.enqueue(self.event())
+        queued = self.integration._queue.get_nowait()
+        walk.start('front')
+        result = self.integration.present(queued)
+        self.assertEqual((result['state'], result['reason']), ('blocked', 'walk_test_active'))
+        self.integration.transport.call.assert_not_called()
+        self.assertTrue(queued['_post_gate'].is_set())
+        with self.audit._connection() as con:
+            self.assertEqual(con.execute('SELECT state FROM access1_attempts').fetchone(), ('blocked',))
+
+    def test_walk_test_cannot_start_while_post_is_already_in_flight(self):
+        from app.setup_wizard import WalkTest, WalkTestConflict
+        self.ready()
+        walk = self.processor.setup_walk_test = WalkTest()
+        def post(*args):
+            with self.assertRaises(WalkTestConflict):
+                walk.start('front')
+            return {'status':'accepted'}
+        self.integration.transport.call.side_effect = post
+        self.assertEqual(self.integration.present(self.event())['state'], 'accepted')
+        self.assertTrue(walk.start('front')['active'])
 
     def test_recent_recordings_never_submit_even_with_legacy_live_label_or_secure_off(self):
         self.ready()

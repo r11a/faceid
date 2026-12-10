@@ -3,7 +3,8 @@ import threading
 import time
 import math
 import logging
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
+from hashlib import sha256
 _LOGGER=logging.getLogger(__name__)
 # FFmpeg decoder threads per reader. One thread fell slowly behind a full
 # resolution Entrance stream on the N100 (~15 ms of lag per second).
@@ -35,24 +36,32 @@ DRIFT_WINDOW = 10.0  # seconds of blocking reads over which stream clock drift i
 # no drift following). Read when each connection opens; False is exactly 6.9.4.
 STRICT_LAG = True
 GPU_RETRY_SECONDS = 600
-_gpu = {'failures': 0, 'retry_at': 0.0, 'checksum': None, 'active_logged': False, 'stall_logged': 0.0}
+GPU_FAILURE_SOURCE_LIMIT = 64
+_gpu = {'checksum': None, 'active_logged': False, 'stall_logged': 0.0}
+_gpu_failures = OrderedDict()  # (device, URL digest) -> (failures, retry deadline)
 _gpu_lock = threading.Lock()
+
+
+def _gpu_source(url, device):
+    return device, sha256(url.encode('utf-8')).digest()
 
 
 def open_capture(url, decode=None, *, software_factory=None):
     """GPU source when enabled and not recently failed; else the OpenCV CPU decoder."""
     gpu, width, step = (GPU_DECODE, DECODE_WIDTH, DECODE_STEP) if decode is None else decode
-    with _gpu_lock:
-        try_gpu = gpu and time.monotonic() >= _gpu['retry_at']
-        # Some FFmpeg builds lack showinfo's checksum option: alternate until one works.
-        checksum = _gpu['checksum'] if _gpu['checksum'] is not None else _gpu['failures'] % 2 == 0
-    device = render_device() if try_gpu else None
+    device = render_device() if gpu else None
     if device:
-        try:
-            return VaapiCapture(url, width=width, step=step, device=device,
-                                checksum_option=checksum)
-        except OSError:
-            _gpu_result(None)
+        with _gpu_lock:
+            failures, retry_at = _gpu_failures.get(_gpu_source(url, device), (0, 0.0))
+            # Some FFmpeg builds lack showinfo's checksum option. Until the
+            # working command is known, alternate on each source's next attempt.
+            checksum = _gpu['checksum'] if _gpu['checksum'] is not None else failures % 2 == 0
+        if time.monotonic() >= retry_at:
+            try:
+                return VaapiCapture(url, width=width, step=step, device=device,
+                                    checksum_option=checksum)
+            except OSError:
+                _gpu_result(url, None, device=device)
     if software_factory is not None:
         return software_factory(url, width, step)
     return cv2.VideoCapture(url, cv2.CAP_FFMPEG, [
@@ -65,6 +74,7 @@ def open_capture(url, decode=None, *, software_factory=None):
 def _gpu_started(capture):
     """Log once that GPU decoding delivers frames."""
     with _gpu_lock:
+        _gpu['checksum'] = capture.checksum_option
         if _gpu['active_logged']:
             return
         _gpu['active_logged'] = True
@@ -74,26 +84,37 @@ def _gpu_started(capture):
                  f'{width} px wide' if width else 'native size', step)
 
 
-def _gpu_result(capture):
+def _gpu_result(url, capture, *, device=None):
     """Record whether a GPU source delivered frames; fall back after repeated failures."""
-    if capture is not None and (not isinstance(capture, VaapiCapture) or not capture.device):
+    if capture is not None:
+        if not isinstance(capture, VaapiCapture):
+            return
+        device = capture.device
+    if not device:
         return
+    key = _gpu_source(url, device)
     with _gpu_lock:
         if capture is not None and capture.frames:
-            _gpu['failures'] = 0
+            _gpu_failures.pop(key, None)
             _gpu['checksum'] = capture.checksum_option
             if getattr(capture, 'stalled', False) and time.monotonic() - _gpu['stall_logged'] >= 60:
                 _gpu['stall_logged'] = time.monotonic()
                 _LOGGER.info('Stream reader: GPU stream stalled after %d frames; reconnecting',
                              capture.frames)
             return
-        _gpu['failures'] += 1
-        if _gpu['failures'] >= 3:
-            _gpu['failures'] = 0
-            _gpu['retry_at'] = time.monotonic() + GPU_RETRY_SECONDS
-            _gpu['active_logged'] = False
-            _LOGGER.warning('Stream reader: GPU decode unavailable; using CPU decode for %s s',
+        failures, retry_at = _gpu_failures.get(key, (0, 0.0))
+        now = time.monotonic()
+        if now < retry_at:
+            return
+        failures += 1
+        if failures >= 3:
+            failures, retry_at = 0, now + GPU_RETRY_SECONDS
+            _LOGGER.warning('Stream reader: GPU decode unavailable for one source; using CPU decode for %s s',
                             GPU_RETRY_SECONDS)
+        _gpu_failures[key] = (failures, retry_at)
+        _gpu_failures.move_to_end(key)
+        if len(_gpu_failures) > GPU_FAILURE_SOURCE_LIMIT:
+            _gpu_failures.popitem(last=False)
 
 
 def decoder_position_ms(capture):
@@ -238,24 +259,50 @@ class LiveFrameReader:
     def frame_record(self):
         """Internal bounded BGR evidence, never a capture-time claim."""
         with self.lock:
-            if self.stopped.is_set() or self.state != 'streaming' or self.decoded is None:
-                return None
-            if not 0 <= time.monotonic()-self.decoded['arrived'] <= self.max_age:
+            if self.decoded is None or not self._record_is_current(self.decoded):
                 return None
             record = dict(self.decoded)
+            record.pop('_detections', None)
         # Check only frames actually requested by inference, outside the reader
         # lock. The decoder keeps draining; JPEG-only consumers need no check.
         structured = record.pop('_structured', None)
         if structured is None:
             structured = frame_detail(record['image'])['detail'] == 'structured'
         with self.lock:
-            if (self.stopped.is_set() or self.state != 'streaming' or
-                    self.generation != record['generation'] or
-                    not 0 <= time.monotonic()-record['arrived'] <= self.max_age):
+            if not self._record_is_current(record):
                 return None
             if self.decoded is not None and self.decoded['sequence'] == record['sequence']:
                 self.decoded['_structured'] = structured
         return record if structured else None
+
+    def _record_is_current(self, record):
+        return (not self.stopped.is_set() and self.state == 'streaming'
+                and 0 <= time.monotonic() - record['arrived'] <= self.max_age
+                and self.generation == record['generation'])
+
+    def record_is_current(self, record):
+        """Recheck continuity after work while allowing newer frames on this connection."""
+        with self.lock:
+            return self._record_is_current(record)
+
+    def _is_latest_record(self, record):
+        latest = self.decoded
+        return (latest is not None and latest['image'] is record['image']
+                and latest['sequence'] == record['sequence'] and self._record_is_current(record))
+
+    def frame_detections(self, record, backend):
+        """Detector-only cache for the one latest image; the engine owns the copies."""
+        with self.lock:
+            if self._is_latest_record(record):
+                cache = self.decoded.get('_detections')
+                if cache is not None and cache[0] == backend:
+                    return cache[1]
+        return None
+
+    def remember_frame_detections(self, record, backend, faces):
+        with self.lock:
+            if self._is_latest_record(record):
+                self.decoded['_detections'] = (backend, faces)
 
     def report(self):
         with self.lock:
@@ -388,12 +435,15 @@ class LiveFrameReader:
             finally:
                 with self.lock:
                     self._capture = None
-                if capture is not None:
-                    _gpu_result(capture)
-                    capture.release()
-                with self.lock:
+                    # Retire evidence before waiting for decoder teardown.
+                    if self.decoded is not None:
+                        self.generation += 1
                     self.state, self.latest = "unavailable", None
                     self.decoded = None
+                if capture is not None:
+                    if not self.stopped.is_set() or getattr(capture, 'frames', 0):
+                        _gpu_result(self.url, capture)
+                    capture.release()
             if self.stopped.is_set():
                 break
             self._note_reopen(end_reason, time.monotonic() - started, delay)

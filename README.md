@@ -1,4 +1,36 @@
-# FaceID 6.10.4
+# FaceID 7.0.0
+
+Testing release with four daily areas: Home, Activity, People and Cameras.
+Open a camera's **Setup and check** action for one guided recognition check.
+Connection settings, hardware status and calibration remain available under
+Settings or contextual advanced details. The interface supports Hebrew RTL,
+desktop/mobile, and the existing dark/light themes.
+
+Ordinary recognition, subject attribution and access authorization have separate
+outcomes. Archive recovery and unidentified face review cannot authorize access.
+During a guided check, new Access1 delivery from the selected camera is inhibited;
+the check reports only fresh recognition evidence from that session. A controller
+acknowledgement is shown separately from an explicitly confirmed physical opening.
+
+Runtime recovery now handles stalled decoders, source-specific backoff and
+temporary capacity/anchor failures. Native and observation consumers can reuse
+detection of the exact same frame. Real-model CPU/GPU parity and regression
+coverage do not establish real-camera accuracy or a NUC performance improvement.
+See [verification results](docs/TEST-RESULTS.txt) and the
+[short Hebrew test guide](docs/SHORT-TEST-GUIDE-HE.txt).
+
+Settings also offers optional Telegram and WhatsApp person/guest registration,
+including face photos, contact details and existing HA account permissions.
+Channels require explicit administrator configuration and authorized registrars.
+Guest UI permissions follow their validity/revocation. Access1 entry-permission
+requests are saved as pending; actual external grant provisioning is deferred.
+See the [registration setup guide](docs/registration-bots.md).
+
+Update through the existing r11a/faceid Home Assistant add-on repository, retaining
+the same add-on and its data. Existing gallery, configuration and security policy
+are preserved. Field acceptance is still required before relying on this release.
+
+## Hardware support retained from 6.10.4
 
 With the Home Assistant add-on backend set to `auto`, FaceID uses an available
 accelerated ONNX Runtime provider or tests the native OpenVINO devices it can see.

@@ -12,6 +12,7 @@ import sqlite3
 import ssl
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4, uuid5
@@ -434,11 +435,20 @@ class Access1Integration:
                     con.execute('UPDATE access1_attempts SET state=?,result=? WHERE request_id=?',('blocked',json.dumps({'reason':reason}),request_id))
                 return {'state':'blocked','reason':reason,'request_id':request_id}
         self._timing(event,'access1_pre_post',prepare_started)
-        self._capture(event,'access1_post_started',state='submitting')
-        # The request is on its way: recognition bookkeeping may write again.
-        self._release_post_gate(event)
-        try:result=transport.call('POST',request_id,payload)
-        except Exception as exc:failure_reason=self._result_failure(exc)
+        walk = getattr(self.processor, 'setup_walk_test', None)
+        delivery = walk.delivery(event.get('camera')) if walk is not None else nullcontext(True)
+        with delivery as allowed:
+            if not allowed:
+                reason = 'walk_test_active'
+                self._release_post_gate(event)
+                with self.audit._connection() as con:
+                    con.execute('UPDATE access1_attempts SET state=?,result=? WHERE request_id=?',
+                                ('blocked', json.dumps({'reason': reason}), request_id))
+                return {'state':'blocked', 'reason':reason, 'request_id':request_id}
+            self._capture(event,'access1_post_started',state='submitting')
+            self._release_post_gate(event)
+            try:result=transport.call('POST',request_id,payload)
+            except Exception as exc:failure_reason=self._result_failure(exc)
         self._timing(event,'access1_post',started)
         self._capture(event,'access1_post_response',state=result.get('status') if isinstance(result,dict) else 'unconfirmed',
                       reason=failure_reason)

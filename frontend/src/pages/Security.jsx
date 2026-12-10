@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { api, assetUrl } from "../api.js";
 import { useResource } from "../hooks.js";
+import { hasPermission } from "../permissions.js";
 import { Badge, Empty, ErrorState, Loading, Metric, Modal, PageHeader, Panel, dateTime, percent, useToast } from "../ui.jsx";
 
 const roleLabels = {
@@ -46,7 +47,7 @@ function CameraSamplingStatus({ camera }) {
   </div>;
 }
 
-export function LiveFrame({ camera, refreshKey = 0, controls = false }) {
+export function LiveFrame({ camera, refreshKey = 0, controls = false, autoRefresh = controls, onFrameState }) {
   const [failed, setFailed] = useState(false);
   const [tick, setTick] = useState(0);
   const [measuring, setMeasuring] = useState(false);
@@ -70,13 +71,14 @@ export function LiveFrame({ camera, refreshKey = 0, controls = false }) {
   const hidden = () => typeof document !== "undefined" && document.hidden;
   const queueFrame = (delay = 500) => {
     clearTimeout(timer.current);
-    if (!controls || measuring) return;
+    if (!autoRefresh || measuring) return;
     timer.current = setTimeout(() => hidden() ? queueFrame() : setTick(value => value + 1), delay);
   };
   useEffect(() => {
     if (wasMeasuring.current && !measuring) setTick(value => value + 1);
     wasMeasuring.current = measuring;
     setFailed(false); setAnalysis(null); setError(null);
+    onFrameState?.(false);
     return () => clearTimeout(timer.current);
   }, [camera, refreshKey, measuring]);
   const show = url => {
@@ -94,8 +96,9 @@ export function LiveFrame({ camera, refreshKey = 0, controls = false }) {
     const fail = () => {
       if (!live) return;
       failures.current += 1;
+      onFrameState?.(false);
       // Keep the last picture through brief gaps; report only a sustained outage.
-      if (failures.current >= 3 && Date.now() - lastGood.current > 5000) setFailed(true);
+      if (!lastGood.current || (failures.current >= 3 && Date.now() - lastGood.current > 5000)) setFailed(true);
       queueFrame(failures.current >= 3 ? 1000 : 500);
     };
     (async () => {
@@ -112,6 +115,7 @@ export function LiveFrame({ camera, refreshKey = 0, controls = false }) {
         if (!live) { URL.revokeObjectURL(url); return; }
         failures.current = 0; lastGood.current = Date.now();
         show(url); setFailed(false);
+        onFrameState?.(true);
         if (image.naturalWidth) setRatio(image.naturalWidth / image.naturalHeight);
         queueFrame();
       } catch (failure) {
@@ -159,7 +163,7 @@ export function LiveFrame({ camera, refreshKey = 0, controls = false }) {
     {controls && <div className="muted">{sourceLabel || "מקור הכיול: מקור הזיהוי השמור למצלמה"} · מדידה בלבד, ללא בקשת גישה</div>}
     {controls && <div className="calibration-toolbar"><button className={`button ${measuring ? "secondary" : "primary"}`} onClick={() => setMeasuring(value => !value)}><ScanFace />{measuring ? "עצירת מדידת פנים" : "מדידת פנים מתעדכנת"}</button><span role="status">{measuring ? error ? `הבדיקה נכשלה: ${error}` : result ? `גודל פנים · סף ${result.min_face_px}px · בדיקה ${result.elapsed}ms` : "מודד פנים…" : "תמונות מתעדכנות · הפעל מדידה להצגת גודל הפנים"}</span></div>}
     <div className="live-frame" style={{ aspectRatio: result ? `${result.width} / ${result.height}` : ratio }}>
-      {(result?.preview || (preload ? shown : frameUrl)) && <img src={result?.preview || (preload ? shown : frameUrl)} decoding="async" onLoad={preload ? undefined : event => { setFailed(false); if (!measuring) { const image = event.currentTarget; if (image?.naturalWidth) setRatio(image.naturalWidth / image.naturalHeight); queueFrame(); } }} onError={preload ? undefined : () => { setFailed(true); queueFrame(2000); }} alt={`תמונה ממצלמת ${camera}`} />}
+      {(result?.preview || (preload ? shown : frameUrl)) && <img src={result?.preview || (preload ? shown : frameUrl)} decoding="async" onLoad={preload ? undefined : event => { setFailed(false); onFrameState?.(true); if (!measuring) { const image = event.currentTarget; if (image?.naturalWidth) setRatio(image.naturalWidth / image.naturalHeight); queueFrame(); } }} onError={() => { setFailed(true); onFrameState?.(false); queueFrame(2000); }} alt={`תמונה ממצלמת ${camera}`} />}
       {failed && !result && <div className="frame-error"><ImageOff /><b>אין תמונה זמינה</b><span>מנסה לקבל תמונה חדשה</span></div>}
       {result?.faces?.map((face, index) => { const [x1, y1, x2, y2] = face.box; return <span className={`face-box ${face.usable ? "good" : "bad"}`} key={index} style={{ left: `${x1 / result.width * 100}%`, top: `${y1 / result.height * 100}%`, width: `${(x2 - x1) / result.width * 100}%`, height: `${(y2 - y1) / result.height * 100}%` }}><b>{Math.round(face.face_px)} px</b></span>; })}
     </div>
@@ -167,7 +171,8 @@ export function LiveFrame({ camera, refreshKey = 0, controls = false }) {
   </div>;
 }
 
-export function CamerasPage() {
+export function CamerasPage({ navigate = page => { location.hash = `/${page}`; }, session } = {}) {
+  const canAdmin = hasPermission(session, "*");
   const studio = useResource("cameras/studio?days=7");
   const [selected, setSelected] = useState(null);
   const [refresh, setRefresh] = useState(0);
@@ -180,13 +185,13 @@ export function CamerasPage() {
   };
   if (studio.loading) return <Loading text="טוען מצלמות מ־Frigate…" />;
   if (studio.error) return <ErrorState error={studio.error} retry={studio.reload} />;
-  return <>
-    <PageHeader eyebrow="מצלמות" title="מצלמות" description="תמונה חיה והגדרות זיהוי לכל מצלמה." />
+  return <section className="camera-console">
+    <PageHeader eyebrow="מצלמות" title="מצלמות" description="המצלמות שלך, התמונה שלהן והגדרה פשוטה במקום אחד." actions={canAdmin && <button className="button primary" onClick={() => navigate("setup")}>הוספה והגדרה</button>} />
     <div className="camera-workspace">
-      <Panel className="camera-list"><div className="panel-heading"><div><span className="eyebrow">מקורות</span><h2>{studio.data?.cameras?.length || 0} מצלמות</h2></div></div>{(studio.data?.cameras || []).map((camera) => <button className={selected === camera.camera ? "active" : ""} onClick={() => { setSelected(camera.camera); }} key={camera.camera}><span className={`camera-state ${camera.enabled ? "on" : "off"}`}><Camera /></span><span><b>{camera.camera}</b><small>{modeLabels[camera.mode] || camera.mode} · מינימום {camera.min_face_px}px</small></span><Badge tone={camera.enabled ? "success" : "neutral"}>{camera.enabled ? "פעילה" : "מושבתת"}</Badge></button>)}</Panel>
-      {current ? <Panel className="camera-stage"><div className="panel-heading"><div><span className="eyebrow">תצוגה חיה</span><h2>{current.camera}</h2></div><div><button className="button secondary" onClick={() => setRefresh((value) => value + 1)}><RefreshCw />רענון</button></div></div><LiveFrame camera={current.camera} controls refreshKey={`${refresh}-${current.high_resolution}-${current.recognition_mode}-${current.observation_source}`} /><CameraSamplingStatus camera={current} /><CameraSettings camera={current} onSaved={studio.reload} onToggle={toggle} /></Panel> : <Empty icon={Camera} title="אין מצלמות" text="FaceID לא קיבל כרגע רשימת מצלמות מ־Frigate." />}
+      <Panel className="camera-list"><div className="panel-heading"><div><span className="eyebrow">מקורות</span><h2>{studio.data?.cameras?.length || 0} מצלמות</h2></div></div>{(studio.data?.cameras || []).map((camera) => <button className={selected === camera.camera ? "active" : ""} onClick={() => { setSelected(camera.camera); }} key={camera.camera}><span className={`camera-state ${camera.enabled ? "on" : "off"}`}><Camera /></span><span><b>{camera.camera}</b><small>{roleLabels[camera.role] || "זיהוי אנשים"}</small></span><Badge tone={camera.enabled ? "success" : "neutral"}>{camera.enabled ? "הזיהוי מופעל" : "הזיהוי כבוי"}</Badge></button>)}</Panel>
+      {current ? <Panel className="camera-stage"><div className="panel-heading"><div><span className="eyebrow">תצוגה חיה</span><h2>{current.camera}</h2></div><div><button className="button secondary" onClick={() => setRefresh((value) => value + 1)}><RefreshCw />רענון</button></div></div><LiveFrame camera={current.camera} autoRefresh refreshKey={`${refresh}-${current.high_resolution}-${current.recognition_mode}-${current.observation_source}`} />{canAdmin && <><div className="button-row"><button className="button primary" onClick={() => navigate(`setup?camera=${encodeURIComponent(current.camera)}`)}><ScanFace />הגדרה ובדיקה</button></div><details className="camera-check-service"><summary>הגדרות זיהוי ופרטים מתקדמים</summary><CameraSamplingStatus camera={current} /><CameraSettings key={current.camera} camera={current} onSaved={studio.reload} onToggle={toggle} /></details></>}</Panel> : <Empty icon={Camera} title="אין מצלמות" text="FaceID לא קיבל כרגע רשימת מצלמות מ־Frigate." />}
     </div>
-  </>;
+  </section>;
 }
 
 function CameraSettings({ camera, onSaved, onToggle }) {
@@ -242,10 +247,10 @@ function CameraSettings({ camera, onSaved, onToggle }) {
   </div>;
 }
 
-export function IntercomPage() {
+export function IntercomPage({ fixedCamera, compact = false }) {
   const intercom = useResource("intercom");
   const studio = useResource("cameras/studio");
-  const [camera, setCamera] = useState("");
+  const [camera, setCamera] = useState(fixedCamera || "");
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState(null);
   const previewUrl = useMemo(() => result?.preview_url ? assetUrl(`${result.preview_url}&v=${Date.now()}`) : null, [result]);
@@ -266,6 +271,13 @@ export function IntercomPage() {
   };
   if (intercom.loading || studio.loading) return <Loading text="טוען מצלמות כניסה…" />;
   if (intercom.error || studio.error) return <ErrorState error={intercom.error || studio.error} retry={() => { intercom.reload(); studio.reload(); }} />;
+  if (compact) return <Panel><h3>בדיקת תמונה, זהות וחיות</h3>
+    <p className="muted">צילום אבחוני בלבד. אינו מפעיל גישה ואינו משנה את תהליך הזיהוי הרגיל.</p>
+    <button className="button secondary" disabled={testing || !camera} onClick={test}><ScanFace />{testing ? "בודק…" : "בדיקת תמונה עכשיו"}</button>
+    {result && <div className="guidance" role="status"><b>{result.message}</b>{(result.guidance || []).map(item => <p key={item}>{item}</p>)}
+      <span>גודל פנים: {result.best ? Math.round(result.best.face_px) : "—"} px · התאמה: {percent(result.best?.match_score)} · חיות: {result.liveness?.confirmed ? "אומתה" : "לא אומתה"}</span>
+      {previewUrl && <img className="camera-check-capture" src={previewUrl} alt="התמונה שנבדקה" />}</div>}
+  </Panel>;
   return <>
     <PageHeader eyebrow="כניסה" title="כניסה ואינטרקום" description="צילום עדכני ובדיקת זיהוי. הרשאות כניסה מנוהלות ב־Access1." />
     <Panel className="intercom-selector"><label>מצלמת אינטרקום<select value={camera} onChange={(e) => { setCamera(e.target.value); setResult(null); }}>{candidates.map((item) => <option value={item.camera} key={item.camera}>{item.camera}{item.mode === "intercom" ? " · מוגדרת כאינטרקום" : ""}</option>)}</select></label>{profile?.mode !== "intercom" && <button className="button secondary" onClick={markIntercom}><DoorOpen />הגדר מצלמה זו כאינטרקום</button>}<button className="button primary" disabled={!camera || testing} onClick={test}><ScanFace />{testing ? "מצלם ובודק מספר תמונות…" : "בדיקה חיה עכשיו"}</button></Panel>
@@ -273,7 +285,9 @@ export function IntercomPage() {
   </>;
 }
 
-export function LivenessPage() {
+export function LivenessPage({ session } = {}) {
+  const canAdmin = hasPermission(session, '*');
+  const canPreview = hasPermission(session, 'intercom');
   const data = useResource("liveness");
   const studio = useResource("cameras/studio");
   const toast = useToast();
@@ -290,7 +304,7 @@ export function LivenessPage() {
     <PageHeader eyebrow="Anti-Spoofing" title="הגנה מזיוף" description="במצלמות כניסה קרובות מומלץ מצב חובה. במצלמות רחוקות התחל במצב מסייע כדי לא לחסום אנשים אמיתיים." />
     <div className="metrics-grid"><Metric icon={ShieldCheck} label="מודל חיוּת" value={status.model_available ? "מוכן" : "לא זמין"} note={status.enabled ? "הבדיקה פעילה" : "כבויה בהגדרות התוסף"} tone={status.model_available ? "green" : "red"} /><Metric icon={CircleDot} label="פריימים נדרשים" value={status.required_frames || 3} note="החלטה מתקבלת מרצף תמונות" tone="turquoise" /><Metric icon={AlertTriangle} label="נחסמו לאחרונה" value={data.data?.blocked?.length || 0} note="חשד לזיוף או חיוּת שלא אומתה" tone="amber" /></div>
     <div className="safety-banner"><AlertTriangle /><div><b>מגבלת אבטחה חשובה</b><p>מצלמת RGB רגילה יכולה לצמצם תמונות מודפסות ומסכים, אך אינה מבטיחה הגנה מפני מסכה תלת־ממדית או וידאו מתקדם. לפתיחת דלת השאר תמיד אימות נוסף.</p></div></div>
-    <div className="protection-grid">{(data.data?.cameras || []).map((camera) => <Panel key={camera.camera}><div className="panel-heading"><div><span className="eyebrow">{camera.mode === "intercom" ? "אינטרקום" : "מצלמה"}</span><h2>{camera.camera}</h2></div><Badge tone={camera.liveness_mode === "required" ? "success" : camera.liveness_mode === "advisory" ? "warning" : "neutral"}>{camera.liveness_mode === "required" ? "חיוּת חובה" : camera.liveness_mode === "advisory" ? "בדיקה מסייעת" : "כבוי"}</Badge></div><LiveFrame camera={camera.camera} /><label>רמת הגנה<select value={camera.liveness_mode || "off"} onChange={(e) => setMode(camera.camera, e.target.value)}><option value="off">כבוי</option><option value="advisory">מסייעת — מציגה אזהרה בלבד</option><option value="required">חובה — חוסמת ללא הוכחת חיוּת</option></select></label></Panel>)}</div>
+    <div className="protection-grid">{(data.data?.cameras || []).map((camera) => <Panel key={camera.camera}><div className="panel-heading"><div><span className="eyebrow">{camera.mode === "intercom" ? "אינטרקום" : "מצלמה"}</span><h2>{camera.camera}</h2></div><Badge tone={camera.liveness_mode === "required" ? "success" : camera.liveness_mode === "advisory" ? "warning" : "neutral"}>{camera.liveness_mode === "required" ? "חיוּת חובה" : camera.liveness_mode === "advisory" ? "בדיקה מסייעת" : "כבוי"}</Badge></div>{canPreview && <LiveFrame camera={camera.camera} />}{canAdmin && <label>רמת הגנה<select value={camera.liveness_mode || "off"} onChange={(e) => setMode(camera.camera, e.target.value)}><option value="off">כבוי</option><option value="advisory">מסייעת — מציגה אזהרה בלבד</option><option value="required">חובה — חוסמת ללא הוכחת חיוּת</option></select></label>}</Panel>)}</div>
     <Panel><div className="panel-heading"><div><span className="eyebrow">היסטוריה</span><h2>ניסיונות שנחסמו</h2></div></div><div className="blocked-list">{(data.data?.blocked || []).map((event) => <div key={event.event_id}><Badge tone="danger">{event.status === "spoof_suspected" ? "חשד לתמונה" : "לא אומת"}</Badge><span><b>{event.camera}</b><small>{dateTime(event.start_ts || event.updated_ts)}</small></span><strong>{percent(event.liveness_score)}</strong></div>)}</div>{!data.data?.blocked?.length && <Empty icon={ShieldCheck} title="אין ניסיונות חשודים" text="לא נרשמו לאחרונה אירועים שנחסמו בגלל בדיקת חיוּת." />}</Panel>
   </>;
 }

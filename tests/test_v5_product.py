@@ -37,18 +37,19 @@ class ProductV5Tests(unittest.TestCase):
     def test_access_policy_is_safe_by_default_and_role_ready(self):
         with tempfile.TemporaryDirectory() as folder:
             service = AccessControl(Path(folder) / "access.json", enabled=False)
-            session = service.session({"x-remote-user-id": "ronen", "x-remote-user-name": "Ronen"})
+            session = service.session(None)
             self.assertEqual(session["role"], "admin")
             self.assertFalse(session["enforced"])
-            self.assertTrue(service.allowed({}, path="/api/settings", method="POST"))
+            self.assertTrue(service.allowed(session, path="/api/settings", method="POST"))
 
-            service.path.write_text(json.dumps({"assignments": {"ronen": "viewer"}}), encoding="utf-8")
-            service.enabled = True
-            viewer = service.session({"x-remote-user-id": "ronen"})
+            user_id = "a" * 32
+            service.path.write_text(json.dumps({"enabled":True, "assignments": {user_id: "viewer"}}), encoding="utf-8")
+            service.accounts.get = lambda: {user_id: {"name":"Ronen", "is_admin":False}}
+            viewer = service.session(user_id)
             self.assertEqual(viewer["role"], "viewer")
             self.assertNotIn("settings", viewer["tabs"])
             self.assertFalse(service.allowed(
-                {"x-remote-user-id": "ronen"}, path="/api/persons/alice", method="DELETE"
+                viewer, path="/api/persons/alice", method="DELETE"
             ))
 
     def test_liveness_consensus_requires_consecutive_live_frames(self):

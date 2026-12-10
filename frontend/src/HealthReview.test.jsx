@@ -2,7 +2,9 @@ import React from "react";
 import { act, create } from "react-test-renderer";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { HealthPage } from "./pages/Management.jsx";
+import { HealthPage, AutomationsPage } from "./pages/Management.jsx";
+import { CalibrationPage } from "./pages/Advanced.jsx";
+import { FaceExplorer } from "./pages/Faces.jsx";
 import { EventModal, EventsPage } from "./pages/Daily.jsx";
 import { ActionGroup, ActionsMenu, ToastProvider, useToast } from "./ui.jsx";
 import { useImageRetry, useResource } from "./hooks.js";
@@ -22,6 +24,26 @@ function resources(values) {
 }
 
 describe("actual health contract", () => {
+  const operator = {data:{role:'operator',enforced:true,tabs:['health-center','automations','calibration','users']}};
+  it('gives operators a useful basic status without requesting the private system report', () => {
+    resources({health:{status:'ok',version:'7.0.0',queue:2}});
+    const html=renderToStaticMarkup(<HealthPage session={operator} />);
+    expect(useResource).toHaveBeenCalledWith('system-report',expect.objectContaining({enabled:false}));
+    expect(html).toContain('7.0.0');
+    expect(html).not.toContain('יש רכיבים שדורשים בדיקה');
+  });
+  it('does not claim that hidden MQTT status is disconnected', () => {
+    resources({health:{status:'ok'},users:{users:[]}});
+    const html=renderToStaticMarkup(<AutomationsPage session={operator} />);
+    expect(html).not.toContain('MQTT אינו מחובר');
+    expect(html).toContain('מצב החיבור אינו זמין');
+  });
+  it('keeps calibration recommendations readable without offering operators an admin write', () => {
+    resources({calibration:{ready:true,labeled_events:30}});
+    const html=renderToStaticMarkup(<CalibrationPage session={operator} />);
+    expect(html).toContain('המלצת המערכת');
+    expect(html).not.toContain('החלת ההמלצה');
+  });
   it("shows successful Frigate and MQTT reports without an invented entity count", () => {
     resources({ health: { version: "6.4.11", engine: { providers: ["CPU"] } }, "system-report": { frigate: { reachable: true, tls_verified: false }, mqtt: { connected: true } } });
     const html = renderToStaticMarkup(<HealthPage />);
@@ -49,6 +71,48 @@ describe("actual health contract", () => {
 });
 
 describe("HTTP ingress reviews", () => {
+  it('keeps the operator role when event details open nested face history', async () => {
+    const session={data:{role:'operator',enforced:true,tabs:['users','activity']}};
+    resources({'audit/e1':{event:{event_id:'e1',status:'recognized',person:'Alice'}}});
+    api.mockImplementation(path=>Promise.resolve(path.startsWith('faces/event/') ? {samples:[]} : {events:[],total:0,cameras:[]}));
+    await act(()=>{renderer=create(<EventModal eventId="e1" session={session} onClose={vi.fn()} />);});
+    await act(async()=>renderer.root.findAllByType('button').find(button=>button.children.includes('כל ההופעות של הפנים')).props.onClick());
+    expect(renderer.root.findByType(FaceExplorer).props.session).toBe(session);
+    expect(JSON.stringify(renderer.toJSON())).not.toContain('סרוק תמונות היסטוריות זמינות');
+  });
+  it('lets viewers read event evidence while withholding mutation controls and private requests', async () => {
+    resources({ 'audit/e1': { event: { event_id: 'e1', status: 'recognized', person: 'Alice', camera: 'Door' } },
+      'activity/e1/references': { references: [{ url: 'media/persons/alice/face.jpg', caption: 'private' }] } });
+    const session={data:{role:'viewer',enforced:true,tabs:['dashboard','activity']}};
+    await act(() => {renderer=create(<EventModal eventId="e1" people={[]} session={session} onClose={vi.fn()} />);});
+    const content=JSON.stringify(renderer.toJSON());
+    expect(content).toContain('Alice');expect(content).not.toContain('מי באמת הופיע');expect(content).not.toContain('בטל אימות');
+    expect(content).not.toContain('לימוד גוף');expect(content).not.toContain('media/persons/');expect(content).not.toContain('בחר תמונות פנים');
+    expect(useResource.mock.calls.filter(([path])=>path==='access1')).toHaveLength(0);
+    expect(useResource).toHaveBeenCalledWith('activity/e1/references', expect.objectContaining({enabled:false}));
+    expect(api).not.toHaveBeenCalled();
+  });
+  it('does not load the private users directory on the viewer activity page', () => {
+    resources({'activity?':{events:[],total:0}});
+    renderToStaticMarkup(<EventsPage session={{data:{role:'viewer',enforced:true,tabs:['activity']}}} />);
+    expect(useResource).toHaveBeenCalledWith('users', expect.objectContaining({enabled:false}));
+  });
+  it("keeps recognition independent of another event's door confirmation and this controller's acknowledgement", () => {
+    const attempt = { face_event_id: "door-event", state: "accepted", result: JSON.stringify({ execution_confirmed: true, door_open_confirmed: false }) };
+    const data = { "audit/door-event": { event: { status: "recognized", person: "Alice", camera: "Door" } }, access1: { attempts: [
+      { face_event_id: "other", state: "completed", result: { door_open_confirmed: true } }, attempt,
+    ] } };
+    resources(data);
+    const render = () => renderToStaticMarkup(<EventModal eventId="door-event" people={[]} onClose={() => {}} />);
+    expect(render()).toContain("Alice");
+    expect(render()).toContain("הבקשה התקבלה · פתיחת הדלת לא אומתה");
+    expect(render()).not.toContain("פתיחת הדלת אומתה");
+    attempt.result = JSON.stringify({ door_open_confirmed: true });
+    expect(render()).toContain("פתיחת הדלת אומתה");
+    data.access1.attempts = data.access1.attempts.slice(0, 1);
+    expect(render()).toContain("אין תוצאת כניסה לאירוע ברשומות האחרונות");
+  });
+
   it("refreshes native list and modal images from the current event revision", async () => {
     const event = { event_id: "faceid-door-1", updated_ts: 100, status: "recognized" };
     const values = { "activity?": { events: [event] }, "audit/faceid-door-1": { event } };

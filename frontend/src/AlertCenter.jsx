@@ -18,7 +18,7 @@ function RecognitionPopup({ popup, autoDismiss, dismiss, view }) {
   return <div className={`recognition-popup ${popup.watchlist === "black" ? "blacklist-outline" : ""}`} role="alert"><button className="icon-button" aria-label="סגירת התראה" onClick={() => dismiss(popup.event_id)}><X /></button>{popupImage && <img key={popup.event_id} className="recognition-popup-photo" src={assetUrl(popupImage)} alt={`פנים של ${popup.person || "אדם לא מוכר"}`} onError={event => { event.currentTarget.hidden = true; }} />}<b>{popup.person || "אדם לא מוכר"} · {popup.camera}</b><span>{popup.reasons.length ? popup.reasons.map(reason => alertReasons[reason] || reason).join(" · ") : "זיהוי מאושר"}</span>{Number.isFinite(popup.notified_ts) && <small>גיל ההתראה: {Math.max(0, (Date.now() / 1000 - popup.notified_ts)).toFixed(1)} שניות · אינו זמן מצילום לזיהוי</small>}<button className="button primary" onClick={() => view(popup.event_id)}>צפייה באירוע ובקליפ</button></div>;
 }
 
-export function AlertCenter() {
+export function AlertCenter({ session } = {}) {
   const [open, setOpen] = useState(false);
   const [popups, setPopups] = useState([]);
   const [allRecognitions, setAllRecognitions] = useState(() => {
@@ -82,7 +82,7 @@ export function AlertCenter() {
     {createPortal(<div className="workspace-app workspace-portals" dir="rtl">
       {popups.slice(0, 1).map(item => <RecognitionPopup key={item.event_id} popup={item} autoDismiss={allRecognitions} dismiss={dismiss} view={view} />)}
       {open && <Modal title="התראות זיהוי" subtitle="מצלמות קריטיות, אנשים במעקב ורשימה שחורה" onClose={() => setOpen(false)}><label><input type="checkbox" checked={allRecognitions} onChange={event => toggleRecognitions(event.target.checked)} /> הצג חלון ל־5 שניות בכל זיהוי מאושר (בדיקת מצלמות)</label><small>פועל כשהממשק פתוח. כל זיהוי חדש מחליף מיד את הקודם ומחדש את חמש השניות; כל הזיהויים זמינים בהיסטוריה.</small>{storageError && <small role="status">ההעדפה פעילה כעת אך לא נשמרה בדפדפן.</small>}{history.loading ? <Loading /> : history.error ? <ErrorState error={history.error} retry={history.reload} /> : history.data?.alerts?.length ? <div className="recognition-alert-list">{[...history.data.alerts].reverse().map(alert => <button className={`button secondary ${alert.watchlist === "black" ? "blacklist-outline" : ""}`} key={alert.id} onClick={() => view(alert.event_id)}><b>{alert.person || "אדם לא מוכר"} · {alert.camera}</b><span>{alert.reasons.map(reason => alertReasons[reason] || reason).join(" · ")}</span><small>{dateTime(alert.ts)}</small></button>)}</div> : <Empty title="אין התראות עדיין" />}</Modal>}
-      {eventId && <EventModal eventId={eventId} people={users.data?.users || []} onClose={() => setEventId(null)} />}
+      {eventId && <EventModal eventId={eventId} people={users.data?.users || []} session={session} onClose={() => setEventId(null)} />}
     </div>, document.body)}
   </>;
 }

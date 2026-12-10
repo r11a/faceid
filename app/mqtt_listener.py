@@ -25,8 +25,8 @@ from .hires import upgrade_face
 from .decision import DecisionAccumulator, DecisionPolicy
 from .quality import measure_face_quality
 from .face_tracks import FaceTracker
-from .subject_association import single_anchor, mutual_assignments, overlapping_indices
-from .liveness import qualified_live_consensus
+from .subject_association import single_anchor, mutual_assignments, overlapping_indices, usable_faces
+from .liveness import MIN_PAD_FACE_PX, qualified_live_consensus
 from .clip_analyzer import ClipAnalyzer
 from .presence import RecognitionSessionTracker
 from .frigate_api import fetch_anchor, TRANSIENT_ANCHOR, ANCHOR_RETRY_SECONDS
@@ -44,6 +44,7 @@ _AUDIT_WRITER_LOCK = threading.Lock()
 AUDIT_QUEUE_LIMIT = 200  # 6.9.5 port: bounded pending audit writes
 # Longest a recognized event's bookkeeping waits for its Access1 POST to start.
 ACCESS1_POST_GATE_SECONDS = 0.5
+CLIP_JOBS = ('clip', 'stream_archive')
 
 
 log = logging.getLogger("faceid.mqtt")
@@ -246,7 +247,9 @@ class EventProcessor:
     def _dispatch_pending_jobs_locked(self):
         if not self.audit:
             return
-        jobs = [*self.audit.pending_jobs(kind="snapshot"), *self.audit.pending_jobs(limit=50, kind="clip")]
+        jobs = self.audit.pending_jobs(kind="snapshot")
+        for clip_kind in CLIP_JOBS:
+            jobs = [*jobs, *self.audit.pending_jobs(limit=50, kind=clip_kind)]
         for job in jobs:
             eid, kind = job["event_id"], job["kind"]
             if not self.camera_enabled(job["camera"]):
@@ -259,12 +262,14 @@ class EventProcessor:
                 self.events[eid] = self._new_event_state(
                     eid, job["camera"], start_time=job.get("start_ts"),
                     end_time=job.get("end_ts"), recovered=True,
+                    stream_observation=kind == 'stream_archive',
+                    ended=kind == 'stream_archive' or job.get("end_ts") is not None,
                 )
             key = (eid, kind)
             if key in self._queued_jobs:
                 continue
             try:
-                work_queue = self.clip_queue if kind == "clip" else self.queue
+                work_queue = self.clip_queue if kind in CLIP_JOBS else self.queue
                 work_queue.put_nowait({"eid": eid, "kind": kind, "queued_at": time.perf_counter()})
                 self._queued_jobs.add(key)
             except queue.Full:
@@ -282,7 +287,7 @@ class EventProcessor:
             self._dispatch_pending_jobs()
             return (eid, kind) in self._queued_jobs
         try:
-            work_queue = self.clip_queue if kind == "clip" else self.queue
+            work_queue = self.clip_queue if kind in CLIP_JOBS else self.queue
             work_queue.put_nowait({"eid": eid, "kind": kind, "queued_at": time.perf_counter()})
             self._queued_jobs.add((eid, kind))
             return True
@@ -296,7 +301,7 @@ class EventProcessor:
                 if state and state["processing_lock"].locked():
                     continue
                 try:
-                    work_queue = self.clip_queue if item.get("kind") == "clip" else self.queue
+                    work_queue = self.clip_queue if item.get("kind") in CLIP_JOBS else self.queue
                     work_queue.put_nowait(item)
                 except queue.Full:
                     continue
@@ -629,7 +634,7 @@ class EventProcessor:
         try:
             # Never discard evidence on lock contention or stall other cameras.
             if event_lock is not None:
-                locked = event_lock.acquire(blocking=kind == "clip")
+                locked = event_lock.acquire(blocking=kind in CLIP_JOBS)
                 if not locked:
                     with self._jobs_lock:
                         self._deferred_jobs[(eid, kind)] = item
@@ -653,7 +658,7 @@ class EventProcessor:
                     self.audit.complete_job(eid, kind)
                 state["done"] = True
                 return
-            if kind == "clip":
+            if kind in CLIP_JOBS:
                 background = self.engine.background_work() if hasattr(self.engine, "background_work") else nullcontext()
                 with background:
                     self._process_clip(eid)
@@ -714,7 +719,7 @@ class EventProcessor:
 
     def _process_clip(self, eid: str):
         st = self.events.get(eid)
-        if st is None or st["done"] or st.get("stream_observation"):
+        if st is None or st["done"] or st.get('native_event'):
             return
         st["clip_queued"] = False
         capture_emit(self, eid, st['camera'], 'archive_fallback', source='clip',
@@ -723,6 +728,13 @@ class EventProcessor:
             st["best_unknown"]["emb"] if st.get("best_unknown") is not None else None
         )
         profile = self.camera_profiles.get(st["camera"]) if self.camera_profiles else None
+        stream = st.get('stream_observation') or (profile or {}).get('observation_source', 'snapshots') != 'snapshots'
+        if stream:
+            if not self._stream_archive_subject(eid, st, profile):
+                st['clip_analyzed'] = True
+                return
+            reference = st['archive_reference']
+            if st['done']:return
         hour = time.localtime().tm_hour
         min_face_px = (
             profile["night_min_face_px"] if profile and (hour >= 19 or hour < 6)
@@ -731,6 +743,7 @@ class EventProcessor:
         samples = self.clip_analyzer.analyze(
             eid, reference_embedding=reference, min_face_px=min_face_px,
             roi=profile.get("roi") if profile and profile.get("mode") == "intercom" else None,
+            **({'subject_only': True} if stream else {}),
         )
         st["clip_analyzed"] = True
         capture_emit(self, eid, st['camera'], 'clip_analysis_complete', source='clip', candidate_count=len(samples))
@@ -744,9 +757,66 @@ class EventProcessor:
                 quality=sample.quality, source=f"clip:{sample.frame_index}",
             )
 
+    def _stream_archive_subject(self, eid, st, profile):
+        """Only an ended Frigate person's own crop may identify the subject of its clip."""
+        if not st['ended'] or (profile or {}).get('event_source') == 'native':
+            return False
+        revision = self.camera_profiles.observation_config(st['camera'])[2]
+        def current():
+            return (self.events.get(eid) is st and self.camera_enabled(st['camera'])
+                    and self.camera_profiles.observation_config(st['camera'])[2] == revision)
+        if st.get('archive_reference') is not None:
+            return st['recognition_guard']()
+        metadata = self.frigate.event(eid)
+        if metadata is None:raise ClipNotReady('Frigate event metadata is not ready')
+        data = metadata.get('data') or {}
+        if (metadata.get('camera') != st['camera'] or metadata.get('label') != 'person' or metadata.get('id') != eid
+                or metadata.get('false_positive') or not isinstance(data, dict) or data.get('type') != 'object'
+                or not data.get('box')):
+            capture_emit(self, eid, st['camera'], 'archive_fallback', reason='archive_subject_unverified')
+            return False
+        ended = metadata.get('end_time')
+        if type(ended) not in (int, float) or not math.isfinite(ended) or ended <= 0:
+            raise ClipNotReady('Frigate event has not ended')
+        st['end_time'] = ended
+        if self.audit:self.audit.mark_ended(eid, ended)
+        image = self.frigate.archived_person_crop(eid, data['box'])
+        reference = st.get('archive_live_reference')
+        if image is None and reference is None:raise ClipNotReady('Frigate clean event crop is not ready')
+        subject = None
+        if image is not None:
+            found = self.engine.detect_faces(image)
+            usable = usable_faces(image, found, profile, min_face_px=self.min_face_px,
+                                  min_quality=self.min_face_quality, apply_roi=False)
+            if len(found) == 1 and len(usable) == 1:
+                face, quality = usable[0]
+                self.engine.embed_face(image, face)
+                observed = FaceTracker._observation(face)
+                if observed is not None and (reference is None or mutual_assignments([reference], [face]) == [0]):
+                    subject = face, quality
+                    reference = observed[1]
+        if reference is None or not current():
+            capture_emit(self, eid, st['camera'], 'archive_fallback', reason='archive_subject_ambiguous_or_unusable')
+            return False
+        # The archived vote starts a separate decision. Live samples, proof and
+        # timing never contribute to the archived result or vice versa.
+        st.update(stream_observation=True, recognition_guard=current, archive_reference=reference,
+                  stream_proof=None, access1_evidence_ts=None, decision=DecisionAccumulator(self.policy),
+                  liveness_history=[], liveness=None, liveness_blocked=False)
+        if subject:
+            face, quality = subject
+            st['attempts'] += 1
+            self._process_face(eid, st, image, face, quality=quality, source='archive_event_crop')
+        return True
+
     def _process(self, eid: str):
         st = self.events.get(eid)
         if st is None or st["done"]:
+            return
+        if st.get('stream_observation') or (st.get('recovered') and self.stream_observations.configured(st['camera'])):
+            if st.get('ended'):
+                profile = self.camera_profiles.get(st['camera'])
+                self._stream_archive_subject(eid, st, profile)
             return
         try:
             self._process_snapshot(eid)
@@ -969,6 +1039,7 @@ class EventProcessor:
             st["access_only"] = True
         img = None
         fetch_started = time.perf_counter()
+        fetch_wall = time.time()
         source = "snapshot"
         st["access1_evidence_ts"] = None
         live_access = (self._live_access_camera(st) and not st["ended"]
@@ -1049,6 +1120,8 @@ class EventProcessor:
                     break
         if img is None:
             img = self.frigate.snapshot(eid, crop=True)
+        st['walk_sample_at'] = (timestamp if source == 'secure_live_snapshot' else
+                                fetch_wall if source == 'live_camera' else st.get('live_snapshot_ts'))
         self.record_timing("snapshot_fetch", time.perf_counter() - fetch_started)
         capture_emit(self, eid, st['camera'], 'snapshot_acquisition', source=source,
                      accepted=img is not None, capture_timestamp=st.get('access1_evidence_ts'),
@@ -1233,16 +1306,17 @@ class EventProcessor:
         """Queue the Access1 identity request for a recognized decision (identity frozen now).
 
         Returns the connector's "POST started" event, or None."""
-        if st.get("continuous_sighting") or (guard is not None and not guard()):
+        if (st.get("continuous_sighting") or st.get("stream_observation") and source != STREAM_SOURCE
+                or (guard is not None and not guard())):
             return None
         # Setup walk test (6.9.1): the result is shown in setup; Access1 is not asked.
         walk_test = getattr(self, "setup_walk_test", None)
-        if walk_test is not None and walk_test.intercept(eid, st, decision):
+        if walk_test is not None and walk_test.intercept(eid, st, decision, source=source):
             return None
         access1 = getattr(self, "access1", None)
         if access1 is None:
             return None
-        liveness = st.get("liveness") or {}
+        liveness = (st.get("stream_liveness") if source == STREAM_SOURCE else st.get("liveness")) or {}
         return access1.enqueue({
             "event_id": eid, "slug": decision.slug, "camera": st["camera"],
             "score": decision.score, "occurred_at": st.get("start_time"),
@@ -1256,6 +1330,19 @@ class EventProcessor:
             "liveness_frames": liveness.get("live_frames", 0),
         })
 
+    def _record_guest_candidate(self, eid, st, decision, liveness):
+        if (st.get('walk_test_only') or st.get('continuous_sighting') or st.get('recognition_occurrence') == 'presence_update'
+                or not str(decision.slug).startswith('guest:')):
+            return
+        guest_id = decision.slug.split(':', 1)[1]
+        st['guest'] = {'id': guest_id, 'name': decision.person}
+        result = self.guest_access.evaluate(guest_id, camera=st['camera'], score=decision.score,
+            runner_up_score=decision.runner_up_score, liveness_confirmed=bool((liveness or {}).get('confirmed')),
+            second_factor=False, event_id=eid)
+        st['guest_access'] = result
+        if self.client:
+            self.client.publish(f'{self.prefix}/v1/guest_access', json.dumps(result, ensure_ascii=False), retain=False)
+
     def _process_face(self, eid: str, st: dict, img, face, quality=None, source="snapshot"):
         if st["done"]:
             return
@@ -1265,6 +1352,8 @@ class EventProcessor:
                          reason="inference_backend_changed")
             return
         guard = st.get("recognition_guard")
+        if source == STREAM_SOURCE and (guard is None or not st.get('stream_proof')):
+            return
         if guard is not None and not guard():
             capture_emit(self, eid, st['camera'], 'sample_rejected', source=source, reason='recognition_guard')
             return
@@ -1274,8 +1363,21 @@ class EventProcessor:
         if source == "secure_live_snapshot" and profile.get("observation_source", "snapshots") != "snapshots":
             capture_emit(self, eid, st['camera'], 'sample_rejected', source=source, reason='camera_source_changed')
             return
-        liveness_mode = "required" if source == STREAM_SOURCE else profile.get("liveness_mode", "advisory")
-        if liveness_service is not None and liveness_mode != "off":
+        stream = source == STREAM_SOURCE
+        stream_review = stream or source == 'stream_camera' or st.get('stream_observation')
+        connector = getattr(self, 'access1', None)
+        walk = getattr(self, 'setup_walk_test', None)
+        stream_access = stream and bool((connector and connector.transport and
+                (getattr(connector, 'config', {}).get('cameras') or {}).get(st['camera']))
+                or (walk and walk.active(st['camera'])))
+        liveness_mode = profile.get("liveness_mode", "advisory")
+        liveness_frame = {}
+        if stream_review and liveness_mode == 'required' and liveness_service is None:
+            st['liveness_blocked'] = pending_live_identity = True
+            st['liveness'] = {'state':'unavailable', 'mode':'required', 'confirmed':False, 'live_frames':0}
+        previous_slug = getattr(st.get('final_decision'), 'slug', '')
+        guest_proof_pending = stream and str(previous_slug).startswith('guest:')
+        if liveness_service is not None and (liveness_mode != "off" or stream_access or guest_proof_pending):
             scheduled = self.engine.model_work() if hasattr(self.engine, "model_work") else nullcontext()
             with timing_stage(self, eid, "liveness_with_queue"):
                 with scheduled:
@@ -1284,7 +1386,7 @@ class EventProcessor:
             capture_emit(self, eid, st['camera'], 'liveness_result', source=source,
                          liveness_state=liveness_frame.get('state'), liveness_score=liveness_frame.get('score'),
                          accepted=liveness_frame.get('live') is True, face_px=liveness_frame.get('face_px'),
-                         threshold=liveness_frame.get('threshold'))
+                         threshold=liveness_frame.get('threshold'), minimum_pad_face_px=MIN_PAD_FACE_PX)
             if liveness_frame.get('live') is not True:
                 capture_preview(self, eid, st['camera'], img, 'rejected', bbox=face.bbox)
             st["liveness_history"].append(liveness_frame)
@@ -1320,28 +1422,20 @@ class EventProcessor:
                 # while consensus warms up. Never publish or enqueue until BOTH
                 # existing liveness and identity policies have passed.
                 timestamp = st.get("access1_evidence_ts")
-                pending_live_identity = (
-                    source in ("secure_live_snapshot", STREAM_SOURCE)
+                pending_live_identity = stream_review or (
+                    source == "secure_live_snapshot"
                     and liveness_frame.get("live") is True
                     # A previous failed sample must not prevent binding this
                     # individually live sample to its subject during recovery.
                     and not st.get("ended") and not st.get("end_time")
-                    and (source == STREAM_SOURCE or (type(timestamp) in (int, float)
+                    and (type(timestamp) in (int, float)
                     and math.isfinite(timestamp)
-                    and 0 <= time.time() - timestamp < 10))
+                    and 0 <= time.time() - timestamp < 10)
                 )
                 if not pending_live_identity:
-                    if source == STREAM_SOURCE:
-                        st['liveness_history']=[];st['liveness_subject']=None;st['liveness_keys']=set()
-                        st['decision']=DecisionAccumulator(self.policy);st['stream_samples']=0
-                        st['stream_reason']='liveness_'+state
-                        st.pop('stream_deadline',None)
                     return
             if st["liveness"].get("confirmed"):
                 st["liveness_blocked"] = False
-        if source == STREAM_SOURCE and liveness_service is None:
-            st['stream_reason']='liveness_unavailable';st['stream_samples']=0
-            return
         if source == "secure_live_snapshot" and hasattr(self.engine, "embed_face"):
             with timing_stage(self, eid, "face_embedding"):
                 if getattr(self.engine, "supports_embedding_timing", False) is True:
@@ -1381,7 +1475,33 @@ class EventProcessor:
         if guard is not None and not guard():
             return
         observation_key = hashlib.sha256(emb.astype("float32").tobytes()).hexdigest()
-        if source in ("secure_live_snapshot", STREAM_SOURCE) and liveness_service is not None and liveness_mode != "off":
+        if stream:
+            # Identity uses the camera policy. Access counts only distinct live
+            # embeddings that separately match the same gallery subject.
+            subject = slug if (slug and math.isfinite(float(score)) and math.isfinite(float(runner_up_score))
+                               and score >= self.match_thr and score - runner_up_score >= self.match_margin
+                               and liveness_frame.get('live') is True) else None
+            if not subject or subject != st.get('liveness_subject'):
+                st['liveness_subject'] = subject
+                st['stream_live_history'] = []
+                st['liveness_keys'] = set()
+                st.pop('stream_decision', None)
+            history = st.setdefault('stream_live_history', [])
+            keys = st.setdefault('liveness_keys', set())
+            if subject and observation_key not in keys:
+                keys.add(observation_key)
+                history.append(liveness_frame)
+                proof_votes = st.setdefault('stream_decision', DecisionAccumulator(self.policy))
+                st['stream_identity'] = proof_votes.add(key=observation_key, slug=slug, person=name, score=float(score),
+                    runner_up=runner_up, runner_up_score=float(runner_up_score), ignore_score=float(ig), ignore_group=ignore_group)
+            st['stream_liveness'] = (qualified_live_consensus(liveness_service, history, st['stream_required'])
+                                     if liveness_service else {})
+            st['stream_samples'] = len(history)
+            st['stream_reason'] = ('same_subject_live' if history else 'identity_unconfirmed' if liveness_frame.get('live')
+                                   else 'liveness_' + str(liveness_frame.get('state', 'unavailable')))
+            if not history:st.pop('stream_deadline', None)
+            pending_live_identity = liveness_mode == 'required' and not (st.get('liveness') or {}).get('confirmed')
+        elif source == "secure_live_snapshot" and liveness_service is not None and liveness_mode != "off":
             # Bind admission proof to the recognized subject, not the event's
             # changing best-quality face. Ordinary/continuous recognition stays
             # on its existing path; no extra model inference is introduced.
@@ -1403,16 +1523,7 @@ class EventProcessor:
                 keys.add(observation_key)
             st["liveness"] = liveness_service.consensus(st["liveness_history"])
             st["liveness"]["mode"] = liveness_mode
-            if source == STREAM_SOURCE:
-                required=st.get('stream_required',3)
-                history=st['liveness_history']
-                if not subject or liveness_frame.get('live') is not True:
-                    history.clear();st['decision']=DecisionAccumulator(self.policy)
-                    st.pop('stream_deadline',None)
-                st['stream_samples']=len(history)
-                st['stream_reason']='same_subject_live' if subject and history else 'identity_unconfirmed'
-                st['liveness'].update(qualified_live_consensus(liveness_service,history,required))
-            elif source == "secure_live_snapshot" and liveness_mode == "required":
+            if liveness_mode == "required":
                 # An event anchor contributes zero samples. Preserve stricter
                 # configured requirements and the automatic-access minimum.
                 required = max(3, self.min_confirmations, liveness_service.required_frames)
@@ -1451,17 +1562,42 @@ class EventProcessor:
             previous = evidence.get(slug)
             if previous is None or evidence_rank > previous["rank"]:
                 evidence[slug] = {"rank": evidence_rank, "crop": crop_face(img, face.bbox).copy()}
-        if pending_live_identity:
+        if pending_live_identity and not (stream_review and decision.status in ('unknown','ambiguous')
+                                          and liveness_frame.get('state') != 'spoof'):
             return
         if source in ("secure_live_snapshot", STREAM_SOURCE) and guard is not None and not guard():
             return
+        needs_proof = stream_access or (stream and str(slug).startswith('guest:'))
+        proof_identity = st.get('stream_identity')
+        proof_ready = (needs_proof and (st.get('stream_liveness') or {}).get('confirmed')
+                       and proof_identity and proof_identity.status == 'recognized' and proof_identity.slug == slug
+                       and slug == st.get('liveness_subject'))
+        if stream and st.get('best_person') and st.get('final_decision'):
+            frozen = st['final_decision']
+            if proof_ready and decision.status == 'recognized' and decision.slug == frozen.slug and not st.get('access_submitted'):
+                st['access1_evidence_ts'] = time.time()
+                st['done'] = True
+                if stream_access:
+                    st['access_submitted'] = True
+                    self._submit_access1(eid, st, proof_identity, source, guard)
+                if guard is not None and guard():
+                    self._record_guest_candidate(eid, st, proof_identity, st.get('stream_liveness'))
+            return
         if decision.status == "recognized":
-            if source == STREAM_SOURCE:st['access1_evidence_ts']=time.time()
+            live_capture = (source in (STREAM_SOURCE, 'stream_camera', 'continuous_camera', 'live_camera',
+                                       'secure_live_snapshot', 'snapshot')
+                            and not any(st.get(key) for key in ('ended', 'end_time', 'recovered', 'polled')))
+            if walk is not None and live_capture and (guard is None or guard()):
+                walk.record_recognition(eid, st, decision, source=source, observed_at=st.get('walk_sample_at'))
+            if proof_ready:
+                st['access1_evidence_ts']=time.time()
+                st['access_submitted']=bool(stream_access)
             capture_emit(self, eid, st['camera'], 'recognition_complete', source=source,
                          identity_score=float(decision.score), identity_margin=float(decision.margin),
                          qualifying_samples=decision.confirmations,
                          event_ended=bool(st.get('ended') or st.get('end_time')),
-                         source_boundary='live_evidence' if source in ('secure_live_snapshot', STREAM_SOURCE) else 'archival_only')
+                         source_boundary='live_evidence' if proof_ready or source == 'secure_live_snapshot' else
+                         'camera_recognition' if live_capture else 'archival_only')
             st["confirmed_monotonic"] = time.perf_counter()
             if st.get("mqtt_received_monotonic") is not None:
                 self.record_timing("mqtt_to_recognition", st["confirmed_monotonic"] - st["mqtt_received_monotonic"])
@@ -1473,7 +1609,7 @@ class EventProcessor:
             # Access1 first: audit flush, evidence image, notifications and
             # logging follow and must not delay the access request. They share
             # its database, so hold them until the POST is on its way (bounded).
-            post_gate = self._submit_access1(eid, st, decision, source, guard)
+            post_gate = self._submit_access1(eid, st, proof_identity if stream else decision, source, guard) if not stream or (proof_ready and stream_access) else None
             if isinstance(post_gate, threading.Event):
                 post_gate.wait(ACCESS1_POST_GATE_SECONDS)
         if getattr(self, "face_search", None) is not None:
@@ -1531,7 +1667,7 @@ class EventProcessor:
             st["recognition_occurrence"] = occurrence
             actionable = occurrence != "presence_update"
             st["best_score"], st["best_person"] = decision.score, decision.person
-            st["done"] = True
+            st["done"] = not needs_proof or bool(proof_ready)
             st["final_decision"] = decision
             if self.audit:
                 # Notifications and realtime alerts can trigger an immediate
@@ -1545,21 +1681,8 @@ class EventProcessor:
             self._flush_face_samples(eid, st)
             if self.audit:
                 self.audit.observation(eid, st["attempts"], decision.status, **observation)
-            if actionable and not st.get("continuous_sighting") and decision.slug and str(decision.slug).startswith("guest:"):
-                guest_id = str(decision.slug).split(":", 1)[1]
-                st["guest"] = {"id": guest_id, "name": decision.person}
-                access_result = guest_access.evaluate(
-                    guest_id, camera=st["camera"], score=decision.score,
-                    runner_up_score=decision.runner_up_score,
-                    liveness_confirmed=bool((st.get("liveness") or {}).get("confirmed")),
-                    second_factor=False, event_id=eid,
-                )
-                st["guest_access"] = access_result
-                if self.client:
-                    self.client.publish(
-                        f"{self.prefix}/v1/guest_access",
-                        json.dumps(access_result, ensure_ascii=False), retain=False,
-                    )
+            if not st.get('stream_observation') or (proof_ready and guard and guard()):
+                self._record_guest_candidate(eid, st, proof_identity if stream else decision, st.get('stream_liveness') if stream else st.get('liveness'))
             if actionable and self.reid is not None and not st.get("continuous_sighting"):
                 self.reid.seed(
                     decision.person, st["camera"], st.get("context_frame"),
@@ -1618,32 +1741,27 @@ class EventProcessor:
                 continue
             since = time.time()
             for ev in batch:
-                eid = ev.get("id")
-                if (not eid or eid in self._polled or eid in self.events
-                        or eid in self._handled
-                        or (self.audit and self.audit.was_finalized(eid))):
-                    continue
-                cam = ev.get("camera", "")
-                if not self.camera_enabled(cam):
-                    continue
-                if self.camera_profiles and self.camera_profiles.get(cam).get("recognition_mode", "event") != "event":
-                    continue
-                if self.stream_observations.configured(cam):continue
-                self._polled.append(eid)
-                self._ensure_discovery(cam)
-                # Nur abgeschlossene Ereignisse — laufende meldet MQTT ohnehin.
-                if not ev.get("end_time"):
-                    continue
-                self.events[eid] = self._new_event_state(
-                    eid, cam,
-                    start_time=ev.get("start_time") or time.time(),
-                    end_time=ev.get("end_time"),
-                    polled=True,
-                )
-                log.info("poll: picked up event %s (%s) — never announced over MQTT",
-                         eid, cam)
-                if not self._enqueue_job(eid, "snapshot"):
-                    log.warning("queue full — dropped polled event %s", eid)
+                self._polled_event(ev)
+
+    def _polled_event(self, ev):
+        """HTTP can close an existing lease while MQTT is offline. It never opens one."""
+        eid, cam = ev.get('id'), ev.get('camera')
+        if not eid or not ev.get('end_time') or not self.camera_enabled(cam):return
+        if self.stream_observations.configured(cam):
+            self.stream_observations.event(ev, 'end')
+            return
+        if (eid in self._polled or eid in self.events or eid in self._handled
+                or (self.audit and self.audit.was_finalized(eid))):
+            return
+        if self.camera_profiles and self.camera_profiles.get(cam).get("recognition_mode", "event") != "event":
+            return
+        self._polled.append(eid)
+        self._ensure_discovery(cam)
+        self.events[eid] = self._new_event_state(eid, cam, start_time=ev.get("start_time") or time.time(),
+                                                end_time=ev["end_time"], polled=True)
+        log.info("poll: picked up completed event %s (%s)", eid, cam)
+        if not self._enqueue_job(eid, "snapshot"):
+            log.warning("queue full — dropped polled event %s", eid)
 
     def _finalizer(self):
         """Beendete Events abschließen: Unknown ablegen, 'unbekannt' melden, aufräumen."""
@@ -1661,13 +1779,17 @@ class EventProcessor:
             if st is None:
                 continue
             with self._jobs_lock:
-                if any(key in self._queued_jobs for key in ((eid, "snapshot"), (eid, "clip"))):
+                if any((eid, kind) in self._queued_jobs for kind in ('snapshot', *CLIP_JOBS)):
                     continue
             event_lock = st["processing_lock"]
             if not event_lock.acquire(blocking=False):
                 continue
             try:
                 expired = now - st["created"] > 600
+                if expired and st.pop('stream_rearm_after', None) and not st.get('native_event'):
+                    # The event may have ended outside the poller's recent-start
+                    # query. The archival worker must verify its canonical end.
+                    st.update(ended=True, clip_analyzed=False)
                 if not (st["ended"] or expired):
                     continue
                 if now - st["last_try"] < self.retry_secs + 1 and not expired:
@@ -1675,12 +1797,16 @@ class EventProcessor:
                 if (
                     self.clip_analysis
                     and not st["done"]
+                    and not st.get("best_person")
                     and not st.get("clip_analyzed")
                 ):
                     if st.get("clip_queued"):
                         continue
                     try:
-                        if not self._enqueue_job(eid, "clip"):
+                        kind = 'stream_archive' if st.get('stream_observation') else 'clip'
+                        if kind == 'stream_archive' and self.audit and st.get('end_time'):
+                            self.audit.mark_ended(eid, st['end_time'])
+                        if not self._enqueue_job(eid, kind):
                             raise queue.Full
                         st["clip_queued"] = True
                         continue
@@ -1708,7 +1834,8 @@ class EventProcessor:
                         if observation.get("person") == u.get("guess")
                     )
                     crop, emb, full = u["crop"], u["emb"], u.get("full")
-                    if self.hires_enroll and not st.get("continuous_sighting") and not st.get("native_event"):
+                    if (self.hires_enroll and not st.get("continuous_sighting") and not st.get("native_event")
+                            and not st.get("stream_observation")):
                         # schärferes Gesicht aus der Aufnahme holen (bessere Referenz)
                         try:
                             hi = upgrade_face(self.engine, self.frigate, st["camera"],

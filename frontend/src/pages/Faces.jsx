@@ -5,6 +5,7 @@ import { eventImageUrl as eventImage, useImageRetry, useResource } from "../hook
 import { ActionsMenu, FaceScore, Badge, Empty, ErrorState, Loading, Modal, PageHeader, Panel, dateTime, percent, useToast } from "../ui.jsx";
 import { EventVideo } from "../EventVideo.jsx";
 import { isBlacklistedEvent } from "../alerts.js";
+import { hasPermission } from "../permissions.js";
 
 const dayLabel = (value) => new Date(value * 1000).toLocaleDateString("he-IL", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
 
@@ -55,7 +56,8 @@ export function HistoryReferenceChooser({ event, person, onClose, onAdded }) {
   </Modal>;
 }
 
-export function FaceExplorer({ source: initialSource, title, onEnroll, onReferencesChanged, compact = false, initialView = "grid" }) {
+export function FaceExplorer({ source: initialSource, title, onEnroll, onReferencesChanged, compact = false, initialView = "grid", session }) {
+  const canAdmin = hasPermission(session, "*");
   const people = useResource("users");
   const [source, setSource] = useState(initialSource);
   const [filters, setFilters] = useState({ camera: "", date_from: "", date_to: "", order: "desc", threshold: .55, similar: false });
@@ -108,6 +110,7 @@ export function FaceExplorer({ source: initialSource, title, onEnroll, onReferen
   const coverage = index.data?.events_total != null ? index.data : state.data?.index;
   const similarityMode = !source.person || filters.similar;
   const rebuild = async (force = false) => {
+    if (!canAdmin) return;
     force = force === true;
     const path = coverage?.remote_available ? "faces/index?remote=true&limit=500" : "faces/index";
     try { await api(`${path}${force ? `${path.includes("?") ? "&" : "?"}force=true` : ""}`, { method: "POST", ...(force ? { headers: { "X-Access1-Pairing": "1" } } : {}) }); indexWasRunning.current = true; toast("השלמת חיפוש בהיסטוריה החלה"); index.reload(); }
@@ -116,7 +119,7 @@ export function FaceExplorer({ source: initialSource, title, onEnroll, onReferen
   return <div className="face-explorer">
     {!compact && <div className="panel-heading"><div><span className="eyebrow">מכל המצלמות</span><h2>{title || "הופעות הפנים שנבחרו"}</h2>{source.person && !filters.similar && <p>אירועים שזוהו או אושרו כאדם זה</p>}</div></div>}
     {similarityMode && <div className="face-search-context"><span>פנים דומות · זהות לא מאומתת</span>{initialSource.person && <button className="text-button" onClick={() => { setSource(initialSource); setFilters(current => ({ ...current, similar: false })); setOffset(0); }}>כל אירועי האדם</button>}</div>}
-    {similarityMode && coverage && (coverage.events_missing > 0 || coverage.running) && <div className="face-search-coverage" role="status"><div><b>{coverage.running ? (coverage.waiting_for_idle ? "ממתין לזמן שקט ללא זיהוי פעיל…" : "משלים חיפוש בהיסטוריה…") : "החיפוש בהיסטוריה חלקי"}</b><span>{coverage.running ? `${coverage.processed || 0} / ${coverage.total || 0} נבדקו` : `${coverage.events_indexed || 0} מתוך ${coverage.events_total} אירועים זמינים לחיפוש פנים`}</span>{coverage.unavailable > 0 && <small>{coverage.unavailable} תמונות אינן זמינות</small>}{coverage.no_faces > 0 && <small>{coverage.no_faces} תמונות ללא פנים לחיפוש</small>}</div>{!coverage.running && <button className="button secondary" onClick={rebuild}><Search />השלם חיפוש בהיסטוריה</button>}</div>}
+    {similarityMode && coverage && (coverage.events_missing > 0 || coverage.running) && <div className="face-search-coverage" role="status"><div><b>{coverage.running ? (coverage.waiting_for_idle ? "ממתין לזמן שקט ללא זיהוי פעיל…" : "משלים חיפוש בהיסטוריה…") : "החיפוש בהיסטוריה חלקי"}</b><span>{coverage.running ? `${coverage.processed || 0} / ${coverage.total || 0} נבדקו` : `${coverage.events_indexed || 0} מתוך ${coverage.events_total} אירועים זמינים לחיפוש פנים`}</span>{coverage.unavailable > 0 && <small>{coverage.unavailable} תמונות אינן זמינות</small>}{coverage.no_faces > 0 && <small>{coverage.no_faces} תמונות ללא פנים לחיפוש</small>}</div>{canAdmin && !coverage.running && <button className="button secondary" onClick={rebuild}><Search />השלם חיפוש בהיסטוריה</button>}</div>}
     {source.person && (referenceMode || (people.data?.users || []).some(person => person.slug === source.person && !person.count)) && <p className="inline-alert">כדי להפעיל זיהוי, בחר תמונות ייחוס מהאירועים שכבר שויכו לאדם. תמונה איכותית אחת מספיקה להתחלה; כמה זוויות משפרות את הזיהוי.</p>}
     <div className="face-explorer-controls"><details className="face-filter-disclosure"><summary aria-label="סינון הופעות" title="סינון"><SlidersHorizontal /></summary>
     <div className="face-filters face-filters-compact">
@@ -136,13 +139,13 @@ export function FaceExplorer({ source: initialSource, title, onEnroll, onReferen
       {view === "timeline" && state.data.total > 50 && <div className="face-timeline-load-more"><span>{state.data.events.length} מתוך {state.data.total} אירועים</span>{state.data.events.length < state.data.total && <button className="button secondary" aria-label="טען עוד אירועים" disabled={state.loading} onClick={() => state.error ? setRetry(v => v + 1) : setOffset(offset + 50)}>{state.loading ? "טוען…" : "טען עוד אירועים"}</button>}</div>}
       {view !== "timeline" && state.data.total > 50 && <div className="face-pagination"><button className="button secondary" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset-50))}>הקודמים</button><span>{offset+1}–{Math.min(offset+50,state.data.total)} מתוך {state.data.total}</span><button className="button secondary" disabled={offset+50 >= state.data.total} onClick={() => setOffset(offset+50)}>הבאים</button></div>}
     </>}
-    <details className="face-history-note"><summary>חסרים אירועים ישנים?</summary><p>אירועים מזוהים נשמרים לפי מדיניות ההיסטוריה. חיפוש דומה זמין לאירועים שנאספו מאז 6.1 ולתמונות היסטוריות שעדיין קיימות. תמונות שכבר נמחקו אינן ניתנות לשחזור.</p>{index.data?.running ? <Loading text={index.data.waiting_for_idle ? "ממתין לזמן שקט; זיהוי חי מקבל קדימות" : `סורק היסטוריה: ${index.data.processed} מתוך ${index.data.total}`} /> : <button className="button secondary" onClick={rebuild}>סרוק תמונות היסטוריות זמינות</button>}{!index.data?.running && <button className="button secondary" onClick={() => rebuild(true)}>סרוק מחדש גם תמונות ללא פנים · מנהל בלבד</button>}{index.data?.error && <p role="alert">{index.data.error}</p>}<button className="text-button" onClick={() => { setOffset(0); setRetry(v => v+1); }}>רענן תוצאות</button></details>
+    <details className="face-history-note"><summary>חסרים אירועים ישנים?</summary><p>אירועים מזוהים נשמרים לפי מדיניות ההיסטוריה. חיפוש דומה זמין לאירועים שנאספו מאז 6.1 ולתמונות היסטוריות שעדיין קיימות. תמונות שכבר נמחקו אינן ניתנות לשחזור.</p>{index.data?.running ? <Loading text={index.data.waiting_for_idle ? "ממתין לזמן שקט; זיהוי חי מקבל קדימות" : `סורק היסטוריה: ${index.data.processed} מתוך ${index.data.total}`} /> : canAdmin && <button className="button secondary" onClick={rebuild}>סרוק תמונות היסטוריות זמינות</button>}{canAdmin && !index.data?.running && <button className="button secondary" onClick={() => rebuild(true)}>סרוק מחדש גם תמונות ללא פנים · מנהל בלבד</button>}{index.data?.error && <p role="alert">{index.data.error}</p>}<button className="text-button" onClick={() => { setOffset(0); setRetry(v => v+1); }}>רענן תוצאות</button></details>
     {event && <Evidence event={event} people={people.data?.users || []} onClose={() => setEvent(null)} onSimilar={nextSource => { setSource(nextSource); setOffset(0); setSamples(null); setView("timeline"); }} />}
     {referenceEvent && <HistoryReferenceChooser event={referenceEvent} person={source.person} onClose={() => setReferenceEvent(null)} onAdded={result => { people.reload(); onReferencesChanged?.(result); }} />}
   </div>;
 }
 
-export function FacesPage({ navigate }) {
+export function FacesPage({ navigate, session }) {
   const [file, setFile] = useState(null);
   const [result, setResult] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -181,7 +184,7 @@ export function FacesPage({ navigate }) {
     {error && <ErrorState error={error} retry={() => search(file, faceIndex)} />}
     {result?.status === "needs_selection" && <Panel><h2>בחר את הפנים לחיפוש</h2><div className="face-choice-image"><img src={result.preview} alt="בחירת פנים מהתמונה" />{result.candidates.map(candidate => { const [l,t,r,b] = candidate.bbox; return <button key={candidate.index} aria-label={`בחר פנים ${candidate.index+1}`} style={{ left:`${l*100}%`, top:`${t*100}%`, width:`${(r-l)*100}%`, height:`${(b-t)*100}%` }} onClick={() => search(file,candidate.index)}><span>בחר</span></button>; })}</div></Panel>}
     {result?.token && <Panel><div className="face-query"><FaceImage src={result.preview} /><div><h2>הפנים לחיפוש</h2><p>החיפוש זמני לעשר דקות. הוספה לגלריה נעשית רק בבחירה מפורשת.</p></div></div>{result.matches?.length > 0 && <><h3>פנים דומות בגלריה</h3><div className="face-candidates">{result.matches.map(match => <button key={match.slug} onClick={() => setSource({ person: match.slug })}><FaceImage src={match.photo} /><b>{match.name}</b><small>{percent(match.similarity)} דמיון</small></button>)}</div><button className="text-button" onClick={() => setSource({ token: result.token })}>חזרה לחיפוש לפי התמונה</button></>}</Panel>}
-    {Object.keys(source).length > 0 ? <Panel><FaceExplorer key={JSON.stringify(source)} source={Object.fromEntries(Object.entries(source).filter(([key]) => key !== "view"))} initialView={source.view === "timeline" ? "timeline" : "grid"} onEnroll={result?.token && file ? () => setEnroll(true) : null} /></Panel> : !busy && !result && <Empty icon={Images} title="כל ההופעות, במקום אחד" text="אפשר להתחיל מתמונה, מאדם בגלריה או מפנים לא מזוהות בתור הבדיקה." />}
+    {Object.keys(source).length > 0 ? <Panel><FaceExplorer key={JSON.stringify(source)} session={session} source={Object.fromEntries(Object.entries(source).filter(([key]) => key !== "view"))} initialView={source.view === "timeline" ? "timeline" : "grid"} onEnroll={result?.token && file ? () => setEnroll(true) : null} /></Panel> : !busy && !result && <Empty icon={Images} title="כל ההופעות, במקום אחד" text="אפשר להתחיל מתמונה, מאדם בגלריה או מפנים לא מזוהות בתור הבדיקה." />}
     {enroll && <Modal title="הוספת התמונה לגלריה" subtitle="בחר אדם קיים או צור אדם חדש" onClose={() => setEnroll(false)}><form className="editor-form" onSubmit={save}><label>אדם קיים<select value={enrollPerson} onChange={e => setEnrollPerson(e.target.value)}><option value="">אדם חדש</option>{(users.data?.users || []).map(person => <option key={person.slug} value={person.slug}>{person.name}</option>)}</select></label>{!enrollPerson && <label>שם האדם<input required value={name} onChange={e => setName(e.target.value)} /></label>}<button className="button primary" disabled={saving}>{saving ? "שומר…" : "הוסף תמונה"}</button></form></Modal>}
   </div>;
 }

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import math
+import re
 import shutil
 import threading
 import time
@@ -40,6 +42,23 @@ class GuestAccess:
             return value if isinstance(value, dict) else None
         except (OSError, json.JSONDecodeError):
             return None
+
+    def permission_window(self, guest_id, now):
+        """Authoritative lifetime and revocation state for a guest's linked UI access."""
+        if not isinstance(guest_id, str) or not re.fullmatch(r"[a-f0-9]{12}", guest_id):
+            return None
+        with self._lock:
+            meta = self._meta(guest_id)
+            if not meta:
+                return None
+            start, end = meta.get("valid_from"), meta.get("valid_until")
+            if not all(type(v) in (float, int) and math.isfinite(v) for v in (start, end)) or start >= end:
+                return None
+            try:
+                state = self.status(meta, now)
+            except (ValueError, TypeError):
+                return None
+            return {"state":state, "valid_from":start, "valid_until":end}
 
     @staticmethod
     def status(meta: dict, now: float | None = None) -> str:

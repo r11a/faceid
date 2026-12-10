@@ -1,37 +1,67 @@
-FaceID 6.7.2 — verification record, 2026-11-09
-Status: READY FOR RIG VALIDATION; field recognition/latency acceptance pending.
+FaceID 7.0.0 — verification record, 2026-12-10
+Status: testing release; actual-site acceptance remains required.
 
-Backend: 710 discovered/run, 709 passed, 1 skipped, 0 failures/errors.
-Full suite repeated against the newly built 6.7.2 runtime: same result.
-The skipped test requires the optional complete buffalo_l detector/embedding
-fixture (FACEID_ENGINE_MODEL_ROOT), absent here. It was not counted as passed.
-Frontend: 125 passed across 14 test files; production Vite build passed.
+FINAL LOCAL VALIDATION
+Backend: 1,075 passed, zero skipped, zero failures/errors, 92.72 seconds.
+Python 3.12.15 with production requirements, pytest 8.4.2 and httpx 0.28.1.
+The real buffalo_l fixture, OpenSSL and jq prerequisites were present.
+Three dependency deprecation warnings remain; none is a test failure.
+Frontend: 201 passed across 20 test files. Production Vite build passed.
+Imports, import consistency, shell syntax, inline UI parsing and 7.0.0 metadata pass.
+All 78 app files and 35 static files match the add-on mirrors byte-for-byte;
+requirements and CHANGELOG match, and no Python cache directories are packaged.
 
-Real amd64 Home Assistant add-on image built from source/faceid-addon/Dockerfile.
-Image identity is recorded in image-identity.txt. ARM image not validated.
-App/static/run.sh installed in image match packaged source bytes.
-Packaged imports, release assets, shell syntax and certificate creation/reuse pass.
-Normal s6/bashio startup reaches app.main using an inert replacement entry module.
-Operational startup flag remains enabled; no actual operational worker was run.
+ACTUAL BROWSER CHECKS
+Headless Microsoft Edge at widths 1360, 390 and 320:
+Home/evidence/queue navigation, event details, empty/error states and settings;
+full camera purpose/image/walk/stop journey, unavailable-image refusal and
+preservation of advanced settings; bot provider settings, empty secret inputs,
+explicit role policy/assignment and retention of drafts after failed refresh.
+No browser JavaScript errors or horizontal overflow. API/image fixtures were used;
+these are interface checks, not measurements of the user's cameras.
 
-Real ONNX recognition and bundled liveness models executed on synthetic input.
-Synthetic H.265 decoder produced 13 frames. The production reader delivered three
-distinct records within one generation and stopped cleanly. Native decoder error
-redaction passed. These are runtime/codec smoke checks, not accuracy benchmarks.
-Model/codec/startup/regression containers had network disabled. Image build used
-package repositories/cache for dependencies; no live service testing was done.
+RECOGNITION AND RUNTIME
+Coverage includes ordinary identity/unknown outcomes independent of access PAD,
+strict live-only access evidence, archived subject attribution and crop handling,
+retry/re-observation, multi-person ambiguity, reader/backend generations, shared
+exact-frame detection, per-source decoder cooldown and bounded stalled readers.
+Walk tests cover atomic POST inhibition, fresh camera/session results, stale stops,
+and dry encounters remaining dry after stop/rearm. The paired-clock regression
+reproduces initialization delay without relaxing freshness checks. Both clock and
+encounter-lifecycle regressions also passed 50 consecutive runs each.
 
-Coverage includes configured-source calibration, exact-frame overlays, credentials,
-no fallback/submission, profile/generation changes, bounded background admission,
-lease sharing/expiry/capacity, source migration, Access1 latest-result ordering,
-and the existing association/liveness/expiry/duplicate/cancellation suites.
+Genuine pinned SCRFD and ArcFace models ran on ONNX Runtime CPU and OpenVINO CPU
+and GPU on the development laptop. Original/mirrored/dim images preserved six
+face detections; the blank control had none. CPU/GPU embedding parity passed.
+This is numerical/model-contract evidence, not a NUC latency or accuracy benchmark.
 
-Source inputs are preserved; preservation.json records raw hash verification.
-Critical production recognition modules, models and dependency definitions remain
-unchanged from our local base. Complete review deltas are supplied for both bases.
+BOTS AND PERMISSIONS
+Fake provider HTTP adapters exercise Telegram and signed WhatsApp messages through
+normalization, durable inbox, worker, explicit confirmation and actual Gallery/
+GuestAccess storage. Covers group-message rejection, replay/idempotency, invalid
+images, cross-photo consistency, expiry/cancellation, revocation cleanup, restart
+and atomic promotion recovery, interrupted replies, poisoned messages and bounded
+processing. No provider token was activated and no real message was sent.
 
-No camera, broker, Home Assistant, Access1 endpoint or relay was exercised.
-Calibration is not access evidence. Normal automatic access remains enabled per
-saved configuration while diagnostics are open. Real event -> association -> live
-samples -> recognition -> Access1 result must be confirmed on the rig. No claim
-of reduced field latency, 19/20 success, or complete real-world security is made.
+Verified HA identities are mocked for local tests. Server-side roles reject forged
+identity headers and protected routes, preserve HA administrator recovery, and
+fail closed on malformed policy files. Guest UI grants activate/expire against the
+actual disk-backed guest record and stop after revocation/deletion/entry exhaustion.
+Restricted UI tests cover permitted read flows without denied administration calls.
+Actual Access1 user/door-permission provisioning was explicitly deferred; saved
+requests remain pending and no tests claim that a real grant was applied.
+
+PACKAGED LINUX VALIDATION
+The GitHub CI gate builds the real amd64 Home Assistant add-on image, checks
+packaged imports/startup/models/decoding offline, and compares genuine pinned
+SCRFD/ArcFace models on packaged ONNX Runtime and OpenVINO CPU. See the exact
+commit's checks at https://github.com/r11a/faceid/actions/workflows/ci.yml.
+Docker/WSL was unavailable locally; no local Linux image run is claimed here.
+ARM image execution and GPU passthrough are not established by the amd64 job.
+
+SITE ACCEPTANCE
+No live HA configuration, camera, broker, Access1 relay or bot account was changed.
+After updating the installed add-on, verify preserved people/settings, perform the
+short guided camera check, and separately verify supervised Access1 behavior.
+Measure actual approach-to-recognition latency and resources on the user's NUC.
+The release does not claim measured site speed gains or a guaranteed detection rate.

@@ -6,9 +6,11 @@ import {
 } from "lucide-react";
 import { api, assetUrl } from "../api.js";
 import { useResource } from "../hooks.js";
+import { hasPermission } from "../permissions.js";
 import { Badge, Empty, ErrorState, Loading, Metric, PageHeader, Panel, Segmented, dateTime, percent, useToast } from "../ui.jsx";
 
-export function CalibrationPage() {
+export function CalibrationPage({ session } = {}) {
+  const canAdmin = hasPermission(session, '*');
   const report = useResource("calibration");
   const toast = useToast();
   const apply = async () => {
@@ -27,7 +29,7 @@ export function CalibrationPage() {
     <PageHeader eyebrow="דיוק מבוסס ראיות" title={ready ? "יש מספיק מידע להמלצה" : "נדרשים עוד אימותים"} description="כיול טוב אינו “מלמד פנים”. הוא בוחר סף שמאזן בין זיהוי נכון לזיהוי שווא, לפי אירועים שלמים שאישרת בעצמך." />
     <div className="calibration-status"><div className={`calibration-ring ${ready ? "ready" : ""}`} style={{ "--progress": `${Math.min(100, count / 20 * 100)}%` }}><strong>{count}</strong><span>מתוך 20</span></div><div><h2>{ready ? "אפשר לסמוך על ההשוואה" : `אמת עוד ${Math.max(0, 20 - count)} אירועים עצמאיים`}</h2><p>פריימים מאותו אירוע לעולם אינם נספרים כדוגמאות נפרדות. כך נמנעת תחושת דיוק מנופחת.</p></div></div>
     <div className="metrics-grid"><Metric label="זיהוי נכון" value={percent(current.tar)} note="True Accept Rate" /><Metric label="זיהוי שווא" value={percent(current.far)} note="המטרה: נמוך ככל האפשר" tone={current.far > .01 ? "red" : "green"} /><Metric label="דחייה שגויה" value={percent(current.frr)} note="אדם מוכר שנשלח לבדיקה" tone="amber" /><Metric label="זהות שגויה" value={percent(current.wrong_id)} note="הטעות החמורה ביותר" tone={current.wrong_id > 0 ? "red" : "green"} /></div>
-    <Panel className="recommendation-card"><span className="recommendation-icon"><Sparkles /></span><div><span className="eyebrow">המלצת המערכת</span><h2>סף זיהוי {Number(recommended.threshold ?? .8).toFixed(2)} · פער {Number(recommended.margin ?? .2).toFixed(2)}</h2><p>{ready ? "הערכים חושבו מהאירועים שאימתת. מומלץ להחיל ולבחון שבוע נוסף." : "זו עדיין המלצה שמרנית ראשונית. אל תחיל אותה לפני שיש לפחות 20 אירועים מגוונים."}</p></div><button className="button primary" disabled={!ready} onClick={apply}><Check />החלת ההמלצה</button></Panel>
+    <Panel className="recommendation-card"><span className="recommendation-icon"><Sparkles /></span><div><span className="eyebrow">המלצת המערכת</span><h2>סף זיהוי {Number(recommended.threshold ?? .8).toFixed(2)} · פער {Number(recommended.margin ?? .2).toFixed(2)}</h2><p>{ready ? "הערכים חושבו מהאירועים שאימתת. מומלץ להחיל ולבחון שבוע נוסף." : "זו עדיין המלצה שמרנית ראשונית. אל תחיל אותה לפני שיש לפחות 20 אירועים מגוונים."}</p></div>{canAdmin && <button className="button primary" disabled={!ready} onClick={apply}><Check />החלת ההמלצה</button>}</Panel>
   </>;
 }
 

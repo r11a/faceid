@@ -37,8 +37,10 @@ class AnchorGradeTests(unittest.TestCase):
         self.assertIsNone(measure_face_quality(np.zeros((64, 64, 3), np.uint8), face).pitch)
 
     def test_blur_or_head_down_makes_an_anchor_weak_but_usable(self):
-        good = {'anchor_sharpness': .6, 'anchor_frontal': .8, 'anchor_pitch': .02, 'anchor_quality': .8}
+        good = {'anchor_sharpness': .6, 'anchor_frontal': .8, 'anchor_pitch': .02, 'anchor_quality': .8,
+                'anchor_face_px': 100}
         self.assertEqual(anchor_grade(good), (True, .8))
+        self.assertFalse(anchor_grade({**good, 'anchor_face_px': 32})[0])
         self.assertFalse(anchor_grade({**good, 'anchor_sharpness': .1})[0])
         strong, rank = anchor_grade({**good, 'anchor_pitch': .3})
         self.assertFalse(strong)
@@ -221,12 +223,16 @@ class AnchorTimingTests(unittest.TestCase):
     def test_retry_interval_is_short_and_bounded(self):
         self.assertLessEqual(observation.ANCHOR_TRANSIENT_INTERVAL, 0.5)
         self.frigate.association_frame.side_effect = lambda *args: None
-        self.trigger()
+        s = self.trigger()
         with patch.object(observation, 'ANCHOR_TRANSIENT_INTERVAL', 0):
             for n in range(1, observation.ANCHOR_TRANSIENT_RETRIES + 4):
                 self.frame(n)
-        self.assertNotIn('event-1', self.m.sessions)
+        self.assertIs(self.m.sessions.get('event-1'), s)
         self.assertEqual(self.frigate.association_frame.call_count, observation.ANCHOR_TRANSIENT_RETRIES)
+        self.assertGreater(s['anchor_retry_at'], time.monotonic())
+        s['deadline'] = time.monotonic()-1
+        self.m.tick()
+        self.assertNotIn('event-1', self.m.sessions)
 
     def pending_anchor(self, box):
         from concurrent.futures import Future

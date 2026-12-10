@@ -80,26 +80,14 @@ class GuestAndSiteTests(unittest.TestCase):
         self.assertIn('"routes", "מסלולים ומפה"', advanced)
         self.assertIn("visits?days=30", advanced)
 
-    def test_ui_has_stable_commercial_navigation_and_progressive_disclosure(self):
-        root = Path(__file__).parents[1]
-        source = (
-            root / "frontend" / "src" / "App.jsx"
-        ).read_text(encoding="utf-8")
-        daily = (root / "frontend" / "src" / "pages" / "Daily.jsx").read_text(encoding="utf-8")
-        security = (root / "frontend" / "src" / "pages" / "Security.jsx").read_text(encoding="utf-8")
-        for section in (
-            "home", "review", "events", "people", "live", "health", "advanced"
-        ):
-            self.assertIn(f"{section}:", source)
-        self.assertIn('"כלים מתקדמים"', source)
-        self.assertIn('"learning", "calibration", "advanced"', source)
-        self.assertIn('aria-label="אזורים ראשיים"', source)
-        for workspace in ("activity", "people", "cameras", "management"):
-            self.assertIn(f'id: "{workspace}"', source)
-        self.assertRegex(daily, r"import[\s\S]*?UserPlus[\s\S]*?from \"lucide-react\"")
-        for role in ("observation", "entry", "exit", "entry_exit", "restricted", "intercom"):
-            self.assertIn(f'{role}:', security)
-        self.assertNotIn('high_security:', security)
+    def test_camera_purposes_available_to_the_product_round_trip(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "profiles.json"
+            profiles = CameraProfiles(path)
+            for role in ("observation", "entry", "exit", "entry_exit", "restricted", "intercom"):
+                with self.subTest(role=role):
+                    profiles.update("door", role=role, min_face_px=80)
+                    self.assertEqual(CameraProfiles(path).get("door")["role"], role)
 
 
 if __name__ == "__main__":

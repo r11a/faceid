@@ -11,6 +11,7 @@ import { ActionsMenu, Badge, Empty, ErrorState, Loading, Modal, PageHeader, Pane
 import { FaceExplorer, HistoryReferenceChooser } from "./Faces.jsx";
 import { isBlacklistedEvent } from "../alerts.js";
 import { EventVideo } from "../EventVideo.jsx";
+import { hasPermission } from "../permissions.js";
 
 function PersonAvatar({ person, className = "" }) {
   return <div className={`person-avatar ${className}`}>{person?.photo ? <img src={assetUrl(person.photo)} alt={person.name} decoding="async" loading="lazy" /> : <UserRound />}</div>;
@@ -22,9 +23,33 @@ function EventThumb({ event, onClick }) {
   return <Element className="event-thumb" onClick={onClick}>{image.failed ? <ImageOff /> : <img src={assetUrl(image.url)} onError={image.onError} alt="תמונת אירוע" decoding="async" loading="lazy" />}</Element>;
 }
 
-export function EventModal({ eventId, people, onClose, onChanged }) {
+function EventAccess({ eventId }) {
+  const access = useResource("access1", { poll: 5000 });
+  const attempt = access.data?.attempts?.find(row => row.face_event_id === eventId);
+  let label = access.loading ? "בודק תוצאה…" : access.error ? "נתוני הכניסה אינם זמינים" : "אין תוצאת כניסה לאירוע ברשומות האחרונות";
+  if (attempt && !access.error) {
+    let result = attempt.result;
+    if (typeof result === "string") {
+      try { result = JSON.parse(result); } catch { result = null; }
+    }
+    const states = {
+      pending: "ממתין לתשובה", dispatched: "נשלחה פקודה", accepted: "הבקשה התקבלה",
+      denied: "הגישה נדחתה", blocked: "הבקשה נחסמה", cancelled: "הבקשה בוטלה",
+      expired: "פג תוקף הבקשה", failed: "הבקשה נכשלה", relay_activated: "הבקר דיווח על הפעלת הממסר",
+      completed: "הבקר דיווח על סיום", unconfirmed: "התוצאה לא אומתה", expired_unconfirmed: "פג התוקף ללא אישור",
+    };
+    const outcome = states[attempt.state] || "תוצאת הבקשה אינה ידועה";
+    const physical = result?.door_open_confirmed === true ? "פתיחת הדלת אומתה" : "פתיחת הדלת לא אומתה";
+    label = `${outcome} · ${physical}`;
+  }
+  return <div><DoorOpen /><span><b>בקרת כניסה · Access1</b><small>{label}</small></span></div>;
+}
+
+export function EventModal({ eventId, people = [], onClose, onChanged, session, readOnly = false }) {
+  const canEdit = !readOnly && hasPermission(session, 'users');
+  const canAdmin = !readOnly && hasPermission(session, '*');
   const detail = useResource(`audit/${encodeURIComponent(eventId)}`, { poll: 3000 });
-  const references = useResource(`activity/${encodeURIComponent(eventId)}/references`);
+  const references = useResource(`activity/${encodeURIComponent(eventId)}/references`, { enabled: canEdit });
   const [clip, setClip] = useState(true);
   const [label, setLabel] = useState("");
   const [testing, setTesting] = useState(false);
@@ -33,23 +58,26 @@ export function EventModal({ eventId, people, onClose, onChanged }) {
   const [enroll, setEnroll] = useState(false);
   const toast = useToast();
   const saveLabel = async (value) => {
-    if (!value || detail.data?.event?.status === "processing") return;
+    if (!canEdit || !value || detail.data?.event?.status === "processing") return;
     try {
       await api(`audit/${eventId}/ground-truth`, { method: "POST", body: JSON.stringify({ label: value }) });
       toast("האימות נשמר וישמש למדידת הדיוק"); onChanged?.(); onClose();
     } catch (error) { toast(error.message, "error"); }
   };
   const undo = async () => {
+    if (!canEdit) return;
     try { await api(`audit/${eventId}/undo`, { method: "POST" }); toast("האימות האחרון בוטל"); onChanged?.(); onClose(); }
     catch (error) { toast(error.message, "error"); }
   };
   const runTest = async () => {
+    if (!canAdmin) return;
     setTesting(true);
     try { setTestResult(await api(`recognition-test/${eventId}`, { method: "POST" })); }
     catch (error) { toast(error.message, "error"); }
     finally { setTesting(false); }
   };
   const addToBodyLearning = async () => {
+    if (!canAdmin) return;
     const person = label || predicted;
     if (!person) return toast("בחר תחילה אדם קיים", "info");
     try { await api(`body/from-event/${eventId}`, { method: "POST", body: JSON.stringify({ person }) }); toast("האירוע נוסף לבדיקה בלימוד הגוף"); }
@@ -59,6 +87,7 @@ export function EventModal({ eventId, people, onClose, onChanged }) {
   const predicted = event.person || event.probable_person;
   const processing = event.status === "processing";
   const info = decision[event.status] || [event.status || "לא ידוע", "neutral"];
+  if (canEdit && enroll) return <HistoryReferenceChooser event={{ ...event, event_id: eventId }} person={people.find(person => person.name === label)?.slug} onClose={() => setEnroll(false)} onAdded={() => onChanged?.()} />;
   return <Modal title="בדיקת אירוע" subtitle={`${dateTime(event.start_ts || event.updated_ts)} · ${event.camera || "מצלמה לא ידועה"}`} onClose={onClose} wide>
     <div className="event-review-layout">
       <div className={`event-media-large ${isBlacklistedEvent(event, people) ? "blacklist-outline" : ""}`}>
@@ -67,45 +96,59 @@ export function EventModal({ eventId, people, onClose, onChanged }) {
       </div>
       <div className="review-summary">
         {detail.loading ? <Loading /> : detail.error ? <ErrorState error={detail.error} retry={detail.reload} /> : <>
-        <div className="review-decision"><Badge tone={info[1]}>{info[0]}</Badge><h3>{predicted || "אדם לא מוכר"}</h3><p>התאמה {percent(event.score)} · פער {percent(event.margin)} · {event.confirmations || 0} תמונות תומכות</p></div>
+        <div className="review-decision"><Badge tone={info[1]}>{info[0]}</Badge><h3>{event.ground_truth === "__unknown__" ? "אדם לא מוכר" : event.ground_truth || (event.status === "recognized" ? event.person : predicted ? `ייתכן שזה ${predicted}` : null) || "אדם לא מוכר"}</h3><p>התאמה {percent(event.score)} · פער {percent(event.margin)} · {event.confirmations || 0} תמונות תומכות</p></div>
         <div className="evidence-list">
+          {canAdmin && <EventAccess eventId={eventId} />}
           <div><ShieldAlert /><span><b>בדיקת חיוּת</b><small>{event.liveness_status === "live" ? `עברה · ${percent(event.liveness_score)}` : event.liveness_status === "spoof" ? "חשד לתמונה או מסך" : "לא הושלמה"}</small></span></div>
           <div><Camera /><span><b>מקור</b><small>{event.camera || "—"}</small></span></div>
           <div><Sparkles /><span><b>הקשר AI</b><small>{event.ai_description || "לא הופעל או שאין תיאור"}</small></span></div>
         </div>
-        {references.data?.references?.length > 0 && <div><h4>תמונות ייחוס</h4><div className="reference-strip">{references.data.references.map((item) => <img src={assetUrl(item.url)} alt={item.caption} key={item.url} />)}</div></div>}
+        {canEdit && references.data?.references?.length > 0 && <div><h4>תמונות ייחוס</h4><div className="reference-strip">{references.data.references.map((item) => <img src={assetUrl(item.url)} alt={item.caption} key={item.url} />)}</div></div>}
+        {canEdit && <>
         <div className="verify-box"><h4>מי באמת הופיע?</h4><p>האימות מתעד את תוצאת האירוע; הוא אינו מוסיף תמונת פנים לגלריה. להוספת פנים לאדם, השתמש בגלריה או בחיפוש פנים.</p>{processing && <p role="status">האירוע עדיין בעיבוד. אפשר לאמת לאחר סיום העיבוד; המצב מתעדכן אוטומטית.</p>}{predicted && <button className="button success" disabled={processing} onClick={() => saveLabel(predicted)}><Check />אשר: זה {predicted}</button>}<button className="button secondary" disabled={processing} onClick={() => saveLabel("__unknown__")}><X />זה אדם לא מוכר</button><div className="inline-form"><select value={label} onChange={(e) => setLabel(e.target.value)}><option value="">בחר אדם אחר…</option>{people.map((person) => <option value={person.name} key={person.slug}>{person.name}</option>)}</select><button className="button secondary" disabled={!label || processing} onClick={() => saveLabel(label)}>שמור בחירה</button></div><button className="text-button" onClick={undo}>בטל אימות אחרון</button></div>
         <button className="button primary full" onClick={() => setShowFaces(!showFaces)}><Search />כל ההופעות של הפנים</button>
         <button className="button secondary full" disabled={!label || processing} onClick={() => setEnroll(true)}><UserPlus />בחר תמונות פנים להוספה לאדם שנבחר</button>
-        {enroll && <HistoryReferenceChooser event={{ ...event, event_id: eventId }} person={people.find(person => person.name === label)?.slug} onClose={() => setEnroll(false)} onAdded={() => onChanged?.()} />}
-        {showFaces && <FaceExplorer source={{ event_id: eventId }} />}
-        <details><summary>כלי זיהוי מתקדמים</summary>
+        {showFaces && <FaceExplorer source={{ event_id: eventId }} session={session} />}
+        </>}
+        {canAdmin && <details><summary>כלי זיהוי מתקדמים</summary>
         <button className="button secondary full" disabled={testing} onClick={runTest}><Sparkles />{testing ? "בודק שלוש שכבות…" : "בדיקה מתקדמת: פנים, גוף ו־AI"}</button>
         <button className="button secondary full" disabled={!label && !predicted} onClick={addToBodyLearning}><UserRound />הוסף לבדיקה בלימוד גוף</button>
         {testResult && <div className="test-result"><div><b>פנים</b><span>{testResult.face?.person || testResult.face?.decision || "—"}</span></div><div><b>גוף (רמז בלבד)</b><span>{testResult.body?.candidate || testResult.body?.person || "—"}</span></div><div><b>AI (תחקור בלבד)</b><span>{testResult.vision?.status || "כבוי"}</span></div></div>}
-        </details>
+        </details>}
         </>}
       </div>
     </div>
   </Modal>;
 }
 
-export function EventsPage() {
-  const users = useResource("users");
+function linkedEvent() {
+  const route = (globalThis.location?.hash || "").replace(/^#?\/?/, "");
+  const [path, search] = route.split("?");
+  const id = new URLSearchParams(search).get("event");
+  if (id) return id;
+  if (path.startsWith("events/")) {
+    try { return decodeURIComponent(path.slice(7)) || null; } catch { return null; }
+  }
+  return null;
+}
+
+export function EventsPage({ session } = {}) {
+  const canPeople = hasPermission(session, 'users');
+  const users = useResource("users", { enabled: canPeople });
   const [filters, setFilters] = useState({ q: "", person: "", status: "", camera: "", date_from: "", date_to: "" });
   const [request, setRequest] = useState({ limit: 100 });
-  const events = useResource(`activity?${query(request)}`);
-  const [eventId, setEventId] = useState(null);
+  const events = useResource(`activity?${query(request)}`, { realtime: true });
+  const [eventId, setEventId] = useState(linkedEvent);
   const apply = (event) => { event.preventDefault(); setRequest({ limit: 500, ...filters, date_from: filters.date_from ? new Date(filters.date_from).getTime() / 1000 : "", date_to: filters.date_to ? new Date(filters.date_to).getTime() / 1000 : "" }); };
   return <section className="events-workspace">
-    <PageHeader eyebrow="היסטוריה" title="אירועים" description="חיפוש, צפייה בקליפים ואימות זהות לפי אירוע." />
-    <Panel className="filter-panel"><form onSubmit={apply}><label className="search-field"><Search /><input value={filters.q} onChange={(e) => setFilters({ ...filters, q: e.target.value })} placeholder="חיפוש אדם, מצלמה או תיאור" aria-label="חיפוש אירועים" /></label><select aria-label="סינון לפי אדם" value={filters.person} onChange={(e) => setFilters({ ...filters, person: e.target.value })}><option value="">כל האנשים</option>{(users.data?.users || []).map((person) => <option key={person.slug}>{person.name}</option>)}</select><select aria-label="סינון לפי החלטה" value={filters.status} onChange={(e) => setFilters({ ...filters, status: e.target.value })}><option value="">כל ההחלטות</option><option value="recognized">זוהה</option><option value="ambiguous">דורש אישור</option><option value="unknown">לא מוכר</option><option value="spoof_suspected">חשד לזיוף</option><option value="liveness_unconfirmed">חיוּת לא אומתה</option><option value="no_face">ללא פנים</option></select><input type="datetime-local" aria-label="מתאריך" title="מתאריך" value={filters.date_from} onChange={(e) => setFilters({ ...filters, date_from: e.target.value })} /><input type="datetime-local" aria-label="עד תאריך" title="עד תאריך" value={filters.date_to} onChange={(e) => setFilters({ ...filters, date_to: e.target.value })} /><button className="button primary"><Search />חיפוש</button></form></Panel>
+    <PageHeader eyebrow="היסטוריה" title="אירועים" />
+    <Panel className="filter-panel"><form onSubmit={apply}><label className="search-field"><Search /><input value={filters.q} onChange={(e) => setFilters({ ...filters, q: e.target.value })} placeholder="חיפוש אדם, מצלמה או תיאור" aria-label="חיפוש אירועים" /></label><button className="button primary"><Search />חיפוש</button><details className="activity-filters"><summary>מסננים נוספים</summary><div><select aria-label="סינון לפי אדם" value={filters.person} onChange={(e) => setFilters({ ...filters, person: e.target.value })}><option value="">כל האנשים</option>{(users.data?.users || []).map((person) => <option key={person.slug}>{person.name}</option>)}</select><select aria-label="סינון לפי החלטה" value={filters.status} onChange={(e) => setFilters({ ...filters, status: e.target.value })}><option value="">כל ההחלטות</option><option value="recognized">זוהה</option><option value="ambiguous">דורש אישור</option><option value="unknown">לא מוכר</option><option value="spoof_suspected">חשד לזיוף</option><option value="liveness_unconfirmed">חיוּת לא אומתה</option><option value="no_face">ללא פנים</option></select><label>מתאריך<input type="datetime-local" aria-label="מתאריך" title="מתאריך" value={filters.date_from} onChange={(e) => setFilters({ ...filters, date_from: e.target.value })} /></label><label>עד תאריך<input type="datetime-local" aria-label="עד תאריך" title="עד תאריך" value={filters.date_to} onChange={(e) => setFilters({ ...filters, date_to: e.target.value })} /></label><label>מצלמה<input value={filters.camera} onChange={e => setFilters({ ...filters, camera: e.target.value })} list="activity-cameras" placeholder="כל המצלמות" /><datalist id="activity-cameras">{(events.data?.cameras || []).map(camera => <option key={camera} value={camera} />)}</datalist></label></div></details></form></Panel>
     {events.loading ? <Loading /> : events.error ? <ErrorState error={events.error} retry={events.reload} /> : <Panel><div className="panel-heading"><div><span className="eyebrow">תוצאות</span><h2>{events.data?.total ?? events.data?.events?.length ?? 0} אירועים</h2></div></div><div className="events-table"><div className="events-head"><span>תמונה</span><span>זמן</span><span>מצלמה</span><span>החלטה</span><span>אדם</span><span>רמת התאמה</span></div>{(events.data?.events || []).map((event) => { const info = decision[event.status] || [event.status, "neutral"]; return <button className={`event-row ${isBlacklistedEvent(event, users.data?.users || []) ? "blacklist-outline" : ""}`} onClick={() => setEventId(event.event_id)} key={event.event_id}><EventThumb event={event} /><span data-label="זמן">{dateTime(event.start_ts || event.updated_ts)}</span><span data-label="מצלמה">{event.camera || "—"}</span><span data-label="החלטה"><Badge tone={info[1]}>{info[0]}</Badge></span><span data-label="אדם"><b>{event.person || event.probable_person || "—"}</b></span><span data-label="רמת התאמה">{percent(event.score)}<small>{event.confirmations || 0} תמונות</small></span></button>; })}</div>{!events.data?.events?.length && <Empty icon={Search} title="לא נמצאו אירועים" text="נסה טווח תאריכים רחב יותר או נקה חלק מהמסננים." />}</Panel>}
-    {eventId && <EventModal eventId={eventId} people={users.data?.users || []} onClose={() => setEventId(null)} onChanged={events.reload} />}
+    {eventId && <EventModal eventId={eventId} people={users.data?.users || []} session={session} readOnly={!canPeople} onClose={() => setEventId(null)} onChanged={events.reload} />}
   </section>;
 }
 
-export function ReviewPage() {
+export function ReviewPage({ session } = {}) {
   const unknowns = useResource("unknowns");
   const policy = useResource("unknowns/policy");
   const users = useResource("users");
@@ -146,16 +189,16 @@ export function ReviewPage() {
   const learningReasons = { learned: "נוספה לתמונות הייחוס", duplicate: "כפילות — כבר קיימת תמונת ייחוס דומה", too_small: "הפנים קטנות מדי (נדרשים 60 פיקסלים)", blurred: "התמונה מטושטשת", poor_illumination: "התאורה חלשה או חזקה מדי", invalid_embedding: "נתוני הפנים אינם תקינים", unreadable_image: "לא ניתן לקרוא את התמונה", missing: "התמונה כבר טופלה", invalid_id: "מזהה תמונה אינו תקין" };
   return <section className="review-workspace">
     <PageHeader eyebrow="תור עבודה" title="בדיקת זיהויים" description={`עד ${policy.data?.max_total ?? "מספר מוגבל של"} תמונות בתור. בחר תמונות של אותו אדם והחלט איך לטפל בהן.`} />
-    <div className="review-action-guide"><span><b>שייך בלבד</b> אישור זהות האירוע בהיסטוריה.</span><span><b>שייך ולמד</b> הוספת תמונות ייחוס מתאימות לזיהוי.</span></div>
-    <Panel className="review-toolbar"><div><b>{clusters.reduce((sum, cluster) => sum + cluster.length, 0)} תמונות · {clusters.length} קבוצות</b><span>{picked.length ? `${picked.length} נבחרו` : "בחר תמונות של אותו אדם ובצע פעולה אחת"}</span></div><div><select aria-label="אדם לשיוך" value={person} onChange={(e) => setPerson(e.target.value)}><option value="">בחר אדם קיים…</option><option value="__new__">משתמש חדש…</option>{(users.data?.users || []).map((item) => <option key={item.slug} value={item.slug}>{item.name}</option>)}</select>{person === "__new__" && <input aria-label="שם המשתמש החדש" placeholder="שם המשתמש החדש" maxLength={100} value={newName} onChange={(e) => setNewName(e.target.value)} />}<button className="button secondary" disabled={acting || !picked.length || !person || person === "__new__"} onClick={() => act("resolve")}><Check />שייך בלבד</button><button className="button success" disabled={acting || !picked.length || !(person === "__new__" ? newName.trim() : person)} onClick={() => act("learn")}><Sparkles />{acting ? "מעבד…" : "שייך ולמד"}</button><button className="button secondary" disabled={acting || !picked.length} onClick={() => act("ignore")}>השתק פנים אלה</button><button className="button danger-ghost" disabled={acting || !picked.length} onClick={() => act("discard")}><Trash2 />מחק מהתור</button></div><details className="maintenance-actions"><summary>פעולות תחזוקה</summary><button className="button secondary" disabled={acting} onClick={maintain}>נקה כפילויות וישנות</button><button className="button secondary" disabled={acting} onClick={autoAssign}>אשר התאמות בטוחות</button></details></Panel>
+    {clusters.length > 0 && <div className="review-action-guide"><span><b>שייך בלבד</b> אישור זהות האירוע בהיסטוריה.</span><span><b>שייך ולמד</b> הוספת תמונות ייחוס מתאימות לזיהוי.</span></div>}
+    {clusters.length > 0 && <Panel className="review-toolbar"><div><b>{clusters.reduce((sum, cluster) => sum + cluster.length, 0)} תמונות · {clusters.length} קבוצות</b><span>{picked.length ? `${picked.length} נבחרו` : "בחר תמונות של אותו אדם ובצע פעולה אחת"}</span></div><div><select aria-label="אדם לשיוך" value={person} onChange={(e) => setPerson(e.target.value)}><option value="">בחר אדם קיים…</option><option value="__new__">משתמש חדש…</option>{(users.data?.users || []).map((item) => <option key={item.slug} value={item.slug}>{item.name}</option>)}</select>{person === "__new__" && <input aria-label="שם המשתמש החדש" placeholder="שם המשתמש החדש" maxLength={100} value={newName} onChange={(e) => setNewName(e.target.value)} />}<button className="button secondary" disabled={acting || !picked.length || !person || person === "__new__"} onClick={() => act("resolve")}><Check />שייך בלבד</button><button className="button success" disabled={acting || !picked.length || !(person === "__new__" ? newName.trim() : person)} onClick={() => act("learn")}><Sparkles />{acting ? "מעבד…" : "שייך ולמד"}</button><button className="button secondary" disabled={acting || !picked.length} onClick={() => act("ignore")}>השתק פנים אלה</button><button className="button danger-ghost" disabled={acting || !picked.length} onClick={() => act("discard")}><Trash2 />מחק מהתור</button></div><details className="maintenance-actions"><summary>פעולות תחזוקה</summary><button className="button secondary" disabled={acting} onClick={maintain}>נקה כפילויות וישנות</button><button className="button secondary" disabled={acting} onClick={autoAssign}>אשר התאמות בטוחות</button></details></Panel>}
     {learningResult && <Panel><h3>נוספו {learningResult.gallery_photos_added || 0} תמונות ייחוס · {learningResult.duplicates || 0} כפילויות · {learningResult.skipped || 0} דולגו</h3><p>{learningResult.ready ? `מוכן לזיהוי ראשוני עם ${learningResult.reference_count} תמונות ייחוס. תמונות נוספות מזוויות ותאורה שונות יכולות לשפר את הזיהוי.` : "טרם נוספה תמונת ייחוס מתאימה. בחר צילום ברור יותר כדי להתחיל לזהות את האדם."}{learningResult.skipped > 0 && " התמונות שדולגו נשארו בתור לבדיקה."}</p><details><summary>תוצאה לכל תמונה</summary>{(learningResult.results || []).map((item, index) => <p key={item.id}>{index + 1}. {learningReasons[item.reason] || item.reason}</p>)}</details></Panel>}
     {unknowns.loading ? <Loading /> : unknowns.error ? <ErrorState error={unknowns.error} retry={unknowns.reload} /> : <div className="cluster-list">{clusters.map((cluster, index) => <Panel className="cluster" key={cluster[0]?.id || index}><div className="panel-heading"><div><span className="eyebrow">קבוצה {index + 1}</span><h2>{cluster[0]?.guess_name ? `אולי ${cluster[0].guess_name}` : "אדם לא מוכר"}</h2></div><button className="text-button" onClick={() => setSelected((current) => ({ ...current, ...Object.fromEntries(cluster.map((item) => [item.id, true])) }))}>בחר את כל הקבוצה</button></div><div className="unknown-grid">{cluster.map((item) => <label className={selected[item.id] ? "selected" : ""} key={item.id}><input type="checkbox" checked={Boolean(selected[item.id])} onChange={(e) => setSelected({ ...selected, [item.id]: e.target.checked })} /><img src={assetUrl(`media/unknowns/${item.id}.jpg`)} alt="פנים לבדיקה" /><span>{item.camera || "—"}<small>{dateTime(item.ts || item.created_at)}</small></span><i><Check /></i><button type="button" className="unknown-find" onClick={(e) => { e.preventDefault(); setFaceSource({ unknown_id: item.id }); }}><Search />חפש הופעות</button></label>)}</div></Panel>)}</div>}
-    {faceSource && <Modal title="הופעות של פנים לא מזוהות" onClose={() => setFaceSource(null)} wide><FaceExplorer source={faceSource} /></Modal>}
-    {!unknowns.loading && !clusters.length && <Empty icon={Check} title="הכול טופל" text="אין כרגע אירועים שמחכים לאישור שלך." />}
+    {faceSource && <Modal title="הופעות של פנים לא מזוהות" onClose={() => setFaceSource(null)} wide><FaceExplorer source={faceSource} session={session} /></Modal>}
+    {!unknowns.loading && !unknowns.error && !clusters.length && <Empty icon={Check} title="הכול טופל" text="אין כרגע אירועים שמחכים לאישור שלך." />}
   </section>;
 }
 
-export function PeoplePage({ navigate }) {
+export function PeoplePage({ navigate, session }) {
   const users = useResource("users");
   const [editor, setEditor] = useState(null);
   const [profile, setProfile] = useState(null);
@@ -176,7 +219,7 @@ export function PeoplePage({ navigate }) {
     <div className={`people-management-grid people-view-${view}`}>{(users.data?.users || []).map((person) => <Panel className={`managed-person ${person.watchlist === "black" ? "blacklist-outline" : ""}`} key={person.slug}><button className="person-main" onClick={() => open(person)}><PersonAvatar person={person} className="large" /><div><h2>{person.name}{person.favorite && <Star className="favorite" />}</h2><Badge tone={person.state === "ready" ? "success" : person.state === "review" ? "warning" : "info"}>{person.state_label}</Badge>{person.quality_label && <small className="person-quality-advice">{person.quality_label}</small>}{person.watchlist === "black" && <Badge tone="danger">רשימה שחורה</Badge>}{person.watchlist === "white" && <Badge tone="neutral">רשימה לבנה</Badge>}<p><MapPin />{person.statistics?.last_camera ? `${person.statistics.last_camera} · ${relativeTime(person.statistics.last_seen)}` : "לא נראה עדיין"}</p></div></button><div className="person-mini-stats"><span><b>{person.statistics?.today || 0}</b>אירועים היום</span><span className="person-reference-count"><b>{person.count}</b>תמונות ייחוס</span></div><div className="card-actions"><button className="button secondary" onClick={() => open(person)}>אירועים</button><ActionsMenu label={`אפשרויות עבור ${person.name}`}><button onClick={() => setEditor(person)}>עריכת אדם</button><button onClick={() => favorite(person)}><Star className={person.favorite ? "favorite" : ""} />{person.favorite ? "הסר ממועדפים" : "הוסף למועדפים"}</button></ActionsMenu></div></Panel>)}</div>
     {!users.data?.users?.length && <Empty icon={Users} title="הגלריה עדיין ריקה" text="הוסף אדם ראשון. האשף יסביר אילו תמונות טובות לזיהוי." action={<button className="button primary" onClick={create}><Plus />התחלה</button>} />}
     {editor && <PersonEditor person={editor} onClose={() => setEditor(null)} onSaved={() => { setEditor(null); users.reload(); }} />}
-    {profile && <PersonProfile profile={profile} onClose={() => setProfile(null)} onChanged={users.reload} onEdit={() => { setEditor(profile.person); setProfile(null); }} />}
+    {profile && <PersonProfile profile={profile} session={session} onClose={() => setProfile(null)} onChanged={users.reload} onEdit={() => { setEditor(profile.person); setProfile(null); }} />}
   </section>;
 }
 
@@ -230,7 +273,7 @@ export function PersonEditor({ person, onClose, onSaved }) {
   </Modal>;
 }
 
-function PersonProfile({ profile, onClose, onChanged, onEdit }) {
+function PersonProfile({ profile, onClose, onChanged, onEdit, session }) {
   const [tab, setTab] = useState("events");
   const [refreshed, setRefreshed] = useState(null);
   const person = profile.person;
@@ -248,7 +291,7 @@ function PersonProfile({ profile, onClose, onChanged, onEdit }) {
       <button id="person-references-tab" role="tab" aria-selected={tab === "references"} aria-controls="person-references-panel" className={tab === "references" ? "active" : ""} onClick={() => setTab("references")}><Images />תמונות ייחוס</button>
     </div>
     </div>
-    <div id="person-events-panel" role="tabpanel" aria-labelledby="person-events-tab" hidden={tab !== "events"}><FaceExplorer compact source={{ person: person.slug }} title={`האירועים של ${person.name}`} onReferencesChanged={refreshReferences} /></div>
+    <div id="person-events-panel" role="tabpanel" aria-labelledby="person-events-tab" hidden={tab !== "events"}><FaceExplorer compact session={session} source={{ person: person.slug }} title={`האירועים של ${person.name}`} onReferencesChanged={refreshReferences} /></div>
     {tab === "references" && <div id="person-references-panel" role="tabpanel" aria-labelledby="person-references-tab"><Panel><div className="panel-heading"><h2>{data.gallery?.photos || person.count || 0} תמונות ייחוס</h2><button className="button secondary" onClick={onEdit}><Plus />הוספת תמונות ועריכה</button></div><div className="gallery-strip">{(data.gallery?.images || []).map(url => <div key={url}><img src={assetUrl(url)} alt={person.name} /></div>)}</div><p>{data.gallery?.recommendation}</p></Panel></div>}
   </Modal>;
 }

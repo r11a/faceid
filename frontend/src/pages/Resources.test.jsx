@@ -45,7 +45,7 @@ describe("resources", () => {
   });
 
   it("dial shows CPU and GPU and opens the per-camera breakdown", async () => {
-    await act(() => { renderer = create(<ResourceDial navigate={vi.fn()} />); });
+    await act(() => { renderer = create(<ResourceDial view={resources.resources} />); });
     expect(text(renderer.root)).toContain("30%");
     expect(text(renderer.root)).toContain("22%");
     await act(async () => { button("פירוט משאבים לפי מצלמה").props.onClick(); });
@@ -56,12 +56,12 @@ describe("resources", () => {
   });
 
   it("draws one ring per active camera, busiest outermost, with an idle track when none is active", async () => {
-    await act(() => { renderer = create(<ResourceDial navigate={vi.fn()} />); });
+    await act(() => { renderer = create(<ResourceDial view={resources.resources} />); });
     const arcs = renderer.root.findAll(node => node.type === "circle" && node.props["data-camera"]);
     expect(arcs.map(node => node.props["data-camera"])).toEqual(["Enterance", "Balcony"]);
     expect(arcs[0].props.r).toBeGreaterThan(arcs[1].props.r);
     resources.resources = resource({ ...view, cameras: [] });
-    await act(() => { renderer.update(<ResourceDial navigate={vi.fn()} />); });
+    await act(() => { renderer.update(<ResourceDial view={resources.resources} />); });
     expect(renderer.root.findAll(node => node.type === "circle").length).toBe(1);
     expect(renderer.root.findByType("svg").props["aria-label"]).toContain("אין מצלמה פעילה");
   });
@@ -97,14 +97,14 @@ describe("resources", () => {
 
   it("dial is hidden when switched off", async () => {
     resources["ui/preferences"] = resource({ resource_dial: false });
-    await act(() => { renderer = create(<ResourceDial navigate={vi.fn()} />); });
-    expect(renderer.toJSON()).toBeNull();
+    await act(() => { renderer = create(<ResourcesPage />); });
+    expect(renderer.root.findAllByType(ResourceDial)).toHaveLength(0);
   });
 
   it("page switches the dial with the setup header and shows each camera's configuration", async () => {
     await act(() => { renderer = create(<ResourcesPage />); });
     expect(text(renderer.root)).toContain("Enterance_sub ✓");
-    await act(async () => { await button("מד משאבים צף").props.onClick(); });
+    await act(async () => { await button("מד משאבים לפי מצלמה").props.onClick(); });
     expect(api).toHaveBeenCalledWith("ui/preferences", { method: "POST",
       headers: { "Content-Type": "application/json", "X-FaceID-Setup": "1" }, body: JSON.stringify({ resource_dial: false }) });
   });

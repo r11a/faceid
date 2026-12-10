@@ -1,7 +1,7 @@
 import React from "react";
 import { act, create } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CamerasPage, LiveFrame } from "./Security.jsx";
+import { CamerasPage, LivenessPage, LiveFrame } from "./Security.jsx";
 
 const { api, resource } = vi.hoisted(() => ({ api: vi.fn(), resource: {} }));
 vi.mock("../api.js", () => ({ api, assetUrl: path => path }));
@@ -24,6 +24,22 @@ afterEach(async () => { if (renderer) await act(() => renderer.unmount()); rende
 const mount = async () => { await act(() => { renderer = create(<CamerasPage />); }); };
 
 describe("camera controls", () => {
+  it('lets operators view cameras without offering administrator setup or profile controls', async () => {
+    const session={data:{role:'operator',enforced:true,tabs:['intercom','liveness']}};
+    await act(() => { renderer=create(<CamerasPage session={session} />); });
+    expect(renderer.root.findAllByType(LiveFrame)).toHaveLength(1);
+    const content=text(renderer.toJSON());
+    for (const label of ['הוספה והגדרה','הגדרה ובדיקה','שמירת הגדרות']) expect(content).not.toContain(label);
+    expect(renderer.root.findAllByType('select')).toHaveLength(0);
+  });
+  it('keeps viewer liveness status readable without camera streaming or configuration controls', async () => {
+    const session={data:{role:'viewer',enforced:true,tabs:['liveness']}};
+    await act(() => { renderer=create(<LivenessPage session={session} />); });
+    expect(JSON.stringify(renderer.toJSON())).toContain('חיוּת חובה');
+    expect(renderer.root.findAllByType(LiveFrame)).toHaveLength(0);
+    expect(renderer.root.findAllByType('select')).toHaveLength(0);
+    expect(api).not.toHaveBeenCalled();
+  });
   it("shows the live source, resolution and reason small faces cannot be recognized", async () => {
     resource.data.cameras[0].recognition_mode = "presence";
     resource.data.performance = { camera_sampling: { cameras: { "front/door": {
@@ -32,7 +48,7 @@ describe("camera controls", () => {
       rejected_reasons: { small_face: 2 }, frame_processing_ms: 340,
     } } } };
     await mount();
-    const content = renderer.toJSON().map(text).join("");
+    const content = text(renderer.toJSON());
     expect(content).toContain("320×240");
     expect(content).toContain("12px");
     expect(content).toContain("48px");
@@ -190,6 +206,19 @@ describe("live preview double buffering", () => {
       await act(async () => vi.advanceTimersByTimeAsync(500));
     }
     expect(text(renderer.toJSON())).toContain("אין תמונה זמינה");
+  });
+  it("reports preview availability and refreshes without displaying measurement controls", async () => {
+    vi.useFakeTimers();
+    stubBrowser([true, false, true]);
+    const onFrameState = vi.fn();
+    await act(() => { renderer = create(<LiveFrame camera="door" autoRefresh onFrameState={onFrameState} />); });
+    await settle();
+    expect(onFrameState).toHaveBeenLastCalledWith(true);
+    expect(renderer.root.findAllByType('button')).toHaveLength(0);
+    await act(async () => vi.advanceTimersByTimeAsync(500)); await settle();
+    expect(onFrameState).toHaveBeenLastCalledWith(false);
+    await act(async () => vi.advanceTimersByTimeAsync(500)); await settle();
+    expect(onFrameState).toHaveBeenLastCalledWith(true);
   });
 });
 

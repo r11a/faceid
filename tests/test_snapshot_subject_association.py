@@ -22,6 +22,13 @@ def quality(image, item, **kwargs):
 
 
 class SubjectAssociationTests(unittest.TestCase):
+    def test_second_small_face_still_makes_the_anchor_subject_ambiguous(self):
+        image = np.full((100,100,3), 140, np.uint8)
+        engine = SimpleNamespace(detect_faces=lambda _: [face(), face(box=(88,88,98,98))], embed_face=Mock())
+        anchor, _ = single_anchor(engine, image, {}, min_face_px=24, min_quality=.1)
+        self.assertIsNone(anchor)
+        engine.embed_face.assert_not_called()
+
     def test_event_anchor_is_exactly_one_usable_face_not_best_quality(self):
         engine = SimpleNamespace(detect_faces=Mock(), embed_face=Mock())
         image = np.zeros((100, 100, 3), dtype=np.uint8)

@@ -9,6 +9,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+MIN_PAD_FACE_PX = 64
 
 class LivenessDetector:
     """MiniFAS ONNX inference with conservative multi-frame consensus.
@@ -78,7 +79,7 @@ class LivenessDetector:
         height, width = image.shape[:2]
         x1, y1, x2, y2 = (float(value) for value in bbox)
         face_size = int(min(x2 - x1, y2 - y1))
-        if face_size < 64:
+        if face_size < MIN_PAD_FACE_PX:
             return None, face_size
         size = max(1, int(max(x2 - x1, y2 - y1) * expansion))
         center_x, center_y = (x1 + x2) / 2, (y1 + y2) / 2
@@ -121,7 +122,7 @@ class LivenessDetector:
         if crop is None:
             return {
                 "state": "insufficient", "live": None, "score": None,
-                "face_px": face_px, "message": "face must be at least 64px",
+                "face_px": face_px, "message": f"face must be at least {MIN_PAD_FACE_PX}px",
             }
         try:
             session = self._runtime()

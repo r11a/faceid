@@ -4,6 +4,8 @@ import logging
 import time
 from contextlib import contextmanager
 from collections import deque
+from copy import deepcopy
+from hashlib import file_digest
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -11,6 +13,21 @@ import cv2
 import numpy as np
 
 log = logging.getLogger("faceid.engine")
+
+
+def _model_sha256(model_file):
+    try:
+        with Path(model_file).open("rb") as weights:
+            return file_digest(weights, "sha256").hexdigest()
+    except OSError:
+        return None
+
+
+def _copy_detections(faces):
+    # InsightFace Face is a dict subclass with mirrored attributes. Its
+    # constructor rebuilds both views without invoking pickle state hooks.
+    return [type(face)(deepcopy(dict(face))) if isinstance(face, dict) else deepcopy(face)
+            for face in faces]
 
 
 class InferenceLock:
@@ -160,7 +177,7 @@ class FaceEngine:
         self._native_cpu_devices = tuple(device for device in (native_devices or ()) if device.split(".")[0] == "CPU")
         self.det_size = det_size
         self.runtime = {}
-        for package in ("insightface", "onnxruntime"):
+        for package in ("insightface", "onnxruntime", "openvino"):
             try:
                 self.runtime[package] = version(package)
             except PackageNotFoundError:
@@ -168,6 +185,7 @@ class FaceEngine:
         self.models = {
             task: {
                 "file": Path(model.model_file).name,
+                "sha256": _model_sha256(model.model_file),
                 "providers": model.session.get_providers(),
             }
             for task, model in self.app.models.items()
@@ -189,6 +207,7 @@ class FaceEngine:
         self._stream_frame_requests = 0
         self._stream_frame_unavailable = 0
         self._stream_frame_rejected = 0
+        self._stream_detection_reused = 0
         self.embedding_warmup = {"state": "not_started", "elapsed_ms": None}
         if native_devices:
             self._native_originals = {task: model.session for task, model in self.app.models.items()}
@@ -356,6 +375,7 @@ class FaceEngine:
                       "frame_requests": self._stream_frame_requests,
                       "unavailable_frames": self._stream_frame_unavailable,
                       "rejected_frames": self._stream_frame_rejected,
+                      "reused_results": self._stream_detection_reused,
                       "samples": len(computes)}
         for name, samples in (("scheduler_wait", waits), ("compute", computes)):
             result[name] = {
@@ -413,10 +433,24 @@ class FaceEngine:
                 with self._metrics_lock:
                     self._stream_frame_rejected += 1
                 return record, []
+            # An observer and the native trigger can ask for the same latest
+            # image. Admission still runs for each caller, and embedding must
+            # only mutate that caller's copy of the detected faces.
+            backend = (self, self.backend_generation)
+            get_cached = getattr(type(reader), 'frame_detections', None)
+            remember = getattr(type(reader), 'remember_frame_detections', None)
+            if get_cached is not None:
+                cached = get_cached(reader, record, backend)
+                if cached is not None:
+                    found = _copy_detections(cached)
+                    record['detection_compute_ms'] = 0.0
+                    with self._metrics_lock:
+                        self._stream_detection_reused += 1
+                    return record, found
             compute_started = time.perf_counter()
             failed = False
             try:
-                return record, self._detect_faces(record['image'])
+                found = self._detect_faces(record['image'])
             except Exception:
                 failed = True
                 raise
@@ -428,6 +462,9 @@ class FaceEngine:
                     self._detection_failures += int(failed)
                     self._detection_wait_ms.append((scheduled-queued)*1000)
                     self._detection_compute_ms.append(compute_ms)
+            if remember is not None:
+                remember(reader, record, backend, _copy_detections(found))
+            return record, found
 
     def detect_faces(self, bgr: np.ndarray):
         return self.faces(bgr, recognize=False)

@@ -2,6 +2,7 @@ import React from "react";
 import { act, create } from "react-test-renderer";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AlertCenter } from "./AlertCenter.jsx";
+import { EventModal } from "./pages/Daily.jsx";
 import { api } from "./api.js";
 import { subscribeRealtime } from "./realtime.js";
 
@@ -34,6 +35,14 @@ async function receive(alerts, cursor = alerts.at(-1)?.id) {
   await act(async () => { await notify(); });
 }
 const popups = () => renderer.root.findAllByProps({ role: "alert" });
+
+it('retains the operator session when opening event details from an alert', async () => {
+  const session={data:{role:'operator',enforced:true,tabs:['users','activity']}};
+  await act(async () => { renderer=create(<AlertCenter session={session} />); });
+  await receive([alert(12)]);
+  await act(() => popups()[0].findAllByType('button').find(button => button.children.includes('צפייה באירוע ובקליפ')).props.onClick());
+  expect(renderer.root.findByType(EventModal).props.session).toBe(session);
+});
 
 it("replaces the visible recognition immediately and restarts its five-second expiry", async () => {
   await mount();

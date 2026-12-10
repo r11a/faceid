@@ -201,12 +201,18 @@ def register(app, cfg, engine, gallery, processor, data_dir):
         known_camera(camera)
         try:
             return walk_test().start(camera, body.get("seconds", 120))
+        except setup.WalkTestConflict as exc:
+            raise HTTPException(409, str(exc)) from None
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 
     @app.post("/api/setup/walk-test/stop", dependencies=admin)
-    def setup_walk_test_stop():
-        return walk_test().stop()
+    def setup_walk_test_stop(body: dict | None = None):
+        session = body or {}
+        try:
+            return walk_test().stop(session.get("camera"), session.get("started_at"))
+        except setup.WalkTestConflict as exc:
+            raise HTTPException(409, str(exc)) from None
 
     # 6.9.3 site export / import (secret-free; import previewed, then journaled like apply).
     @app.get("/api/setup/export", dependencies=admin)

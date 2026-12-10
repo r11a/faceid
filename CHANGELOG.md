@@ -1,3 +1,18 @@
+## 7.0.0 — 2026-12-10 (testing)
+
+- Reorganize daily use into Home, Activity, People and Cameras with a restrained graphite/turquoise Hebrew interface inspired by HOMEii Analytics. Keep service tools, hardware details, calibration and existing links reachable through settings and contextual advanced options.
+- Replace the multi-page installation/test flow with one camera journey: purpose, actual image confirmation, then a short recognition check. Preserve saved security and source settings. Walk-test results belong to their specific camera/session; archived and pre-test events cannot claim success. Concurrent checks and stale stop requests are rejected, and queued Access1 delivery is inhibited during the test.
+- Separate ordinary camera recognition and unknown review from fresh, subject-bound Access1 authorization. A successful identity match no longer waits for the access pipeline. Live-only identity scores, three fresh liveness samples, subject attribution and duplicate guards remain required for stream access.
+- Recover from temporary anchor processing failures and decoder-capacity exhaustion. Reconcile verified-ended Frigate events after MQTT gaps and allow strictly subject-checked archive recognition without authorizing access. Retry unavailable archive metadata rather than permanently losing the event.
+- Reject ambiguous multi-face reference crops; retire ordinary face tracks through empty frames; renew bounded observation windows without reviving stale access evidence. Preserve unknown review images even when liveness is inconclusive.
+- Reject stale native input after scheduling or reader/backend changes. Share detection only for the exact same frame and engine generation. Bound stalled/partial FFmpeg reads and scope decoder cooldown to the failed source.
+- Pair stream wall and monotonic clocks before event initialization, so fast recognition cannot be assigned a future timestamp and disappear from a guided test's results.
+- Add mandatory genuine SCRFD/ArcFace parity checks to the packaged add-on CI job, with verified model hashes and runtime model/OpenVINO diagnostics. Local CPU/GPU parity is a computation check, not a field accuracy or speed benchmark.
+- Add optional Telegram and WhatsApp registration with a Hebrew form, contact details, validated face photos, guest validity and explicit final confirmation. Reuse the existing identity stores, with private registrar allowlists, signed WhatsApp callbacks, durable duplicate handling and masked credentials.
+- Apply FaceID interface permissions to verified existing Home Assistant accounts, with explicit administrator-enabled enforcement, restricted viewer/operator screens and temporary guest grants tied to guest validity and revocation. A face registration does not create an HA login.
+- Store Access1 entry-permission requests separately as pending. Actual external user/grant provisioning is deferred by agreement; no new door permission is claimed or applied by the bot.
+- Preserve existing gallery, configuration, recognition thresholds and Home Assistant add-on update path. This is a testing release: recognition latency, resource use and end-to-end Access1 behavior on the user's NUC still require field acceptance.
+
 ## 6.10.5 — 2026-12-08 (testing)
 
 - Keep rejected reference crops retryable within the original 30-second observation window; four early bad crops no longer permanently discard an active event. Back off after repeated rejections and preserve all event, identity, liveness and access guards.

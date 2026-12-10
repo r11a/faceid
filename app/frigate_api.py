@@ -177,6 +177,34 @@ class FrigateAPI:
     def association_frame(self, event_id, camera):
         return self.association_frame_result(event_id, camera)[0]
 
+    def archived_person_crop(self, event_id, box):
+        """Localize Frigate's stored normalized (left, top, width, height) on its clean full frame.
+
+        Completed snapshot.jpg can ignore crop=1 and return a preconfigured image.
+        Only the clean endpoint guarantees the coordinate space of data.box.
+        """
+        if not isinstance(box, (list, tuple)) or len(box) != 4 or not all(
+                type(v) in (float, int) and math.isfinite(v) for v in box):
+            return None
+        left, top, width, height = box
+        if min(left, top) < 0 or min(width, height) <= 0 or left+width > 1.0001 or top+height > 1.0001:
+            return None
+        for extension in ('webp', 'png'):
+            try:
+                with self.request('GET', f"/api/events/{quote(event_id, safe='')}/snapshot-clean.{extension}",
+                                  timeout=4.0) as response:
+                    if response.status_code == 404:continue
+                    if response.status_code != 200 or not 0 < len(response.content) <= 20_000_000:return None
+                    image = cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR)
+            except (requests.RequestException, cv2.error):
+                return None
+            if image is None:return None
+            h, w = image.shape[:2]
+            crop = image[int(top*h):min(h, math.ceil((top+height)*h)),
+                         int(left*w):min(w, math.ceil((left+width)*w))]
+            return crop.copy() if crop.size else None
+        return None
+
     def association_frame_result(self, event_id, camera):
         """Return only an active, event-bound crop and a credential-free reason."""
         path = "/api/events/" + quote(event_id, safe='')

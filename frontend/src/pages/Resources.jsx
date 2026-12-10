@@ -64,14 +64,9 @@ export function CameraRings({ cameras, cpu, gpu }) {
   </svg>;
 }
 
-/** Floating dial on the main page: a ring per active camera, FaceID CPU/GPU in the centre. */
-export function ResourceDial({ navigate }) {
-  const preferences = useResource("ui/preferences");
-  const visible = usePageVisible();
+/** Expand the busiest cameras using the same measurement as the resources page. */
+export function ResourceDial({ view }) {
   const [open, setOpen] = useState(false);
-  const enabled = preferences.data?.resource_dial === true;
-  const view = useResource("resources", { poll: 2000, enabled: enabled && visible });
-  if (!enabled) return null;
   const data = view.data;
   const cpu = data ? coreShare(data.faceid_cpu_pct, data.cores) : null;
   const gpu = data ? (data.igpu_busy_pct ?? data.faceid_gpu?.video ?? null) : null;
@@ -88,24 +83,22 @@ export function ResourceDial({ navigate }) {
           <small>מעבד {num(camera.decode_cpu_pct)}% ליבה · מנוע {num(camera.engine_pct)}%{gpuVideo(camera) != null ? ` · פענוח GPU ${num(gpuVideo(camera))}%` : ""}</small></div>)}
       {data?.native_test && <div className="resource-dial-row"><span>בדיקת גלאי</span><small>{num(data.native_test.cpu_pct)}% ליבה</small></div>}
       <small className="resource-dial-note">טבעת לכל מצלמה פעילה: אורכה הוא חלק המצלמה מעבודת FaceID (פענוח + מנוע זיהוי). במרכז: FaceID מכלל {data?.cores || "—"} הליבות; GPU: {data?.igpu_busy_pct != null ? "כל ה־iGPU (כולל Frigate)" : "פענוח של FaceID"}.</small>
-      <button className="text-button" onClick={() => navigate("resources")}>פירוט מלא</button>
     </div>}
   </aside>;
 }
 
-function DialSwitch() {
+function DialSwitch({ preferences }) {
   const toast = useToast();
-  const preferences = useResource("ui/preferences");
   const [busy, setBusy] = useState(false);
   const on = preferences.data?.resource_dial === true;
   const toggle = async () => {
     setBusy(true);
-    try { await adminPost("ui/preferences", { resource_dial: !on }); preferences.reload(); toast(!on ? "המד הצף מוצג במבט הכללי" : "המד הצף הוסתר"); }
+    try { await adminPost("ui/preferences", { resource_dial: !on }); preferences.reload(); toast(!on ? "מד המשאבים מוצג" : "מד המשאבים הוסתר"); }
     catch (error) { toast(error.message || "השמירה נכשלה", "error"); }
     finally { setBusy(false); }
   };
-  return <div className="setting-row"><div><b>מד משאבים צף במבט הכללי</b><span>מציג CPU ו־GPU של FaceID ואת המצלמות העמוסות ביותר.</span></div>
-    <button className={`switch ${on ? "on" : ""}`} disabled={busy || preferences.loading} aria-pressed={on} aria-label="מד משאבים צף" onClick={toggle}><i /></button></div>;
+  return <div className="setting-row"><div><b>מד משאבים לפי מצלמה</b><span>מציג CPU ו־GPU של FaceID ואת המצלמות העמוסות ביותר.</span></div>
+    <button className={`switch ${on ? "on" : ""}`} disabled={busy || preferences.loading} aria-pressed={on} aria-label="מד משאבים לפי מצלמה" onClick={toggle}><i /></button></div>;
 }
 
 function KeepOpenSwitch({ camera, config, reload }) {
@@ -196,6 +189,7 @@ function NativeTest({ cameras }) {
 }
 
 export function ResourcesPage() {
+  const preferences = useResource("ui/preferences");
   const visible = usePageVisible();
   const view = useResource("resources", { poll: 2000, enabled: visible });
   const data = view.data;
@@ -203,7 +197,7 @@ export function ResourcesPage() {
   const max = Math.max(1, ...cameras.map(camera => camera.share_pct || 0));
   return <section className="resources-page">
     <PageHeader eyebrow="ניהול" title="משאבים ואבחון" description="כמה מעבד ו־GPU כל מצלמה צורכת, ואיך היא מוגדרת. המספרים נמדדים כל 2 שניות." />
-    <Panel><DialSwitch /></Panel>
+    <Panel><DialSwitch preferences={preferences} />{preferences.data?.resource_dial && <ResourceDial view={view} />}</Panel>
     {!data ? (view.error ? <ErrorState error={view.error} retry={view.reload} /> : <Loading text="מודד משאבים…" />) : <>
       <div className="metrics-grid">
         <Metric icon={Cpu} label="FaceID מעבד" value={data.faceid_cpu_pct == null ? "—" : `${coreShare(data.faceid_cpu_pct, data.cores)}%`} note={`${num(data.faceid_cpu_pct)}% ליבה מתוך ${data.cores} ליבות`} />
@@ -215,7 +209,7 @@ export function ResourcesPage() {
       <Panel><div className="panel-heading"><div><span className="eyebrow">לפי מצלמה</span><h2>{cameras.length} מצלמות</h2></div></div>
         {cameras.length ? <div className="resource-cameras">{cameras.map(camera => <CameraRow key={camera.camera} camera={camera} max={max} reload={view.reload} />)}</div>
           : <Empty icon={Gauge} title="אין מצלמות" text="הפעילו מצלמה באשף ההגדרה." />}
-        <p className="workspace-info-line">מעבד: "% ליבה", 100% הוא ליבה אחת מלאה. מנוע זיהוי: אחוז מזמן מנוע הזיהוי (GPU או מעבד, לפי המנוע), לא מעבד. חלק מעבודת FaceID = פענוח + מנוע, יחסית לשאר המצלמות (זה אורך הטבעת במד הצף). GPU פענוח נמדד ממוני הקרנל של תהליך הפענוח; כשהמונים לא זמינים מוצג "—".</p>
+        <p className="workspace-info-line">מעבד: "% ליבה", 100% הוא ליבה אחת מלאה. מנוע זיהוי: אחוז מזמן מנוע הזיהוי (GPU או מעבד, לפי המנוע), לא מעבד. חלק מעבודת FaceID = פענוח + מנוע, יחסית לשאר המצלמות (זה אורך הטבעת במד המשאבים). GPU פענוח נמדד ממוני הקרנל של תהליך הפענוח; כשהמונים לא זמינים מוצג "—".</p>
       </Panel>
       <NativeTest cameras={cameras} />
     </>}

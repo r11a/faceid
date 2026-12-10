@@ -13,7 +13,8 @@ export function createResourceLoader(path, update, fetchResource = api) {
       controller?.abort();
       const request = new AbortController();
       controller = request;
-      update(current => ({ ...current, loading: current.data === null, error: null }));
+      // A retry is not a successful refresh: retain an outage until new data arrives.
+      update(current => ({ ...current, loading: current.data === null }));
       try {
         const data = await fetchResource(path, { signal: request.signal });
         if (!request.signal.aborted) update({ data, error: null, loading: false });
