@@ -29,6 +29,30 @@ test("missing or invalid revisions do not add unstable image versions", () => {
   expect(eventImageUrl({ image: "existing.jpg" })).toBe("existing.jpg");
 });
 
+test("event thumbnails preserve native revisions, queries and fragments", () => {
+  const event = { event_id: "faceid-door/1", updated_ts: 100.25 };
+  expect(eventImageUrl(event, { thumbnail: true })).toBe("api/activity/faceid-door%2F1/image?thumbnail=true&faceid_version=100.25");
+  expect(eventImageUrl({ ...event, image: "api/activity/faceid-door%2F1/image?crop=1#face" }, { thumbnail: true }))
+    .toBe("api/activity/faceid-door%2F1/image?crop=1&thumbnail=true&faceid_version=100.25#face");
+  expect(eventImageUrl({ event_id: "legacy/1" }, { thumbnail: true })).toBe("api/activity/legacy%2F1/image?thumbnail=true");
+  expect(eventImageUrl(event)).toBe("api/activity/faceid-door%2F1/image?faceid_version=100.25");
+});
+
+test("thumbnail requests retain supplied face crops and unrelated images", () => {
+  const images = [
+    ["api/faces/sample/s1/image?crop=1#face", "api/faces/sample/s1/image?crop=1&faceid_version=3#face"],
+    ["api/faces/images/s1", "api/faces/images/s1?faceid_version=3"],
+    ["media/persons/alice/face.jpg", "media/persons/alice/face.jpg?faceid_version=3"],
+    ["data:image/jpeg;base64,abc", "data:image/jpeg;base64,abc"],
+    ["blob:https://host/image", "blob:https://host/image"],
+  ];
+  for (const [image, expected] of images) {
+    const event = { event_id: "faceid-1", updated_ts: 3, image };
+    expect(eventImageUrl(event, { thumbnail: true })).toBe(expected);
+  }
+  expect(eventImageUrl({}, { thumbnail: true })).toBe("");
+});
+
 test("consumers share a stream and coalesce bursts until final unsubscribe", () => {
   vi.useFakeTimers();
   const streams = [];
@@ -40,7 +64,7 @@ test("consumers share a stream and coalesce bursts until final unsubscribe", () 
   const stopOne = subscribeRealtime(one), stopTwo = subscribeRealtime(two);
   expect(streams).toHaveLength(1);
   streams[0].listener(); streams[0].listener();
-  vi.advanceTimersByTime(200);
+  vi.advanceTimersByTime(1100);
   expect(one).toHaveBeenCalledTimes(1); expect(two).toHaveBeenCalledTimes(1);
   stopOne(); expect(streams[0].close).not.toHaveBeenCalled();
   stopTwo(); expect(streams[0].close).toHaveBeenCalledTimes(1);
@@ -108,7 +132,7 @@ test("alert subscribers react immediately while visual refreshes stay coalesced"
   const stopVisual = subscribeRealtime(visual);
   stream.listener();
   expect(alert).toHaveBeenCalledOnce(); expect(visual).not.toHaveBeenCalled();
-  vi.advanceTimersByTime(150);
+  vi.advanceTimersByTime(1000);
   expect(alert).toHaveBeenCalledOnce(); expect(visual).toHaveBeenCalledOnce();
   stopAlert(); stopVisual();
 });

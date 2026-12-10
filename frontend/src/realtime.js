@@ -10,12 +10,13 @@ export function subscribeRealtime(listener, { immediate = false } = {}) {
     stream = new EventSource(assetUrl("api/updates"));
     stream.addEventListener("revision", () => {
       for (const [notify, urgent] of listeners) if (urgent) notify();
-      // A fixed debounce window also bounds latency during continuous writes.
+      // Recognition writes arrive in bursts. Refresh visual summaries at most
+      // once per second, without postponing them indefinitely or delaying alerts.
       if (timer !== null) return;
       timer = setTimeout(() => {
         timer = null;
         for (const [notify, urgent] of listeners) if (!urgent) notify();
-      }, 150);
+      }, 1000);
     });
   }
   return () => {

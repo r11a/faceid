@@ -67,13 +67,17 @@ export function useResource(path, { poll = 0, enabled = true, realtime = false }
 }
 
 
-export function eventImageUrl(event) {
+export function eventImageUrl(event, { thumbnail = false } = {}) {
   const src = event.image || (event.event_id ? `api/activity/${encodeURIComponent(event.event_id)}/image` : "");
-  if (!src || !event.event_id?.startsWith("faceid-") || !Number.isFinite(event.updated_ts) || /^(data|blob):/i.test(src)) return src;
+  if (!src || /^(data|blob):/i.test(src)) return src;
+  const params = [];
+  if (thumbnail && /^\/?api\/activity\/[^/?#]+\/image(?:[?#]|$)/.test(src)) params.push("thumbnail=true");
+  if (event.event_id?.startsWith("faceid-") && Number.isFinite(event.updated_ts)) params.push(`faceid_version=${event.updated_ts}`);
+  if (!params.length) return src;
   const hashIndex = src.indexOf("#");
   const path = hashIndex < 0 ? src : src.slice(0, hashIndex);
   const fragment = hashIndex < 0 ? "" : src.slice(hashIndex);
-  return `${path}${path.includes("?") ? "&" : "?"}faceid_version=${event.updated_ts}${fragment}`;
+  return `${path}${path.includes("?") ? "&" : "?"}${params.join("&")}${fragment}`;
 }
 
 // A confirmed event can arrive just before its image is persisted. Retry only

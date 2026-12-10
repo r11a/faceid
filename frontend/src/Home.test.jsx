@@ -6,14 +6,14 @@ import { api } from "./api.js";
 import { useResource } from "./hooks.js";
 const viewerSession = { data: { role: 'viewer', enforced: true, tabs: ['dashboard', 'activity'] } };
 vi.mock("./api.js", () => ({ api: vi.fn(), assetUrl: path => path, query: values => new URLSearchParams(Object.entries(values).filter(([,v]) => v !== "" && v != null)).toString() }));
-vi.mock("./hooks.js", async original => ({ ...await original(), useResource: vi.fn(), useImageRetry: src => ({ url: src }) }));
+vi.mock("./hooks.js", async original => ({ ...await original(), useResource: vi.fn() }));
 vi.mock("./pages/Daily.jsx", () => ({ PersonEditor: () => null }));
 vi.mock("./pages/Faces.jsx", () => ({ FaceExplorer: ({source, initialView}) => <div data-source={JSON.stringify(source)} data-view={initialView} /> }));
 vi.mock("./EventVideo.jsx", () => ({ EventVideo: ({eventId}) => <video data-event={eventId} /> }));
 vi.mock("./ui.jsx", async original => ({ ...await original(), Modal: ({children}) => <div>{children}</div> }));
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 let renderer;
-afterEach(async () => { if (renderer) await act(() => renderer.unmount()); renderer = null; vi.clearAllMocks(); });
+afterEach(async () => { if (renderer) await act(() => renderer.unmount()); renderer = null; vi.clearAllMocks(); vi.useRealTimers(); });
 async function open() {
  useResource.mockReturnValue({data:{people:[{slug:"alice",name:"Alice",last_seen:1700000000,last_camera:"Door"}], recent:[{event_id:"e1",sample_id:"s1",person:"Alice",status:"recognized",camera:"Door",start_ts:1700000000}],cameras:["Door"],recent_total:1},reload:vi.fn()});
  await act(async () => {renderer=create(<DashboardPage navigate={vi.fn()} />);});
@@ -37,9 +37,76 @@ it("refreshes native event thumbnails when better evidence updates their revisio
  useResource.mockReturnValue({data:{people:[],recent:[event],cameras:["Door"]},reload:vi.fn()});
  await act(() => {renderer=create(<DashboardPage navigate={vi.fn()} />);});
  expect(renderer.root.findByProps({ alt: "תמונת האירוע · Door" }).props.src).toBe("api/activity/faceid-door-1/image?faceid_version=100");
+ expect(renderer.root.findByProps({ className: "desk-event-row " }).findByType("img").props.src).toBe("api/activity/faceid-door-1/image?thumbnail=true&faceid_version=100");
  event.updated_ts=101;
  await act(() => renderer.update(<DashboardPage navigate={vi.fn()} />));
  expect(renderer.root.findByProps({ alt: "תמונת האירוע · Door" }).props.src).toBe("api/activity/faceid-door-1/image?faceid_version=101");
+ expect(renderer.root.findByProps({ className: "desk-event-row " }).findByType("img").props.src).toBe("api/activity/faceid-door-1/image?thumbnail=true&faceid_version=101");
+});
+
+it("prioritizes original evidence and replaces the previous image immediately on selection", async () => {
+ const events = [{ event_id: "alice", camera: "Door", start_ts: 1 }, { event_id: "bob", camera: "Gate", start_ts: 2 }];
+ useResource.mockReturnValue({ data: { people: [], recent: events } });
+ await act(() => { renderer = create(<DashboardPage navigate={vi.fn()} />); });
+ const previous = renderer.root.findByProps({ alt: "תמונת האירוע · Gate" });
+ expect(previous.props).toMatchObject({ src: "api/activity/bob/image", loading: "eager", fetchPriority: "high", decoding: "async" });
+ expect(renderer.root.findByProps({ "aria-label": "אירועים" }).findAllByType("img").map(image => image.props.src))
+   .toEqual(["api/activity/bob/image?thumbnail=true", "api/activity/alice/image?thumbnail=true"]);
+ await act(() => renderer.root.findByProps({ "aria-label": "אירועים" }).findAllByType("button")[1].props.onClick());
+ const selected = renderer.root.findByProps({ alt: "תמונת האירוע · Door" });
+ expect(selected.props.src).toBe("api/activity/alice/image");
+ expect(selected).not.toBe(previous);
+ expect(renderer.root.findAllByProps({ alt: "תמונת האירוע · Gate" })).toHaveLength(0);
+ expect(api).not.toHaveBeenCalled();
+});
+
+it("shows selected-image progress without accepting an older image's load event", async () => {
+ const events = [{ event_id: "alice", camera: "Door", start_ts: 2 }, { event_id: "bob", camera: "Gate", start_ts: 1 }];
+ useResource.mockReturnValue({ data: { people: [], recent: events } });
+ await act(() => { renderer = create(<DashboardPage navigate={vi.fn()} />); });
+ const stage = () => renderer.root.findByProps({ className: "desk-stage" });
+ const aliceLoaded = stage().findByType("img").props.onLoad;
+ expect(stage().props["aria-busy"]).toBe(true);
+ expect(stage().findByProps({ role: "status" }).findByType("span").children).toEqual(["טוען תמונה…"]);
+ await act(() => aliceLoaded());
+ expect(stage().props["aria-busy"]).toBe(false);
+ expect(stage().findAllByProps({ role: "status" })).toHaveLength(0);
+ await act(() => renderer.root.findByProps({ "aria-label": "אירועים" }).findAllByType("button")[1].props.onClick());
+ expect(stage().props["aria-busy"]).toBe(true);
+ expect(stage().findByType("img").props.src).toBe("api/activity/bob/image");
+ await act(() => aliceLoaded());
+ expect(stage().props["aria-busy"]).toBe(true);
+ await act(() => stage().findByType("img").props.onLoad());
+ expect(stage().props["aria-busy"]).toBe(false);
+ await act(() => aliceLoaded());
+ expect(stage().props["aria-busy"]).toBe(false);
+ await act(() => renderer.root.findByProps({ "aria-label": "אירועים" }).findAllByType("button")[0].props.onClick());
+ expect(stage().props["aria-busy"]).toBe(true);
+});
+
+it("shows unavailability after an image failure and bounds automatic retries", async () => {
+ vi.useFakeTimers();
+ await open();
+ const stage = () => renderer.root.findByProps({ className: "desk-stage" });
+ await act(() => stage().findByType("img").props.onError());
+ expect(stage().props["aria-busy"]).toBe(false);
+ expect(stage().findAllByType("img")).toHaveLength(0);
+ expect(stage().findByProps({ className: "desk-missing" }).findByType("span").children).toEqual(["תמונת האירוע אינה זמינה"]);
+ await act(() => vi.advanceTimersByTime(400));
+ expect(stage().props["aria-busy"]).toBe(true);
+ expect(stage().findByType("img").props.src).toBe("api/activity/e1/image?faceid_retry=1");
+ await act(() => stage().findByType("img").props.onLoad());
+ expect(stage().props["aria-busy"]).toBe(false);
+ await act(() => stage().findByType("img").props.onError());
+ await act(() => vi.advanceTimersByTime(1200));
+ expect(stage().props["aria-busy"]).toBe(true);
+ expect(stage().findByType("img").props.src).toBe("api/activity/e1/image?faceid_retry=2");
+ await act(() => stage().findByType("img").props.onError());
+ await act(() => vi.advanceTimersByTime(10000));
+ expect(stage().props["aria-busy"]).toBe(false);
+ expect(stage().findAllByType("img")).toHaveLength(0);
+ expect(stage().findAllByProps({ role: "status" })).toHaveLength(0);
+ expect(vi.getTimerCount()).toBe(0);
 });
 it("keeps filters collapsed and sends combined filters to the server", async () => {
  await open();
@@ -69,6 +136,7 @@ it("opens person details on the latest appearance and searches from its selected
  await act(() => renderer.root.findAllByType("button").find(button=>button.props.className?.includes("desk-person-row")).props.onClick());
  expect(renderer.root.findByProps({className:"home-sequence-sidebar"}).findByProps({className:"home-person-summary"}).findByType("b").children).toEqual(["Alice"]);
  expect(renderer.root.findByProps({className:"home-video-stage"}).findByType("img").props.src).toContain("latest/image");
+ expect(renderer.root.findByProps({className:"home-route"}).findAllByType("img").map(image => image.props.src)).toEqual(["api/activity/older/image?thumbnail=true", "api/activity/latest/image?thumbnail=true"]);
  await act(() => renderer.root.findByProps({className:"home-route"}).findAllByType("button")[0].props.onClick());
  await act(() => renderer.root.findByProps({className:"text-button home-sequence-search"}).props.onClick());
  expect(renderer.root.findByProps({"data-view":"timeline"}).props["data-source"]).toBe(JSON.stringify({sample_id:"older-face"}));

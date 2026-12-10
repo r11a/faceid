@@ -45,18 +45,19 @@ it("requests newest events first and preserves the results when switching to lis
   expect(new URLSearchParams(api.mock.calls[0][0].split("?")[1]).get("order")).toBe("desc");
   const grid = renderer.root.findByProps({ "aria-label": "תצוגת רשת" });
   expect(grid.props["aria-pressed"]).toBe(true);
+  expect(renderer.root.findByType("img").props.src).toBe("/ingress/api/activity/event%2F1/image");
   await act(() => renderer.root.findByProps({ "aria-label": "תצוגת רשימה" }).props.onClick());
   expect(renderer.root.findByProps({ "aria-label": "תצוגת רשימה" }).props["aria-pressed"]).toBe(true);
-  expect(renderer.root.findByType("img").props.src).toBe("/ingress/api/activity/event%2F1/image");
+  expect(renderer.root.findByType("img").props.src).toBe("/ingress/api/activity/event%2F1/image?thumbnail=true");
   expect(api).toHaveBeenCalledTimes(1);
 });
 
 it("uses the actual activity image when an identity event has no face sample, including evidence", async () => {
-  await open();
-  expect(renderer.root.findByType("img").props.src).toBe("/ingress/api/activity/event%2F1/image");
+  await act(async () => { renderer = create(<FaceExplorer source={{ person: "alice" }} initialView="timeline" />); });
+  expect(renderer.root.findByType("img").props.src).toBe("/ingress/api/activity/event%2F1/image?thumbnail=true");
   await act(() => renderer.root.findAllByType("button").find(button => button.props.className?.includes("face-appearance")).props.onClick());
   expect(renderer.root.findAllByType("img").map(image => image.props.src)).toEqual([
-    "/ingress/api/activity/event%2F1/image", "/ingress/api/activity/event%2F1/image",
+    "/ingress/api/activity/event%2F1/image?thumbnail=true", "/ingress/api/activity/event%2F1/image",
   ]);
 });
 

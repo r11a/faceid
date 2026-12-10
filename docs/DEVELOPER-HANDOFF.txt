@@ -1,4 +1,19 @@
-FaceID 7.0.0 development handoff — 2026-12-10
+FaceID 7.0.1 development handoff — 2026-12-10
+
+UI PERFORMANCE PATCH
+Activity image GET accepts thumbnail=true for compact queue/list images (160px
+longest edge, no upscaling). Originals, explicit face crops and large grids retain
+their previous imagery. ImageDelivery bounds derivative memory, coalesces matching
+misses, admits at most 64 upstream jobs and runs up to four fetches in a separate
+executor. Slow external snapshots do not occupy the ordinary HTTP thread pool.
+Authentication and event existence checks still precede every response; enforced
+roles retain no-store. Derivative cache keys include the actual source revision.
+Visual SSE refreshes are coalesced for one second; urgent alerts remain immediate.
+Home gives selected evidence high priority with loading feedback and stale callback
+guards. No recognition or access policy changes. See TEST-RESULTS.txt for evidence
+and actual-site acceptance limits. Working branch: codex/faceid-ui-performance.
+
+Original 7.0.0 handoff follows.
 
 BASE AND SCOPE
 Base: r11a/faceid main 7b575b05c367915ed2d19dab957adad28965951e (6.10.5).

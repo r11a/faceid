@@ -117,7 +117,7 @@ describe("HTTP ingress reviews", () => {
     const event = { event_id: "faceid-door-1", updated_ts: 100, status: "recognized" };
     const values = { "activity?": { events: [event] }, "audit/faceid-door-1": { event } };
     resources(values);
-    expect(renderToStaticMarkup(<EventsPage />)).toContain("faceid-door-1/image?faceid_version=100");
+    expect(renderToStaticMarkup(<EventsPage />)).toContain("faceid-door-1/image?thumbnail=true&amp;faceid_version=100");
     const props = { eventId: event.event_id, people: [], onClose: vi.fn() };
     await act(() => { renderer = create(<EventModal {...props} />); });
     await act(() => renderer.root.findAllByType("button").find(button => button.children.includes("חזרה לתמונה")).props.onClick());

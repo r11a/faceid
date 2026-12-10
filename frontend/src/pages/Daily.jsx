@@ -18,7 +18,7 @@ function PersonAvatar({ person, className = "" }) {
 }
 
 function EventThumb({ event, onClick }) {
-  const image = useImageRetry(eventImageUrl(event));
+  const image = useImageRetry(eventImageUrl(event, { thumbnail: true }));
   const Element = onClick ? "button" : "span";
   return <Element className="event-thumb" onClick={onClick}>{image.failed ? <ImageOff /> : <img src={assetUrl(image.url)} onError={image.onError} alt="תמונת אירוע" decoding="async" loading="lazy" />}</Element>;
 }

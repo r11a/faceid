@@ -1,3 +1,11 @@
+## 7.0.1 — 2026-12-10 (testing)
+
+- Load small activity thumbnails in queues and compact event lists while retaining the original evidence for inspection and larger views. Cache generated thumbnails with bounded memory and refresh them when the original evidence changes.
+- Coalesce concurrent requests for missing evidence and isolate slow upstream image retrieval from cached-image delivery. Preserve authorization, event existence checks and private response handling.
+- Give the selected Home image high loading priority and clear loading feedback; a newly selected event cannot display the previous event's photo.
+- Bound background visual refreshes to once per second during continuous recognition writes. Recognition alerts retain their immediate delivery path.
+- Keep recognition models, thresholds, camera sources, liveness policy and Access1 authorization unchanged. Actual-site speed improvements require verification after installation.
+
 ## 7.0.0 — 2026-12-10 (testing)
 
 - Reorganize daily use into Home, Activity, People and Cameras with a restrained graphite/turquoise Hebrew interface inspired by HOMEii Analytics. Keep service tools, hardware details, calibration and existing links reachable through settings and contextual advanced options.
