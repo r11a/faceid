@@ -65,6 +65,7 @@ def usable_faces(image, faces, profile, *, min_face_px, min_quality,
 # makes every later stream face look like a different person).
 ANCHOR_MIN_SHARPNESS = 0.25
 ANCHOR_MIN_FRONTAL = 0.55
+ANCHOR_STRONG_MIN_FACE_PX = 64
 # The entrance camera looks down: frontal walk-ups measure about 0.08-0.25 there.
 ANCHOR_PITCH_LIMITS = (-0.19, 0.26)
 
@@ -76,7 +77,8 @@ def anchor_grade(details):
     pitch = details.get('anchor_pitch')
     low, high = ANCHOR_PITCH_LIMITS
     pitch_excess = 0.0 if pitch is None else max(0.0, low - pitch, pitch - high)
-    strong = (sharpness >= ANCHOR_MIN_SHARPNESS and frontal >= ANCHOR_MIN_FRONTAL
+    strong = (float(details.get('anchor_face_px') or 0) >= ANCHOR_STRONG_MIN_FACE_PX
+              and sharpness >= ANCHOR_MIN_SHARPNESS and frontal >= ANCHOR_MIN_FRONTAL
               and pitch is not None and pitch_excess == 0.0)
     rank = float(details.get('anchor_quality') or 0.0) - pitch_excess
     return strong, rank
@@ -88,7 +90,7 @@ def single_anchor(engine, image, profile, *, min_face_px, min_quality, diagnosti
              else engine.faces(image))
     usable = usable_faces(image, found, profile, min_face_px=min_face_px,
                           min_quality=min_quality, apply_roi=False, diagnostics=diagnostics)
-    if len(usable) != 1:
+    if len(found) != 1 or len(usable) != 1:
         _diagnostics(diagnostics, reason='anchor_face_ambiguous_or_low_quality')
         return None, 'anchor_face_ambiguous_or_low_quality'
     face, quality = usable[0]

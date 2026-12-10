@@ -1,9 +1,12 @@
 """6.8.0: GPU stream source, CPU fallback, background audit writer, chained stream steps."""
 import io
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -93,12 +96,105 @@ class VaapiSourceTests(unittest.TestCase):
         self.assertEqual(capture.read(), (False, None))
         self.assertFalse(capture.isOpened())
 
+    def test_raw_frame_timeout_terminates_child_after_showinfo_and_partial_pixels(self):
+        from app import vaapi_source
+        for prior_frames in (0, 1):
+            with self.subTest(prior_frames=prior_frames):
+                headers = [LINE.format(n=n, pts=n * 100, time=n / 10, w=4, h=3)
+                           for n in range(prior_frames + 1)]
+                script = '\n'.join(['import sys, time', *(
+                    f'sys.stderr.write({line!r}); sys.stdout.buffer.write({pixels!r})'
+                    for line, pixels in zip(headers, [bytes(36)] * prior_frames + [bytes(10)])
+                ), 'time.sleep(10)'])
+
+                def launch(_command, **kwargs):
+                    return subprocess.Popen([sys.executable, '-u', '-c', script], **kwargs)
+
+                with patch.object(vaapi_source, 'OPEN_TIMEOUT', .35), \
+                        patch.object(vaapi_source, 'READ_TIMEOUT', .35):
+                    capture = VaapiCapture('rtsp://fixture/front', popen=launch)
+                    finished, result = threading.Event(), []
+
+                    def read():
+                        result.append(capture.read())
+                        finished.set()
+
+                    reader = threading.Thread(target=read, daemon=True)
+                    try:
+                        if prior_frames:
+                            self.assertTrue(capture.read()[0])
+                        reader.start()
+                        self.assertTrue(finished.wait(1.5), 'partial stdout kept the reader blocked')
+                        self.assertEqual(result, [(False, None)])
+                        self.assertEqual(capture.frames, prior_frames)
+                        self.assertEqual(capture.stalled, bool(prior_frames))
+                        self.assertIsNotNone(capture.process.poll())
+                    finally:
+                        capture.release()
+                        if reader.ident is not None:
+                            reader.join(2)
+
+    def test_live_reader_reopens_without_old_evidence_after_a_partial_frame(self):
+        from app import vaapi_source
+        script = '''
+import sys, time
+value = int(sys.argv[1])
+for n in range(9):
+    print(f"[showinfo] n:{n} pts:{n * 100} pts_time:{n / 10} s:4x3", file=sys.stderr)
+    sys.stdout.buffer.write(bytes([value]) * 36)
+    time.sleep(.1)
+print("[showinfo] n:9 pts:900 pts_time:0.9 s:4x3", file=sys.stderr)
+sys.stdout.buffer.write(bytes(10))
+time.sleep(10)
+'''
+        captures = []
+
+        def capture_factory(url, _decode):
+            fill = str(len(captures) + 1)
+
+            def launch(_command, **kwargs):
+                return subprocess.Popen([sys.executable, '-u', '-c', script, fill], **kwargs)
+
+            capture = VaapiCapture(url, device=None, popen=launch)
+            captures.append(capture)
+            return capture
+
+        def await_frame(value):
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                record = reader.frame_record()
+                if record is not None and int(record['image'][0, 0, 0]) == value:
+                    return record
+                time.sleep(.01)
+            self.fail(f'no live frame from connection {value}')
+
+        reader = live_frames.LiveFrameReader('rtsp://fixture/front', capture_factory=capture_factory)
+        reader.encode_jpeg = False
+        with patch.object(vaapi_source, 'READ_TIMEOUT', .35), \
+                patch.object(live_frames, 'frame_detail', return_value={'detail': 'structured'}):
+            reader.start()
+            try:
+                old = await_frame(1)
+                recovered = await_frame(2)
+                self.assertGreater(recovered['generation'], old['generation'])
+                self.assertFalse(reader.record_is_current(old))
+                self.assertEqual(reader.report()['reopen_reasons'], {'read_failed': 1})
+            finally:
+                reader.stop()
+                reader.thread.join(2)
+        self.assertFalse(reader.thread.is_alive())
+        for capture in captures:
+            capture._raw_thread.join(1)
+            self.assertFalse(capture._raw_thread.is_alive())
+            self.assertIsNotNone(capture.process.poll())
+
 
 class GpuFallbackTests(unittest.TestCase):
     def setUp(self):
-        self.saved = dict(live_frames._gpu)
-        self.addCleanup(live_frames._gpu.update, self.saved)
-        live_frames._gpu.update(failures=0, retry_at=0.0, checksum=None, active_logged=False)
+        state = patch.multiple(live_frames, _gpu={'checksum': None, 'active_logged': False, 'stall_logged': 0.0},
+                               _gpu_failures=OrderedDict())
+        state.start()
+        self.addCleanup(state.stop)
 
     def test_intel_decoder_discovery_prefers_identified_accessible_node(self):
         from app import vaapi_source
@@ -120,42 +216,77 @@ class GpuFallbackTests(unittest.TestCase):
                 self.assertIsNone(vaapi_source.render_device(dev, sysfs))
 
     def test_gpu_source_is_used_and_alternates_the_showinfo_variant(self):
-        with patch.object(live_frames, 'GPU_DECODE', True),                 patch.object(live_frames, "render_device", return_value="/dev/dri/renderD128"),                 patch.object(live_frames, 'VaapiCapture') as gpu,                 patch.object(live_frames.cv2, 'VideoCapture') as cpu:
+        with patch.object(live_frames, 'GPU_DECODE', True), \
+                patch.object(live_frames, 'render_device', return_value='/dev/dri/renderD128'), \
+                patch.object(live_frames, 'VaapiCapture', side_effect=[OSError, Mock()]) as gpu, \
+                patch.object(live_frames.cv2, 'VideoCapture') as cpu:
             live_frames.open_capture('rtsp://x')
-            live_frames._gpu['failures'] = 1
             live_frames.open_capture('rtsp://x')
         self.assertEqual([c.kwargs['checksum_option'] for c in gpu.call_args_list], [True, False])
-        cpu.assert_not_called()
-
-    def test_repeated_gpu_failures_fall_back_to_cpu_for_a_while(self):
-        failed = SimpleNamespace(device="/dev/dri/renderD128", frames=0, checksum_option=True)
-        with patch.object(live_frames, 'VaapiCapture', SimpleNamespace):
-            for _ in range(3):
-                live_frames._gpu_result(failed)
-        self.assertGreater(live_frames._gpu['retry_at'], time.monotonic() + 60)
-        with patch.object(live_frames, 'GPU_DECODE', True),                 patch.object(live_frames, "render_device", return_value="/dev/dri/renderD128"),                 patch.object(live_frames, 'VaapiCapture') as gpu,                 patch.object(live_frames.cv2, 'VideoCapture') as cpu:
-            live_frames.open_capture('rtsp://x')
-        gpu.assert_not_called()
         cpu.assert_called_once()
 
+    def test_gpu_source_is_retried_when_its_backoff_expires(self):
+        url = 'rtsp://fixture/retry'
+        healthy = Mock()
+        with patch.object(live_frames, 'GPU_DECODE', True), \
+                patch.object(live_frames, 'render_device', return_value='/dev/dri/renderD128'), \
+                patch.object(live_frames, 'VaapiCapture', side_effect=[OSError, OSError, OSError, healthy]), \
+                patch.object(live_frames.cv2, 'VideoCapture') as cpu, \
+                patch.object(live_frames.time, 'monotonic', return_value=1000) as clock:
+            for _ in range(3):
+                live_frames.open_capture(url)
+            clock.return_value = 1599
+            self.assertIs(live_frames.open_capture(url), cpu.return_value)
+            clock.return_value = 1600
+            self.assertIs(live_frames.open_capture(url), healthy)
+
+    def test_one_sources_zero_frame_failures_leave_other_sources_on_gpu(self):
+        failed_url = 'rtsp://fixture/failed'
+        healthy_url = 'rtsp://fixture/healthy'
+
+        class Capture(VaapiCapture):
+            def __init__(self, url, **kwargs):
+                super().__init__(url, **kwargs, popen=lambda *a, **k: FakeProcess(frames=0, exit_code=1))
+
+        with patch.object(live_frames, 'GPU_DECODE', True), \
+                patch.object(live_frames, 'render_device', return_value='/dev/dri/renderD128'), \
+                patch.object(live_frames, 'VaapiCapture', Capture), \
+                patch.object(live_frames.cv2, 'VideoCapture') as cpu:
+            for _ in range(3):
+                reader = live_frames.LiveFrameReader(failed_url)
+                with patch.object(reader.stopped, 'wait', return_value=True):
+                    reader.run()
+            self.assertIs(live_frames.open_capture(failed_url), cpu.return_value)
+            healthy = live_frames.open_capture(healthy_url)
+            self.assertIsInstance(healthy, Capture)
+            healthy.release()
+
     def test_success_keeps_gpu_and_remembers_the_working_command(self):
-        ok = SimpleNamespace(device="/dev/dri/renderD128", frames=5, checksum_option=False)
+        device = '/dev/dri/renderD128'
+        failed_url = 'rtsp://fixture/failed'
+        healthy_url = 'rtsp://fixture/healthy'
+        ok = SimpleNamespace(device=device, frames=5, checksum_option=False)
         with patch.object(live_frames, 'VaapiCapture', SimpleNamespace):
-            live_frames._gpu_result(ok)
-        self.assertEqual(live_frames._gpu['failures'], 0)
-        self.assertIs(live_frames._gpu['checksum'], False)
+            for _ in range(3):
+                live_frames._gpu_result(failed_url, None, device=device)
+            live_frames._gpu_result(healthy_url, ok)
+        with patch.object(live_frames, 'GPU_DECODE', True), \
+                patch.object(live_frames, 'render_device', return_value=device), \
+                patch.object(live_frames, 'VaapiCapture') as gpu, \
+                patch.object(live_frames.cv2, 'VideoCapture') as cpu:
+            self.assertIs(live_frames.open_capture(failed_url), cpu.return_value)
+            self.assertIs(live_frames.open_capture(healthy_url), gpu.return_value)
+        self.assertIs(gpu.call_args.kwargs['checksum_option'], False)
 
     def test_custom_factory_counts_only_hardware_failures(self):
         for device in (None, "/dev/dri/renderD128"):
             reader = live_frames.LiveFrameReader("rtsp://fixture/front")
             capture = VaapiCapture("rtsp://fixture/front", device=device,
-                                   popen=lambda *a, **k: FakeProcess(frames=0))
-            def factory(*args):
-                reader.stopped.set()
-                return capture
-            reader.capture_factory = factory
-            reader.run()
-            self.assertEqual(live_frames._gpu["failures"], int(device is not None))
+                                   popen=lambda *a, **k: FakeProcess(frames=0, exit_code=1))
+            reader.capture_factory = lambda *args: capture
+            with patch.object(reader.stopped, 'wait', return_value=True):
+                reader.run()
+            self.assertEqual(len(live_frames._gpu_failures), int(device is not None))
 
     def test_cpu_decoder_is_used_when_gpu_decode_is_off(self):
         with patch.object(live_frames, 'GPU_DECODE', False), \

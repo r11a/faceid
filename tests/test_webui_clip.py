@@ -1,7 +1,8 @@
 import tempfile
 import asyncio
+import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -130,6 +131,57 @@ class WebUIClipTests(unittest.TestCase):
                 with self.subTest(bad=bad):
                     response = client.post("/api/cameras/door/profile", json={**payload, **bad})
                     self.assertEqual(response.status_code, 400)
+
+    def test_camera_role_update_preserves_the_saved_profile_and_requires_setup_admin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profiles = CameraProfiles(root / "camera_profiles.json")
+            original = {
+                "role": "intercom", "min_face_px": 120, "night_min_face_px": 100,
+                "roi": [.2, .1, .8, .9], "burst_frames": 7, "fast_recognition": True,
+                "observation_source": "direct_rtsp", "direct_rtsp_url": "rtsp://user:private@10.0.0.1/stream",
+                "trust_local_video_network": True, "enabled": False,
+                "gpu_decode": True, "decode_width": 1280, "decode_step": 3,
+                "event_source": "native", "trigger_fps": 3.0, "rewake_seconds": 5.0,
+            }
+            processor = SimpleNamespace(audit=None, media_store=None, camera_profiles=profiles,
+                                        frigate=SimpleNamespace(cameras=lambda: ["door"], timeout=1))
+            app = build_app({"faceid": {}}, SimpleNamespace(), FakeGallery(),
+                            processor, root, Path(__file__).parents[1] / "static")
+            url = "/api/cameras/door/profile"
+            headers = {"X-Remote-User-Id": "d" * 32, "X-Ingress-Path": "/api/hassio_ingress/session",
+                       "X-FaceID-Setup": "1"}
+            client = TestClient(app, client=("172.30.32.2", 50000), headers=headers)
+            with patch("app.access1_admin.administrator", new=AsyncMock(return_value=True)):
+                for stored in (original, {**original, "mode": "intercom", "liveness_mode": "required"}):
+                    with self.subTest(mode=stored.get("mode")):
+                        profiles.path.write_text(json.dumps({"door": stored}), encoding="utf-8")
+                        effective = profiles.get("door")
+                        denied = TestClient(app).post(url, json={"role": "exit"})
+                        self.assertEqual(denied.status_code, 403)
+                        self.assertEqual(client.post(url, json={"role": "bogus"}).status_code, 400)
+                        for malformed in ({}, {"role": "exit", "mode": "standard"},
+                                          {"role": "exit", "min_face_px": None}):
+                            self.assertEqual(client.post(url, json=malformed).status_code, 422)
+                        self.assertEqual(json.loads(profiles.path.read_text(encoding="utf-8")), {"door": stored})
+                        changed = client.post(url, json={"role": "exit"})
+                        self.assertEqual(changed.status_code, 200)
+                        self.assertEqual(changed.json()["profile"], {**effective, "role": "exit"})
+                        self.assertEqual(json.loads(profiles.path.read_text(encoding="utf-8")),
+                                         {"door": {**stored, "role": "exit", "mode": "intercom"}})
+                        self.assertNotIn("private", changed.text)
+                for data in (b'{"another_camera":', b'[]', bytes([255])):
+                    with self.subTest(existing=data):
+                        profiles.path.write_bytes(data)
+                        response = client.post(url, json={"role":"exit"})
+                        self.assertEqual(response.status_code, 503)
+                        self.assertEqual(profiles.path.read_bytes(), data)
+                profiles.path.write_bytes(b'{"another_camera": {}}')
+                with patch.object(Path, "read_text", side_effect=PermissionError("temporarily locked")):
+                    self.assertEqual(client.post(url, json={"role":"exit"}).status_code, 503)
+                self.assertEqual(profiles.path.read_bytes(), b'{"another_camera": {}}')
+                profiles.path.unlink()
+                self.assertEqual(client.post(url, json={"role":"entry"}).status_code, 200)
 
     def test_explicit_seekable_playback_uses_shared_cache(self):
         with tempfile.TemporaryDirectory() as tmp:

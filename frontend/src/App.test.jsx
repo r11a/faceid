@@ -3,11 +3,11 @@ import { act, create } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.jsx";
 
-const controls = vi.hoisted(() => ({ role: "admin", crashHealth: false, setupState: "migrated" }));
+const controls = vi.hoisted(() => ({ role: "admin", enforced: false, tabs: [], crashHealth: false, walk: null, setupState: "migrated" }));
 vi.mock("./api.js", () => ({ api: vi.fn() }));
 vi.mock("./hooks.js", () => ({ useResource: path => ({
   loading: false, error: null,
-  data: path === "health" ? { status: "ok", queue: 7, setup: { state: controls.setupState } } : { name: "Operator", role: controls.role },
+  data: path === "setup/walk-test" ? controls.walk : path === "health" ? { status: "ok", queue: 7, setup: { state: controls.setupState } } : { name: "Operator", role: controls.role, enforced: controls.enforced, tabs: controls.tabs },
 }) }));
 vi.mock("./AlertCenter.jsx", () => ({ AlertCenter: "mock-alert-center" }));
 vi.mock("./ui.jsx", () => ({ ToastProvider: ({ children }) => children, Badge: ({ children }) => children }));
@@ -23,6 +23,7 @@ vi.mock("./pages/Management.jsx", async () => {
     return createElement("mock-health");
   } };
 });
+vi.mock("./pages/Bots.jsx", () => ({ BotsPage: "mock-bots" }));
 vi.mock("./pages/Setup.jsx", () => ({ SetupPage: "mock-setup" }));
 vi.mock("./pages/Resources.jsx", () => ({ ResourcesPage: "mock-resources", ResourceDial: "mock-resource-dial" }));
 vi.mock("./pages/Advanced.jsx", () => ({ AdvancedPage: "mock-advanced", CalibrationPage: "mock-calibration", LearningPage: "mock-learning", SettingsPage: "mock-settings" }));
@@ -42,7 +43,7 @@ const mount = async () => {
 const expectPage = id => expect(renderer.root.findAllByType(`mock-${id}`)).toHaveLength(1);
 
 beforeEach(() => {
-  controls.role = "admin"; controls.crashHealth = false; controls.setupState = "migrated";
+  controls.walk = null; controls.role = "admin"; controls.enforced = false; controls.tabs = []; controls.crashHealth = false; controls.setupState = "migrated";
   listeners = new Map(); inputFocus = vi.fn(); previousFocus = vi.fn();
   const location = { hash: "#/home", reload: vi.fn() };
   vi.stubGlobal("location", location);
@@ -63,79 +64,87 @@ afterEach(async () => {
 });
 
 describe("workspace navigation", () => {
-  it("opens the Analytics-style management directory and routes each topic", async () => {
-    await mount(); await click(namedButton(nav("workspace-primary-nav"), "ניהול"));
-    expect(location.hash).toBe("/management");
-    const directory = nav("workspace-directory-items");
-    expect(directory.findAllByType("button")).toHaveLength(10);
-    expect(directory.findAllByProps({ className: "workspace-category-icon tone-orange" }).length).toBeGreaterThan(0);
-    await click(namedButton(directory, "בקרת כניסה")); expectPage("access1");
+  const settings = () => click(renderer.root.findByProps({ "aria-label": "הגדרות מערכת" }));
+  it("limits an enforced viewer's navigation and blocks a protected deep link before mounting it", async () => {
+    Object.assign(controls, { role: 'viewer', enforced: true, tabs: ['dashboard', 'activity'] });
+    await mount(); expectPage('home');
+    expect(nav('workspace-primary-nav').findAllByType('button').map(text)).toEqual(['בית', 'פעילות']);
+    expect(renderer.root.findAllByType('mock-alert-center')).toHaveLength(0);
+    location.hash = '#/bots'; await dispatch('hashchange');
+    expect(renderer.root.findAllByType('mock-bots')).toHaveLength(0);
+    expect(text(renderer.root)).toContain('אין הרשאה למסך הזה');
+    await click(renderer.root.findByProps({ className: 'workspace-search-toggle' }));
+    expect(text(nav('workspace-search-results'))).not.toContain('רישום דרך הודעות');
   });
-
-  it("keeps every screen reachable through its workspace and expert disclosure", async () => {
+  it("does not mount data screens for an enforced unassigned account", async () => {
+    Object.assign(controls, { role: 'unassigned', enforced: true, tabs: [] });
     await mount();
-    const groups = [
-      ["פעילות", [["home", "מבט כללי"], ["review", "דורש טיפול"], ["events", "אירועים ותחקור"]]],
-      ["אנשים", [["people", "אנשים"], ["faces", "גלריה וחיפוש"]]],
-      ["מצלמות", [["live", "מצלמות"], ["intercom", "כניסה ואינטרקום"]]],
-      ["ניהול", [["setup", "אשף הגדרה"], ["health", "תקינות המערכת"], ["resources", "משאבים ואבחון"], ["access1", "בקרת כניסה"], ["guests", "אורחים"], ["automations", "אוטומציות"], ["settings", "הגדרות"]]],
-    ];
-    for (const [workspace, screens] of groups) {
-      await click(namedButton(nav("workspace-primary-nav"), workspace));
-      for (const [id, title] of screens) {
-        await click(namedButton(nav("workspace-subnav"), title));
-        expectPage(id); expect(location.hash).toBe(`/${id}`);
-      }
-    }
-    await click(renderer.root.findByProps({ className: "workspace-expert-toggle" }));
-    for (const [id, title] of [["liveness", "הגנה מזיוף"], ["learning", "למידה מבוקרת"], ["calibration", "כיול דיוק"], ["advanced", "כלים מתקדמים"]]) {
-      await click(namedButton(nav("workspace-subnav"), title)); expectPage(id);
-    }
-    expect(renderer.root.findAllByType("mock-alert-center")).toHaveLength(1);
+    expect(renderer.root.findAllByType('mock-home')).toHaveLength(0);
+    expect(nav('workspace-primary-nav').findAllByType('button')).toHaveLength(0);
+    expect(text(renderer.root)).toContain('אין הרשאה למסך הזה');
   });
-
-  it("shows the floating resources dial on the main page only", async () => {
+  it("passes an operator's permissions into alert details", async () => {
+    Object.assign(controls, { role: 'operator', enforced: true, tabs: ['dashboard', 'activity', 'users'] });
     await mount();
-    expect(renderer.root.findAllByType("mock-resource-dial")).toHaveLength(1);
-    await click(namedButton(nav("workspace-primary-nav"), "ניהול"));
+    expect(renderer.root.findByType('mock-alert-center').props.session.data.role).toBe('operator');
+  });
+  it("switches between the four daily destinations and the three activity views", async () => {
+    await mount();
+    expect(renderer.root.findByProps({ "aria-label": "בחירת מרחב עבודה" }).type).toBe("summary");
+    const primary = nav("workspace-primary-nav");
+    expect(primary.findAllByType("button").map(text)).toEqual(["בית", "פעילות", "אנשים", "מצלמות"]);
+    await click(namedButton(primary, "פעילות")); expectPage("events");
+    for (const [label, id] of [["לבדיקה", "review"], ["חיפוש פנים", "faces"], ["אירועים", "events"]]) {
+      await click(namedButton(nav("workspace-subnav"), label)); expectPage(id);
+      expect(namedButton(primary, "פעילות").props["aria-current"]).toBe("page");
+    }
+    await click(namedButton(primary, "אנשים")); expectPage("people");
+    await click(namedButton(primary, "מצלמות")); expectPage("live");
+    await click(namedButton(primary, "בית")); expectPage("home");
     expect(renderer.root.findAllByType("mock-resource-dial")).toHaveLength(0);
   });
 
-  it.each([["#faces?person=alice", "faces"], ["#/faces?unknown_id=u1", "faces"], ["#/events/old-event", "events"], ["#/access1", "access1"]])("preserves legacy deep link %s", async (hash, page) => {
+  it("keeps settings and service tools reachable without a secondary menu on home", async () => {
+    await mount();
+    expect(renderer.root.findAllByProps({ className: "workspace-subnav" })).toHaveLength(0);
+    const destinations = [
+      ["הגדרה ראשונית", "setup"], ["הגדרות", "settings"], ["אורחים", "guests"],
+      ["אוטומציות", "automations"], ["רישום דרך הודעות", "bots"], ["בקרת כניסה", "access1"],
+      ["תקינות המערכת", "health"], ["משאבים ואבחון", "resources"], ["הגנה מזיוף", "liveness"],
+      ["למידה מבוקרת", "learning"], ["כיול דיוק", "calibration"], ["כלים מתקדמים", "advanced"],
+    ];
+    for (const [label, id] of destinations) {
+      await settings(); await click(namedButton(nav("workspace-directory"), label)); expectPage(id);
+    }
+  });
+
+  it.each([["#faces?person=alice", "faces"], ["#/faces?unknown_id=u1", "faces"], ["#/events/old-event", "events"], ["#/access1", "access1"], ["#/intercom", "live"], ["#/intercom?camera=Gate", "setup"]])("preserves legacy deep link %s", async (hash, page) => {
     location.hash = hash; await mount(); expectPage(page); expect(location.hash).toBe(hash);
   });
 
-  it("handles browser hash navigation and discloses a directly linked expert screen", async () => {
-    await mount(); location.hash = "#/calibration?camera=front";
-    await dispatch("hashchange"); expectPage("calibration");
-    expect(renderer.root.findByProps({ className: "workspace-expert-toggle" }).props["aria-expanded"]).toBe(true);
-    expect(namedButton(nav("workspace-primary-nav"), "ניהול").props["aria-current"]).toBe("page");
+  it("handles browser navigation and preserves the camera on a contextual setup link", async () => {
+    await mount();
+    await act(() => renderer.root.findByType("mock-home").props.navigate("setup?camera=Main%20Door"));
+    expectPage("setup"); expect(location.hash).toBe("/setup?camera=Main%20Door");
+    location.hash = "#/calibration?camera=front"; await dispatch("hashchange"); expectPage("calibration");
     location.hash = "#/missing"; await dispatch("hashchange"); expectPage("home");
   });
 
-  it("collapses expert navigation without leaving the active expert form", async () => {
-    location.hash = "#/calibration?camera=front"; await mount();
-    await click(renderer.root.findByProps({ className: "workspace-expert-toggle" }));
-    expect(renderer.root.findByProps({ className: "workspace-expert-toggle" }).props["aria-expanded"]).toBe(false);
-    expectPage("calibration"); expect(location.hash).toBe("#/calibration?camera=front");
-    expect(namedButton(nav("workspace-subnav"), "כיול דיוק").props["aria-current"]).toBe("page");
-    expect(namedButton(nav("workspace-subnav"), "הגנה מזיוף")).toBeUndefined();
-    await click(renderer.root.findByProps({ className: "workspace-expert-toggle" }));
-    expect(namedButton(nav("workspace-subnav"), "הגנה מזיוף")).toBeDefined();
-  });
-
-  it("retains administrative screens while backend authorization remains authoritative", async () => {
-    controls.role = "viewer"; await mount();
-    await click(namedButton(nav("workspace-primary-nav"), "ניהול"));
-    await click(namedButton(nav("workspace-subnav"), "בקרת כניסה")); expectPage("access1");
-    await click(namedButton(nav("workspace-subnav"), "הגדרות")); expectPage("settings");
+  it("resumes an active camera test from a daily screen and omits it for a viewer", async () => {
+    controls.walk = { active: true, camera: "Main Gate" };
+    await mount();
+    await click(namedButton(renderer.root.findByProps({ className: "walk-test-notice" }), "חזרה לבדיקה"));
+    expectPage("setup"); expect(location.hash).toBe("/setup?camera=Main%20Gate");
+    expect(renderer.root.findAllByProps({ className: "walk-test-notice" })).toHaveLength(0);
+    controls.role = "viewer"; location.hash = "#/home"; await dispatch("hashchange"); expectPage("home");
+    expect(renderer.root.findAllByProps({ className: "walk-test-notice" })).toHaveLength(0);
   });
 
   it("recovers from a page failure by navigating to another screen", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     controls.crashHealth = true; location.hash = "#/health"; await mount();
     expect(renderer.root.findAllByProps({ className: "page-crash" })).toHaveLength(1);
-    await click(namedButton(nav("workspace-primary-nav"), "פעילות")); expectPage("home");
+    await click(namedButton(nav("workspace-primary-nav"), "בית")); expectPage("home");
     expect(renderer.root.findAllByProps({ className: "page-crash" })).toHaveLength(0);
   });
 });
@@ -213,6 +222,6 @@ describe("setup wizard entry", () => {
     expectPage("home");
     location.hash = "#/management";
     await dispatch("hashchange");
-    expect(text(renderer.root)).toContain("אשף הגדרה");
+    expect(text(renderer.root)).toContain("הגדרה ראשונית");
   });
 });

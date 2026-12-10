@@ -1,10 +1,15 @@
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
+import test_engine
 
 from app.camera_profiles import CameraProfiles
 from app.keep_open import KeepOpen
+from app.live_frames import LiveFrameReader
 from app.native_source import NativeSource
 from test_6100 import ONE, SHAPE, URL, watcher
 
@@ -68,12 +73,12 @@ def test_keep_open_skips_native_but_preserves_frigate_shadow_reader(tmp_path):
     assert "native" in NativeSource(Mock(), processor).wanted()
 
 def test_native_gpu_backoff_and_cpu_mode_honor_requested_decode(monkeypatch):
-    import time
     from app import live_frames, native_source
     software = Mock()
     monkeypatch.setattr(native_source, "VaapiCapture", software)
     monkeypatch.setattr(live_frames, "render_device", lambda: "/dev/dri/renderD128")
-    monkeypatch.setitem(live_frames._gpu, "retry_at", time.monotonic() + 30)
+    key = live_frames._gpu_source(URL, '/dev/dri/renderD128')
+    monkeypatch.setitem(live_frames._gpu_failures, key, (0, time.monotonic() + 30))
     generic = Mock()
     monkeypatch.setattr(live_frames.cv2, "VideoCapture", generic)
     for gpu, width in ((False, 0), (True, 1280)):
@@ -90,9 +95,122 @@ def test_watcher_rate_follows_live_decoder():
     assert w.rate() == 8
 
 
+def _set_watcher_frame(reader, *, generation, sequence):
+    with reader.lock:
+        reader.state = 'streaming'
+        reader.generation = generation
+        reader.decoded = {'generation': generation, 'sequence': sequence, 'arrived': time.monotonic(),
+                          'pts_ms': 100 * sequence, '_structured': True,
+                          'image': np.full((108, 192, 3), sequence, dtype=np.uint8)}
+
+
+def test_native_reads_the_latest_frame_after_real_inference_wait(monkeypatch):
+    w, source = watcher()
+    source.clock, source.wall = time.monotonic, time.time
+    engine = test_engine.EngineTests().make_engine()
+    source.processor = SimpleNamespace(engine=engine)
+    w.reader = LiveFrameReader(URL)
+    _set_watcher_frame(w.reader, generation=1, sequence=1)
+    seen = []
+    dispatched = threading.Event()
+
+    def detect(image):
+        seen.append(int(image[0, 0, 0]))
+        return []
+
+    monkeypatch.setattr(engine, '_detect_faces', detect)
+    monkeypatch.setattr(w, 'frame', lambda *args: dispatched.set())
+    worker = threading.Thread(target=w.run, daemon=True)
+    try:
+        with engine.model_work():
+            worker.start()
+            with engine._lock._condition:
+                assert engine._lock._condition.wait_for(lambda: engine._lock._live_waiters == 1, timeout=2)
+            _set_watcher_frame(w.reader, generation=2, sequence=2)
+        assert dispatched.wait(2)
+    finally:
+        w.stop_event.set()
+        worker.join(2)
+    assert seen == [2]
+
+
+@pytest.mark.parametrize('invalidated', ['generation', 'age', 'backend'])
+def test_native_does_not_dispatch_invalidated_detection(monkeypatch, invalidated):
+    w, source = watcher()
+    now = [100.0]
+    monkeypatch.setattr(time, 'monotonic', lambda: now[0])
+    source.clock, source.wall = time.monotonic, time.time
+    engine = test_engine.EngineTests().make_engine()
+    source.processor = SimpleNamespace(engine=engine)
+    w.reader = LiveFrameReader(URL)
+    w.streak = 1
+    w.last_frame = (1, 1)
+    _set_watcher_frame(w.reader, generation=1, sequence=2)
+    entered, resume, processed = threading.Event(), threading.Event(), threading.Event()
+
+    def detect(_):
+        entered.set()
+        assert resume.wait(2)
+        return [SimpleNamespace(bbox=np.array([90, 40, 145, 95]))]
+
+    def note_frame(original):
+        def done(*args):
+            try:
+                original(*args)
+            finally:
+                w.stop_event.set()
+                processed.set()
+        return done
+
+    monkeypatch.setattr(engine, '_detect_faces', detect)
+    monkeypatch.setattr(w, 'frame', note_frame(w.frame))
+    monkeypatch.setattr(w, 'no_frame', note_frame(w.no_frame))
+    worker = threading.Thread(target=w.run, daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(2)
+        if invalidated == 'generation':
+            _set_watcher_frame(w.reader, generation=2, sequence=3)
+        elif invalidated == 'age':
+            now[0] += 1.01
+        else:
+            engine.backend_generation += 1
+        resume.set()
+        assert processed.wait(2)
+    finally:
+        resume.set()
+        w.stop_event.set()
+        worker.join(2)
+    assert source.sent == []
+
+
+def test_native_starts_a_new_streak_after_reconnect(monkeypatch):
+    w, source = watcher()
+    source.clock, source.wall = time.monotonic, time.time
+    engine = test_engine.EngineTests().make_engine()
+    source.processor = SimpleNamespace(engine=engine)
+    w.reader = LiveFrameReader(URL)
+    w.streak, w.last_frame = 1, (1, 1)
+    w.active = 'old-sighting'
+    _set_watcher_frame(w.reader, generation=2, sequence=2)
+    monkeypatch.setattr(engine, '_detect_faces', lambda _: [SimpleNamespace(bbox=np.array([90, 40, 145, 95]))])
+    real_frame = w.frame
+
+    def dispatch(*args):
+        real_frame(*args)
+        w.stop_event.set()
+
+    monkeypatch.setattr(w, 'frame', dispatch)
+    worker = threading.Thread(target=w.run, daemon=True)
+    worker.start()
+    worker.join(2)
+    w.stop_event.set()
+    assert not worker.is_alive()
+    assert [(s['kind'], s['reason']) for s in source.sent] == [('end', 'stream_generation_changed')]
+    assert w.streak == 1
+
+
 def test_removed_watcher_cannot_publish_detection_or_reacquire(tmp_path):
-    import threading
-    import numpy as np
     store = CameraProfiles(tmp_path / "profiles.json")
     store.add_direct_camera("door", URL)
     entered, resume = threading.Event(), threading.Event()
@@ -102,7 +220,7 @@ def test_removed_watcher_cannot_publish_detection_or_reacquire(tmp_path):
         return ONE
     reader = Mock()
     reader.frame_record.return_value = {"image": np.zeros(SHAPE, dtype=np.uint8),
-                                        "generation": 1, "sequence": 2, "arrived": 0.0}
+                                        "generation": 1, "sequence": 2, "arrived": time.monotonic()}
     pool = Mock()
     pool.acquire_observation.return_value = reader
     observations = Mock()
@@ -136,7 +254,6 @@ def test_stopped_source_rejects_late_refresh(tmp_path):
     assert source.report() == {}
 
 def test_removed_watcher_cannot_acquire_after_release(tmp_path):
-    import threading
     store = CameraProfiles(tmp_path / "profiles.json")
     store.add_direct_camera("door", URL)
     pool = Mock()

@@ -2,7 +2,9 @@ import sys
 import os
 from functools import partial
 from pathlib import Path
+import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -12,13 +14,14 @@ import numpy as np
 import cv2
 
 from app.engine import FaceEngine, InferenceLock
+from app.live_frames import LiveFrameReader
 
 
 class EngineTests(unittest.TestCase):
-    def make_engine(self, get=lambda image: []):
+    def make_engine(self, get=lambda image: [], model_file="/models/w600k_r50.onnx"):
         # Model loading is external (downloads ~300 MB); test our wrapper boundary.
         session = SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
-        model = SimpleNamespace(session=session, model_file="/models/w600k_r50.onnx")
+        model = SimpleNamespace(session=session, model_file=model_file)
         analysis = SimpleNamespace(
             prepare=lambda **kwargs: None, get=get,
             models={"recognition": model},
@@ -30,14 +33,18 @@ class EngineTests(unittest.TestCase):
             return FaceEngine(backend='cpu')
 
     def test_diagnostics_report_actual_session_provider_and_model(self):
-        engine = self.make_engine()
-        health = engine.health()
+        with tempfile.TemporaryDirectory() as directory:
+            model_file = Path(directory) / "w600k_r50.onnx"
+            model_file.write_bytes(b"abc")
+            health = self.make_engine(model_file=model_file).health()
         self.assertIn("model_pack", health)
         self.assertEqual(health["model_pack"], "buffalo_l")
         self.assertEqual(health["models"]["recognition"], {
             "file": "w600k_r50.onnx", "providers": ["CPUExecutionProvider"],
+            "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         })
         self.assertIn("onnxruntime", health["runtime"])
+        self.assertIn("openvino", health["runtime"])
         self.assertIsNone(health["inference"]["p95_ms"])
 
     def test_stream_duplicates_are_admitted_before_detection(self):
@@ -72,6 +79,35 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(accepted['processing_started_monotonic'], 10.0)
         self.assertIsNone(stale)
         self.assertEqual(engine.health()['stream_detection']['unavailable_frames'], 1)
+
+    def test_same_live_frame_reuses_only_unmodified_current_backend_detections(self):
+        from insightface.app.common import Face
+
+        engine = self.make_engine()
+        reader = LiveFrameReader('rtsp://fixture/door')
+        reader.state, reader.generation = 'streaming', 1
+        reader.decoded = {'sequence': 4, 'generation': 1, 'arrived': time.monotonic(),
+                          'image': np.zeros((2, 2, 3), np.uint8), '_structured': True}
+
+        def detect(_):
+            return [Face(bbox=np.array([3, 4, 5, 6]), kps=np.ones((5, 2)), det_score=.95)]
+
+        with patch.object(engine, '_detect_faces', side_effect=detect) as model:
+            _, found = engine.detect_frame_record(reader)
+            found[0].embedding = 'consumer evidence'
+            found[0].bbox[0] = 99
+            found[0].kps[0, 0] = 99
+            denied, faces = engine.detect_frame_record(reader, admit=lambda _: False)
+            self.assertEqual(denied['processing_rejected'], 'duplicate_frame')
+            self.assertEqual(faces, [])
+            _, reused = engine.detect_frame_record(reader)
+            self.assertEqual(reused[0].bbox.tolist(), [3, 4, 5, 6])
+            self.assertIsNone(reused[0].embedding)
+            self.assertEqual(reused[0].kps[0, 0], 1)
+            self.assertEqual(model.call_count, 1)
+            engine.backend_generation += 1
+            engine.detect_frame_record(reader)
+            self.assertEqual(model.call_count, 2)
 
     def test_stream_selects_latest_frame_only_after_model_wait(self):
         engine = self.make_engine()

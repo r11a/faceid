@@ -8,6 +8,7 @@ import numpy as np
 
 from .quality import FaceQuality, measure_face_quality
 from .media_errors import ClipNotReady
+from .subject_association import mutual_assignments
 
 
 @dataclass
@@ -38,31 +39,40 @@ class ClipAnalyzer:
         self.max_faces_per_frame = max(1, min(int(max_faces_per_frame), 12))
         self.frame_distributor = frame_distributor
 
-    def analyze(self, event_id: str, reference_embedding=None, *, min_face_px=None, roi=None) -> list[FaceSample]:
+    def analyze(self, event_id: str, reference_embedding=None, *, min_face_px=None, roi=None, subject_only=False) -> list[FaceSample]:
         effective_min_face_px = int(min_face_px or self.min_face_px)
         if self.frame_distributor is not None:
             return self._analyze_frames(
                 self.frame_distributor.frames(event_id, limit=self.max_frames),
-                reference_embedding, effective_min_face_px, roi,
+                reference_embedding, effective_min_face_px, roi, subject_only,
             )
         if self.media_store is not None:
             path = self.media_store.clip_path(event_id)
             if path is None:
                 raise ClipNotReady(f"Frigate clip {event_id} is not ready")
-            return self._analyze_file(str(path), reference_embedding, effective_min_face_px, roi)
+            return self._analyze_file(str(path), reference_embedding, effective_min_face_px, roi, subject_only)
         fd, path = tempfile.mkstemp(suffix=".mp4", prefix="faceid-analyze-")
         os.close(fd)
         try:
             if not self.frigate.download_clip(event_id, path):
                 raise ClipNotReady(f"Frigate clip {event_id} is not ready")
-            return self._analyze_file(path, reference_embedding, effective_min_face_px, roi)
+            return self._analyze_file(path, reference_embedding, effective_min_face_px, roi, subject_only)
         finally:
             try:
                 os.unlink(path)
             except OSError:
                 pass
 
-    def _analyze_file(self, path: str, reference_embedding=None, min_face_px=None, roi=None) -> list[FaceSample]:
+    def _frame_faces(self, frame, roi, reference, subject_only):
+        faces = self.engine.faces(frame)
+        if subject_only:
+            if reference is None:return []
+            col = mutual_assignments([reference], faces)[0]
+            if col is None:return []
+            faces = [faces[col]]
+        return self._within_roi(faces, frame, roi)
+
+    def _analyze_file(self, path: str, reference_embedding=None, min_face_px=None, roi=None, subject_only=False) -> list[FaceSample]:
         cap = cv2.VideoCapture(path)
         try:
             total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
@@ -78,7 +88,7 @@ class ClipAnalyzer:
                 if not ok or frame is None:
                     continue
                 measured = []
-                faces = self._within_roi(self.engine.faces(frame), frame, roi)
+                faces = self._frame_faces(frame, roi, reference_embedding, subject_only)
                 for face in faces:
                     quality = measure_face_quality(
                         frame, face, min_face_px=min_face_px or self.min_face_px,
@@ -136,11 +146,11 @@ class ClipAnalyzer:
         finally:
             cap.release()
 
-    def _analyze_frames(self, frames, reference_embedding=None, min_face_px=None, roi=None) -> list[FaceSample]:
+    def _analyze_frames(self, frames, reference_embedding=None, min_face_px=None, roi=None, subject_only=False) -> list[FaceSample]:
         tracks: list[dict] = []
         for frame_index, frame in frames:
             measured = []
-            faces = self._within_roi(self.engine.faces(frame), frame, roi)
+            faces = self._frame_faces(frame, roi, reference_embedding, subject_only)
             for face in faces:
                 quality = measure_face_quality(frame, face, min_face_px=min_face_px or self.min_face_px,
                                                min_quality=self.min_quality)

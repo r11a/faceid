@@ -75,6 +75,18 @@ test("invalidation during a slow request allows it to finish then refreshes once
   expect(pending).toHaveLength(2);
   loader.dispose(); pending[1]({ value: "last" });
 });
+test("a pending retry does not present stale successful data as current after an outage", async () => {
+  const error = new Error('offline');
+  let state = { data: { results: ['earlier success'] }, loading: false, error };
+  let resolve;
+  const loader = createResourceLoader('setup/walk-test', update => { state = typeof update === 'function' ? update(state) : update; },
+    () => new Promise(done => { resolve = done; }));
+  const pending = loader.load();
+  expect(state.error).toBe(error);
+  resolve({ results: [] }); await pending;
+  expect(state.error).toBe(null);
+  expect(state.data.results).toEqual([]);
+});
 
 test("a path or enabled change hides the previous person's data before effects run", () => {
   const state = { path: "faces/timeline?person=alice", enabled: true, data: { events: ["alice"] }, loading: false, error: null };

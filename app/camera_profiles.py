@@ -76,6 +76,17 @@ def _stored_seconds(value, default: float, minimum: float, maximum: float) -> fl
         return default
 
 
+def _stored_mode(stored):
+    return stored.get("mode", "intercom" if stored.get("role") == "intercom" else "standard")
+
+
+def _validate_role(role):
+    role = str(role)
+    if role not in ROLES:
+        raise ValueError("unknown camera role")
+    return role
+
+
 class CameraProfiles:
     def __init__(self, path: Path, default_min_face_px: int = 48):
         self.path = path
@@ -112,7 +123,7 @@ class CameraProfiles:
 
     def get(self, camera: str) -> dict:
         stored = self.all().get(camera) or {}
-        mode = stored.get("mode", "intercom" if stored.get("role") == "intercom" else "standard")
+        mode = _stored_mode(stored)
         recognition_mode = stored.get("recognition_mode", "event")
         if stored.get("observation_source", "snapshots") != "snapshots":
             recognition_mode = "event"
@@ -143,6 +154,30 @@ class CameraProfiles:
             "keep_open": stored.get(KEEP_KEY) is True,
             **native_settings(stored),
         }
+
+    def set_role(self, camera: str, role: str) -> dict:
+        camera = str(camera).strip()
+        if not camera:
+            raise ValueError("camera is required")
+        role = _validate_role(role)
+        with self._lock:
+            try:
+                profiles = self._read()
+            except UnicodeDecodeError as exc:
+                raise OSError("Cannot read existing camera profiles") from exc
+            if self._last_read_status['status'] not in ('ok', 'missing'):
+                raise OSError("Cannot read existing camera profiles")
+            stored = profiles.setdefault(camera, {})
+            if not isinstance(stored, dict):
+                raise ValueError("invalid camera profile")
+            mode = _stored_mode(stored)
+            stored["role"] = role
+            if _stored_mode(stored) != mode:
+                # A legacy profile can derive its mode and protection settings
+                # from the old role. Keep that effective mode on a role-only save.
+                stored["mode"] = mode
+            self._write(profiles)
+            return self.get(camera)
 
     def update(
         self, camera: str, *, min_face_px: int, role: str,
@@ -178,9 +213,7 @@ class CameraProfiles:
         min_face_px = int(min_face_px)
         if not 24 <= min_face_px <= 320:
             raise ValueError("min_face_px must be between 24 and 320")
-        role = str(role)
-        if role not in ROLES:
-            raise ValueError("unknown camera role")
+        role = _validate_role(role)
         mode = str(mode)
         if mode not in MODES:
             raise ValueError("unknown camera mode")

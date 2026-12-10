@@ -30,6 +30,7 @@ from .camera_profiles import CameraProfiles
 from .visits import VisitService
 from .liveness import LivenessDetector
 from .access_control import AccessControl
+from .registration_permissions import RegistrationPermissions
 from .guest_access import GuestAccess
 from .site_intelligence import SiteIntelligence
 from .migrations import run_migrations
@@ -226,15 +227,17 @@ def main():
         audit, processor.camera_profiles,
         gap_minutes=int(f.get("visit_gap_minutes", 15)),
     )
-    processor.access_control = AccessControl(
-        data_dir / "access_control.json",
-        enabled=bool(f.get("access_control_enabled", False)),
-    )
     processor.guest_access = GuestAccess(
         data_dir,
         threshold=float(f.get("guest_match_threshold", max(.62, processor.match_thr + .08))),
         margin=float(f.get("guest_match_margin", max(.12, processor.match_margin))),
     )
+    processor.access_control = AccessControl(
+        data_dir / "access_control.json",
+        enabled=bool(f.get("access_control_enabled", False)),
+        guests=processor.guest_access,
+    )
+    processor.registration_permissions = RegistrationPermissions(processor)
     processor.site_intelligence = SiteIntelligence(
         data_dir / "site_map.json", audit, processor.camera_profiles, processor.visits,
     )
@@ -285,7 +288,8 @@ def main():
         setup_wizard.effective_config(cfg, processor, engine, gallery), sort_keys=True, default=str))
     start_auto_backup(cfg["faceid"], data_dir)
     app = build_app(cfg, engine, gallery, processor, data_dir, BASE / "static")
-    uvicorn.run(app, host="0.0.0.0", port=int(cfg["faceid"].get("port", 8600)), log_level="warning")
+    uvicorn.run(app, host="0.0.0.0", port=int(cfg["faceid"].get("port", 8600)), log_level="warning",
+                proxy_headers=False)
 
 
 if __name__ == "__main__":

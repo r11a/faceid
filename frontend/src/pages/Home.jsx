@@ -1,34 +1,33 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Camera, ChevronLeft, ChevronRight, MapPin, Play, Search, SlidersHorizontal, UserPlus, UserRound, Users, X } from "lucide-react";
+import { Activity, ArrowLeft, Camera, ChevronLeft, ImageOff, List, Play, Search, SlidersHorizontal, UserPlus, UserRound, Users, X } from "lucide-react";
 import { api, assetUrl, query } from "../api.js";
 import { eventImageUrl, useImageRetry, useResource } from "../hooks.js";
-import { ActionGroup, FaceScore, Empty, ErrorState, Loading, Modal, dateTime, relativeTime } from "../ui.jsx";
+import { ActionsMenu, FaceScore, Empty, ErrorState, Loading, Modal, dateTime, decision, relativeTime } from "../ui.jsx";
 import { chronological, clipAfter, eventTime, identityForEvent, latestPeople } from "../home.js";
 import { PersonEditor } from "./Daily.jsx";
 import { FaceExplorer } from "./Faces.jsx";
 import { EventVideo } from "../EventVideo.jsx";
+import { hasPermission } from "../permissions.js";
 
 function Photo({ src, name = "פנים", className = "", eager = false, event }) {
   const image = useImageRetry(src);
   return <span className={`home-photo ${className}`}>{src && !image.failed ? <img src={assetUrl(image.url)} alt={name} decoding="async" loading={eager ? "eager" : "lazy"} fetchPriority={eager ? "high" : "low"} onError={image.onError} /> : <UserRound />}<FaceScore event={event} /></span>;
 }
 
-function Rail({ label, children, resetKey, className = "" }) {
-  const ref = useRef(null);
-  const drag = useRef(null);
-  const suppressClick = useRef(false);
-  useEffect(() => { if (ref.current) ref.current.scrollLeft = 0; }, [resetKey]);
-  const move = direction => ref.current?.scrollBy({ left: direction * ref.current.clientWidth * .8, behavior: "smooth" });
-  return <div className={`home-rail-wrap ${className}`}>
-    <div className="home-rail-controls"><button className="icon-button" aria-label={`${label}: ימינה`} onClick={() => move(1)}><ChevronRight /></button><button className="icon-button" aria-label={`${label}: שמאלה`} onClick={() => move(-1)}><ChevronLeft /></button></div>
-    <div ref={ref} className="home-rail" role="region" aria-label={label} tabIndex={0}
-      onDragStart={event => event.preventDefault()}
-      onPointerDown={event => { if (event.pointerType === "mouse" && event.button === 0) { drag.current = { x: event.clientX, left: ref.current.scrollLeft }; suppressClick.current = false; } }}
-      onPointerMove={event => { if (!drag.current || !(event.buttons & 1)) return; const dx = event.clientX - drag.current.x; if (Math.abs(dx) > 6) { suppressClick.current = true; ref.current.scrollLeft = drag.current.left - dx; } }}
-      onPointerUp={() => { drag.current = null; }} onPointerLeave={() => { drag.current = null; }}
-      onClickCapture={event => { if (suppressClick.current) { event.preventDefault(); event.stopPropagation(); suppressClick.current = false; } }}>
-      {children}
-    </div>
+function EventRow({ event, people, selected, onSelect }) {
+  const person = identityForEvent(event, people);
+  const name = person?.name || (event.ground_truth !== "__unknown__" && (event.ground_truth || (event.status === "recognized" && event.person))) || "לא מזוהה";
+  return <button className={`desk-event-row ${person?.watchlist === "black" ? "blacklist-outline" : ""}`} aria-pressed={selected} onClick={() => onSelect(event)}>
+    <Photo src={eventImageUrl(event)} name="" /><span><strong>{name}</strong><small>{event.camera || "מצלמה לא ידועה"}</small><time>{dateTime(eventTime(event))}</time></span>
+  </button>;
+}
+
+function EvidencePhoto({ event, play }) {
+  const image = useImageRetry(eventImageUrl(event));
+  return <div className="desk-stage">
+    {image.url && !image.failed ? <img src={assetUrl(image.url)} alt={`תמונת האירוע · ${event.camera || "מצלמה"}`} onError={image.onError} /> :
+      <div className="desk-missing"><ImageOff /><span>תמונת האירוע אינה זמינה</span></div>}
+    <button className="desk-play" aria-label="נגן את קליפ האירוע" onClick={play}><Play /></button>
   </div>;
 }
 
@@ -85,7 +84,9 @@ function HistoryPages({ page, count, total, onChange }) {
   return <div className="home-history-pagination"><button className="text-button" disabled={(page + 1) * 60 >= total} onClick={() => onChange(page + 1)}>אירועים קודמים</button><span>{count ? `${page * 60 + 1}–${page * 60 + count} / ${total}` : "0"}</span><button className="text-button" disabled={!page} onClick={() => onChange(page - 1)}>אירועים חדשים יותר</button></div>;
 }
 
-export function DashboardPage({ navigate }) {
+export function DashboardPage({ navigate, health, session }) {
+  const canPeople = hasPermission(session, 'users');
+  const canReview = hasPermission(session, 'unknowns');
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [filters, setFilters] = useState({ q: "", person: "", status: "", watchlist: "", camera: "" });
   const [search, setSearch] = useState("");
@@ -103,12 +104,16 @@ export function DashboardPage({ navigate }) {
   const [editor, setEditor] = useState(false);
   const [picker, setPicker] = useState(false);
   const [details, setDetails] = useState(false);
-  const [playbackEvent, setPlaybackEvent] = useState(null);
+  const [focusId, setFocusId] = useState(null);
+  const [playingId, setPlayingId] = useState(null);
+  const [queueTab, setQueueTab] = useState("events");
+  const [mobilePane, setMobilePane] = useState("evidence");
   const [candidates, setCandidates] = useState(null);
   const [resolving, setResolving] = useState(false);
   const [selectionError, setSelectionError] = useState(null);
   const request = useRef(null);
-  const appearances = useAppearances(selection, page, retry);
+  const appearances = useAppearances(canPeople ? selection : null, page, retry);
+  useEffect(() => { if (!canPeople) { request.current?.abort(); setSelection(null); setDetails(false); setEditor(false); setPicker(false); setTimelineSource(null); } }, [canPeople]);
   useEffect(() => () => request.current?.abort(), []);
   const select = value => {
     request.current?.abort(); setResolving(false); setSelectionError(null); setCandidates(null);
@@ -117,41 +122,47 @@ export function DashboardPage({ navigate }) {
   const changeFilter = (key, value) => { setFilters(current => ({ ...current, [key]: value })); setEventPage(0); select(null); };
   const filtersActive = Object.values(filters).some(Boolean);
   const people = latestPeople(dashboardData?.people || []);
-  const selectPerson = person => { select({ name: person.name, photo: person.photo, person, source: { person: person.slug } }); setDetails(true); };
-  const selectEvent = async event => {
+  const selectPerson = person => { if (!canPeople) return; setQueueTab("events"); setMobilePane("evidence"); select({ name: person.name, photo: person.photo, person, source: { person: person.slug } }); setDetails(true); };
+  const inspectAppearances = async event => {
+    if (!canPeople) return;
+    const show = value => { select(value); setPlayingId(null); setDetails(true); };
+    if (selection) { setPlayingId(null); setDetails(true); return; }
     const person = identityForEvent(event, people);
-    if (person) { select({ name: person.name, photo: person.photo, person, source: { person: person.slug } }); return; }
+    if (person) { show({ name: person.name, photo: person.photo, person, source: { person: person.slug } }); return; }
     const choice = { name: "לא מזוהה", photo: eventImageUrl(event), source: { event_id: event.event_id } };
-    if (event.sample_id) { select({ ...choice, source: { sample_id: event.sample_id } }); return; }
-    request.current?.abort(); const controller = new AbortController(); request.current = controller;
+    if (event.sample_id) { show({ ...choice, source: { sample_id: event.sample_id } }); return; }
+    request.current?.abort();
+    const controller = new AbortController(); request.current = controller;
     setResolving(true); setSelectionError(null);
     try {
       const data = await api(`faces/event/${encodeURIComponent(event.event_id)}`, { signal: controller.signal });
       if (controller.signal.aborted) return;
       if (data.samples.length > 1) { setCandidates(data.samples); return; }
-      select(data.samples.length ? { ...choice, source: { sample_id: data.samples[0].sample_id } } : choice);
+      show(data.samples.length ? { ...choice, source: { sample_id: data.samples[0].sample_id } } : choice);
     } catch (error) { if (!controller.signal.aborted) setSelectionError(error); }
     finally { if (!controller.signal.aborted) setResolving(false); }
   };
+  function focusEvent(event) {
+    request.current?.abort(); setResolving(false); setSelectionError(null); setCandidates(null);
+    setFocusId(event.event_id); setPlayingId(null); setMobilePane("evidence");
+  }
   const rows = chronological(selection ? appearances.data?.events || [] : dashboard.data?.recent || []);
   const currentSource = JSON.stringify(selection?.source);
   const loading = selection && appearances.loading;
   const error = selection ? appearances.error : null;
-  const showDetails = () => setDetails(true);
-  const openEvent = event => { setPlaybackEvent(event); if (!selection) selectEvent(event); };
+  const summary = dashboardData?.summary;
+  const selected = rows.find(event => event.event_id === focusId) || rows.at(-1);
+  const identity = selected && identityForEvent(selected, people);
+  const evidenceName = selection?.name || identity?.name || (selected?.ground_truth !== "__unknown__" && (selected?.ground_truth || (selected?.status === "recognized" && selected.person))) || "לא מזוהה";
+  const listPending = Boolean(loading || dashboard.loading);
+  const context = health?.error ? "מצב החיבורים אינו זמין" : health?.data?.mqtt?.connected === false ? "אין חיבור ל־MQTT" : null;
   if (dashboard.loading && !dashboardData) return <Loading />;
   if (dashboard.error) return <ErrorState error={dashboard.error} retry={dashboard.reload} />;
-  return <div className="home-workspace">
-    <header className="home-heading"><div className="home-title-group"><h1>מבט כללי</h1></div><div className="home-heading-actions"><ActionGroup><button className="button secondary" onClick={() => setPicker(true)}><Search />פנים לא מזוהות</button><button className="button primary" onClick={() => setEditor(true)}><UserPlus />הוסף אדם</button></ActionGroup></div></header>
-    <section className="home-section home-locations" aria-labelledby="home-people-title"><div className="home-section-heading"><div className="home-section-label"><h2 id="home-people-title">מיקומים אחרונים</h2></div><button className="text-button" onClick={() => navigate("people")}>כל האנשים <ArrowLeft /></button></div>
-      {people.length ? <Rail label="אנשים"><>{people.map(person => <button className={`home-person-card ${person.watchlist === "black" ? "blacklist-outline" : ""} ${selection?.person?.slug === person.slug ? "selected" : ""}`} key={person.slug} onClick={() => selectPerson(person)} aria-pressed={selection?.person?.slug === person.slug}>
-        <Photo src={person.photo} name={person.name} /><div className="home-person-info"><b>{person.name}</b><span><MapPin />{person.last_camera || "טרם נראה"}</span><time title={dateTime(person.last_seen)}>{relativeTime(person.last_seen)}</time></div>
-      </button>)}</></Rail> : <Empty icon={Users} title="הוסף אדם כדי להתחיל" />}
-    </section>
-    <section className="home-section" aria-labelledby="home-events-title">
-      <div className="home-section-heading"><div className="home-section-label"><h2 id="home-events-title">{selection ? `ההופעות של ${selection.name}` : "אירועים אחרונים"}</h2>{selection && !selection.person && <span className="home-muted">התאמות דומות · זהות לא מאומתת</span>}</div>
-        <div className="home-section-actions"><button className={`icon-button ${filtersActive ? "active" : ""}`} aria-label="סינון אירועים" aria-expanded={filtersOpen} aria-controls="home-event-filters" onClick={() => setFiltersOpen(value => !value)}><SlidersHorizontal /></button>{selection ? <><button className="text-button" onClick={showDetails}><Play />פרטים ורצף</button><button className="button secondary home-selection-chip" onClick={() => select(null)}><Photo src={selection.photo} name={selection.name} /><span>{selection.name}</span><X /><span className="home-clear-label">כולם</span></button></> : <button className="text-button" onClick={() => navigate("events")}>כל האירועים <ArrowLeft /></button>}</div>
-      </div>
+  return <div className="recognition-desk" data-mobile-pane={mobilePane}>
+    <aside className="desk-queue" aria-label="תור הפעילות">
+      <div className="desk-queue-heading"><h1>מבט כללי</h1><button className="icon-button" aria-label="סינון אירועים" aria-expanded={filtersOpen} aria-controls="home-event-filters" onClick={() => { setQueueTab("events"); setFiltersOpen(value => !value); }}><SlidersHorizontal /></button></div>
+      <nav className="desk-tabs" aria-label="תוכן התור"><button aria-pressed={queueTab === "events" || !canPeople} onClick={() => setQueueTab("events")}>אירועים</button>{canPeople && <button aria-pressed={queueTab === "people"} onClick={() => setQueueTab("people")}>אנשים</button>}</nav>
+      {queueTab === "events" || !canPeople ? <>
       {filtersOpen && <div id="home-event-filters" className="home-event-filters">
         <label>שם<input type="search" value={filters.q} placeholder="חיפוש שם" onChange={e => changeFilter("q", e.target.value)} /></label>
         <label>אנשים<select value={filters.person} onChange={e => changeFilter("person", e.target.value)}><option value="">כולם</option>{people.map(person => <option key={person.slug} value={person.name}>{person.name}</option>)}</select></label>
@@ -160,29 +171,48 @@ export function DashboardPage({ navigate }) {
         <label>מצלמה<select value={filters.camera} onChange={e => changeFilter("camera", e.target.value)}><option value="">כל המצלמות</option>{(dashboardData?.cameras || []).map(camera => <option key={camera} value={camera}>{camera}</option>)}</select></label>
         {filtersActive && <button className="icon-button" aria-label="נקה סינון" onClick={() => { setFilters({ q: "", person: "", status: "", watchlist: "", camera: "" }); setSearch(""); setEventPage(0); }}><X /></button>}
       </div>}
-      {resolving && <Loading text="מאתר פנים…" />}
-      {selectionError && <ErrorState error={selectionError} />}
-      {(loading || dashboard.loading) ? <Loading /> : error ? <ErrorState error={error} retry={() => setRetry(v => v + 1)} /> : rows.length ? <div className="home-event-grid" role="region" aria-label="אירועים">
-        {[...rows].reverse().map((event, index) => { const person = identityForEvent(event, people); return <button className={`home-event-card ${person?.watchlist === "black" ? "blacklist-outline" : ""}`} key={event.event_id} onClick={() => openEvent(event)}>
-          <Photo src={eventImageUrl(event)} name={selection?.name || person?.name || "לא מזוהה"} event={event} eager={index < 3} />
-          <span className="home-event-play" aria-hidden="true"><Play /></span>
-          <div className="home-event-copy"><b>{selection?.name || person?.name || "לא מזוהה"}</b><span><Camera />{event.camera || "—"}</span><time>{dateTime(eventTime(event))}</time></div>
-        </button>; })}
-      </div> : <Empty icon={Camera} title={selection ? "לא נמצאו הופעות" : "אין אירועים עדיין"} />}
-      {!selection && (dashboard.data?.recent_total || 0) > 60 && <HistoryPages page={eventPage} count={rows.length} total={dashboard.data.recent_total} onChange={setEventPage} />}
-      {selection && !loading && !error && <HistoryPages page={page} count={rows.length} total={appearances.data?.total || 0} onChange={setPage} />}
+        {selection && <button className="desk-clear" onClick={() => { select(null); setFocusId(null); }}><X />{selection.name} · הצג את כולם</button>}
+        <div className="desk-queue-list" role="region" aria-label="אירועים">
+          {listPending ? <Loading /> : error ? <ErrorState error={error} retry={appearances.reload} /> : rows.length ? [...rows].reverse().map(event => <EventRow key={event.event_id} event={event} people={people} selected={event.event_id === selected?.event_id} onSelect={focusEvent} />) : <p className="desk-list-empty">{filtersActive || selection ? "לא נמצאו אירועים מתאימים" : "אין אירועים עדיין"}</p>}
+        </div>
+        {(selection ? appearances.data?.total : dashboard.data?.recent_total) > 60 && <HistoryPages page={selection ? page : eventPage} count={rows.length} total={selection ? appearances.data.total : dashboard.data.recent_total} onChange={selection ? setPage : setEventPage} />}
+        <button className="desk-queue-link" onClick={() => navigate("events")}><Activity />כל האירועים <ChevronLeft /></button>
+      </> : <>
+        <div className="desk-queue-list" aria-label="מיקומים אחרונים">{people.map(person =>
+          <button className={`desk-person-row ${person.watchlist === "black" ? "blacklist-outline" : ""}`} key={person.slug} onClick={() => selectPerson(person)}>
+            <Photo src={person.photo} name="" /><span><strong>{person.name}</strong><small>{person.last_camera || "טרם נראה"}</small><time>{relativeTime(person.last_seen)}</time></span>
+          </button>)}{!people.length && <p className="desk-list-empty">עדיין אין אנשים בגלריה</p>}</div>
+        <button className="desk-queue-link" onClick={() => navigate("people")}><Users />כל האנשים <ChevronLeft /></button>
+      </>}
+    </aside>
+    <section className="desk-evidence" aria-label="פרטי האירוע הנבחר">
+      <header className="desk-evidence-header">
+        <button className="desk-queue-toggle button secondary" onClick={() => setMobilePane("queue")}><List />תור פעילות</button>
+        <div className="desk-evidence-title">{selected ? <><Camera /><h2>{selected.camera || "מצלמה לא ידועה"}</h2><span>{evidenceName}</span></> : <h2>תמונת האירוע</h2>}</div>
+        {canPeople && <ActionsMenu label="פעולות במבט הכללי"><button onClick={() => setEditor(true)}><UserPlus />הוסף אדם</button>{canReview && <button onClick={() => setPicker(true)}><Search />פנים לא מזוהות</button>}</ActionsMenu>}
+      </header>
+      {context && <div className="home-attention" role="status"><span>{context}</span>{hasPermission(session, 'health-center') && <button className="text-button" onClick={() => navigate("health")}>בדיקת חיבורים <ArrowLeft /></button>}</div>}
+      {listPending ? <Loading /> : error ? <ErrorState error={error} retry={appearances.reload} /> : selected ? <>
+        <div className="desk-media">{playingId === selected.event_id ? <EventVideo eventId={selected.event_id} /> : <EvidencePhoto event={selected} play={() => { setFocusId(selected.event_id); setPlayingId(selected.event_id); }} />}</div>
+        <div className="desk-evidence-tools"><div className="desk-tabs" role="group" aria-label="תצוגת האירוע"><button aria-pressed={playingId !== selected.event_id} onClick={() => setPlayingId(null)}>תמונה</button><button aria-pressed={playingId === selected.event_id} onClick={() => { setFocusId(selected.event_id); setPlayingId(selected.event_id); }}>קליפ</button></div>
+          <button className="button primary" onClick={() => navigate(`events?event=${encodeURIComponent(selected.event_id)}`)}>{canPeople ? 'בדיקת האירוע' : 'פרטי האירוע'} <ArrowLeft /></button></div>
+        <div className="desk-evidence-facts"><div><h3>{evidenceName}</h3><small>{selection && !selection.person ? "התאמה דומה · זהות לא מאומתת" : decision[selected.status]?.[0] || "החלטה לא זמינה"} · {dateTime(eventTime(selected))}</small></div>
+          {canPeople && <div className="desk-related"><button className="button secondary" onClick={() => { request.current?.abort(); setResolving(false); setCandidates(null); setSelectionError(null); setTimelineSource(selected.sample_id ? { sample_id: selected.sample_id } : { event_id: selected.event_id }); }}><Search />מצא דומה בציר זמן</button>
+          <button className="button secondary" disabled={resolving} onClick={() => { setFocusId(selected.event_id); inspectAppearances(selected); }}>פרטים ורצף הופעות</button></div>}
+        </div>
+        {resolving && <p role="status">מאתר פנים…</p>}{selectionError && <ErrorState error={selectionError} retry={() => inspectAppearances(selected)} />}
+        {candidates && <section><h3>אילו פנים לחפש?</h3><div className="face-candidates">{candidates.map((sample, index) => <button key={sample.sample_id} onClick={() => { select({ name: "לא מזוהה", photo: sample.image, source: { sample_id: sample.sample_id } }); setDetails(true); }}><Photo src={sample.image} /><span>פנים {index + 1}</span></button>)}</div></section>}
+      </> : <Empty icon={Camera} title={filtersActive || selection ? "לא נמצאו אירועים מתאימים" : "אין אירועים להצגה"} text="כאן תופיע תמונת האירוע מהמצלמה." action={hasPermission(session, 'intercom') && <button className="button secondary" onClick={() => navigate("live")}><Camera />מצלמות</button>} />}
+      <dl className="desk-summary" aria-label="סיכום פעילות"><div><dt>אירועים היום</dt><dd>{summary?.events_24h ?? "—"}</dd></div><div><dt>זיהויים היום</dt><dd>{summary?.recognized_24h ?? "—"}</dd></div>{canReview && <div><dt><button onClick={() => navigate("review")}>תמונות לבדיקה</button></dt><dd>{health?.error ? "—" : health?.data?.queue ?? "—"}</dd></div>}</dl>
+      {rows.length > 1 && <section className="desk-recent-mobile"><header><h3>אירועים נוספים</h3><button className="text-button" onClick={() => { setQueueTab("events"); setMobilePane("queue"); }}>כל האירועים <ArrowLeft /></button></header>
+        {[...rows].reverse().filter(event => event.event_id !== selected?.event_id).slice(0,3).map(event => <EventRow key={event.event_id} event={event} people={people} selected={false} onSelect={focusEvent} />)}
+      </section>}
     </section>
-    {timelineSource && <Modal title="פנים דומות בציר זמן" onClose={() => setTimelineSource(null)} wide><FaceExplorer source={timelineSource} initialView="timeline" compact /></Modal>}
-    {editor && <PersonEditor person={{ name: "", files: [] }} onClose={() => setEditor(false)} onSaved={() => { setEditor(false); dashboard.reload(); }} />}
-    {picker && <UnknownPicker onClose={() => setPicker(false)} onSelect={value => { select(value); setPicker(false); setDetails(true); }} />}
-    {playbackEvent && <Modal title="וידאו האירוע" subtitle={`${playbackEvent.camera || "מצלמה לא ידועה"} · ${dateTime(eventTime(playbackEvent))}`} onClose={() => { request.current?.abort(); setResolving(false); setPlaybackEvent(null); }} wide>
-      <EventVideo eventId={playbackEvent.event_id} className={identityForEvent(playbackEvent, people)?.watchlist === "black" ? "blacklist-outline" : ""} />
-      <button className="button secondary" onClick={() => { setTimelineSource(playbackEvent.sample_id ? { sample_id: playbackEvent.sample_id } : { event_id: playbackEvent.event_id }); setPlaybackEvent(null); }}><Search />מצא דומה בציר זמן</button>
-      {resolving && <p role="status">מאתר פנים…</p>}
-      {selection && !resolving && !candidates && <button className="button secondary" onClick={() => { setPlaybackEvent(null); setDetails(true); }}>פרטים ורצף הופעות</button>}
-    </Modal>}
-    {candidates && <Modal title="בחר פנים" onClose={() => { request.current?.abort(); setCandidates(null); setResolving(false); }}><div className="face-candidates">{candidates.map((sample, index) => <button key={sample.sample_id} onClick={() => { select({ name: "לא מזוהה", photo: sample.image, source: { sample_id: sample.sample_id } }); setPlaybackEvent(null); setDetails(true); }}><Photo src={sample.image} /><span>פנים {index + 1}</span></button>)}</div></Modal>}
-    {details && selection && <Modal title={selection.name} onClose={() => setDetails(false)} wide>
+    <button className="desk-return-evidence button secondary" onClick={() => setMobilePane("evidence")}>חזרה לתמונת האירוע <ArrowLeft /></button>
+    {canPeople && timelineSource && <Modal title="פנים דומות בציר זמן" onClose={() => setTimelineSource(null)} wide><FaceExplorer source={timelineSource} session={session} initialView="timeline" compact /></Modal>}
+    {canPeople && editor && <PersonEditor person={{ name: "", files: [] }} onClose={() => setEditor(false)} onSaved={() => { setEditor(false); dashboard.reload(); }} />}
+    {canReview && picker && <UnknownPicker onClose={() => setPicker(false)} onSelect={value => { select(value); setPicker(false); setDetails(true); }} />}
+    {canPeople && details && selection && <Modal title={selection.name} onClose={() => setDetails(false)} wide>
       {loading ? <Loading /> : error ? <ErrorState error={error} retry={() => setRetry(v => v + 1)} /> : <>{rows.length ? <ClipSequence key={`${currentSource}-${page}`} events={rows} people={people} selection={selection} total={appearances.data?.total || 0} onFindSimilar={event => { setDetails(false); setTimelineSource(event.sample_id ? { sample_id: event.sample_id } : { event_id: event.event_id }); }} /> : <Empty icon={Camera} title="אין אירועים להצגה" />}{(appearances.data?.total || 0) > 60 && <HistoryPages page={page} count={rows.length} total={appearances.data.total} onChange={setPage} />}</>}
       <div className="home-detail-actions"><button className="button secondary" onClick={() => setDetails(false)}>חזרה לאירועים</button><button className="text-button" onClick={() => { location.hash = `/faces?${query(selection.source)}`; }}>חיפוש מורחב <ArrowLeft /></button></div>
     </Modal>}

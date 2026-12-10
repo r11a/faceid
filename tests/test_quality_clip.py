@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 
 try:
     import cv2
@@ -49,3 +50,14 @@ class QualityAndTrackingTests(unittest.TestCase):
         analyzer = ClipAnalyzer(object(), object(), media_store=MissingMedia())
         with self.assertRaises(ClipNotReady):
             analyzer.analyze("not-finalised")
+
+    def test_attributed_clip_rejects_bystander_and_ambiguous_frame(self):
+        anchor = np.array([1., 0.], dtype=np.float32)
+        face = lambda vector: SimpleNamespace(bbox=np.array([5, 5, 85, 85]), det_score=.99,
+                                               normed_embedding=np.array(vector, dtype=np.float32))
+        frames = [(n, np.full((100, 100, 3), n, np.uint8)) for n in range(3)]
+        found = [[face([0., 1.])], [face([1., 0.]), face([.99, .1])], [face([1., 0.])]]
+        analyzer = ClipAnalyzer(SimpleNamespace(faces=lambda img: found[img[0, 0, 0]]), None,
+            min_quality=0, frame_distributor=SimpleNamespace(frames=lambda *args, **kwargs: frames))
+        samples = analyzer.analyze('event', anchor, subject_only=True)
+        self.assertEqual([s.frame_index for s in samples], [2])

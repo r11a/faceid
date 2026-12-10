@@ -241,6 +241,7 @@ class ContinuousRecognition:
                    "states": {}, "fingerprint": None, "visible": []}
             self.cameras[camera] = run
         started = time.perf_counter()
+        sample_at = now
         source = "main_stream" if expected.get("high_resolution") else "detect_stream"
         with self.lock:
             self.status[camera] = {**self.status.get(camera, {}), "state": "fetching", "source": source,
@@ -300,7 +301,7 @@ class ContinuousRecognition:
                 usable_faces += 1
                 state = run["states"].get(eid)
                 if state is None:
-                    state = p._new_event_state(eid, camera, start_time=now,
+                    state = p._new_event_state(eid, camera, start_time=sample_at,
                         continuous_sighting=True, clip_analyzed=True, consensus_started=now)
                     state["liveness_history"] = deque(maxlen=32)
                     run["states"][eid] = state
@@ -319,6 +320,7 @@ class ContinuousRecognition:
                 state["attempts"] += 1
                 state["decision"].policy = p.policy
                 state["context_frame"] = img
+                state["walk_sample_at"] = sample_at
                 state["access1_evidence_ts"] = None
                 state["recognition_guard"] = lambda: self.current(camera, expected)
                 state["configuration_guard"] = lambda: self.configuration_current(camera, expected)

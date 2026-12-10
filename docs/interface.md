@@ -1,52 +1,67 @@
-# FaceID HOMEii workspace (6.5.0)
+# FaceID HOMEii workspace (7.0.0)
 
-The interface follows the user's HOMEii Analytics reference: charcoal/graphite,
-restrained orange, compact Hebrew typography and subtle borders. Existing React
-components, state and APIs are extended; no identity/access subsystem is replaced.
-Heebo fonts are bundled locally under SIL OFL (static/licenses/OFL-Heebo.txt).
+The interface follows the user's actual HOMEii Analytics workspace: one compact
+operator bar, a contextual workspace selector and a full-height evidence/queue
+layout. Graphite surfaces, turquoise accents, locally bundled Heebo, thin borders
+and compact Hebrew RTL follow the same reference.
+Existing React components and APIs remain the foundation. Fonts use SIL OFL.
 
-## Shared visual contract
+## Everyday use
 
-`workspace.css` is imported last and owns shared typography, controls, panels,
-badges and responsive sizing across every route and dialog. Page styles own only
-their task layouts. The Analytics foundation is the reference: Heebo 400/500/600,
-19px page headings, 14px section headings, 13px controls, 500 emphasis, 60px
-horizontal header, HOMEii mark and consistent Lucide strokes. Top navigation uses plain outline icons; topic directories use colored circles in
-the Analytics navigation palette; status colors retain their semantic meaning.
-Mobile inputs use 16px text and 44px controls. Both themes use shared tokens.
+Four primary destinations: Home, Activity, People and Cameras. Home pairs a
+compact event queue with a large evidence viewer and inline playback. Activity groups the timeline,
+items requiring review and face search. People retains gallery and access data.
+Cameras offers the live preview and one Setup and check action per camera.
+Settings groups configuration and service tools. Hardware gauges and calibration
+remain available there, without floating diagnostic instrumentation during daily use.
+Existing hash URLs, search and keyboard navigation remain supported.
 
-## Task areas
+When role enforcement is enabled, navigation and available actions follow the
+verified Home Assistant account. Restricted viewers can inspect permitted events
+without being offered enrollment or administration controls. The server checks
+the same operations; hiding a button is not the authorization boundary.
 
-- Activity: overview, decisions awaiting review, events/investigation.
-- People: registered people, reference gallery and face search.
-- Cameras: cameras and entry/intercom inspection.
-- Management: health, Access1 connection, guests, automations, settings. Expert
-  tools are disclosed on demand; direct expert URLs still open correctly.
+## One camera journey
 
-The overview retains horizontal swipeable detection and last-location rails.
-Selecting a person filters their chronological appearances; detection clicks
-open video immediately. Detailed evidence and enrollment stay in existing flows.
-Assigned event history and operational reference photos are visibly separate.
-Blacklist outlines and security/liveness decisions retain their existing meaning.
+1. Purpose: load the current profile before presenting it. A role-only save uses
+   the existing admin-protected endpoint and preserves security/source settings.
+2. Image: wait for an actual loaded picture before accepting geometry. Probe
+   recommendations can be applied automatically; entering advanced configuration
+   disables that automatic write so explicit selections cannot be overwritten.
+3. Recognition check: show fresh results for this camera and this test session.
+   An empty run or unavailable results never becomes a successful test. Advanced
+   result details retain match score and liveness information.
 
-The management entry presents topic rows with colored circular icons and thin
-dividers, matching the supplied Analytics screenshot. Header secondary actions
-and person edit/favorite actions share an ellipsis menu with keyboard navigation,
-Escape and outside-click dismissal. One concise information line accompanies
-page headings. Evidence cards and wide video dialogs receive most of the space.
+The test inhibits new Access1 delivery for its camera. Concurrent active tests,
+stale stop requests and starting while a POST is already in progress are refused.
+A test is a recognition check; it is not proof that a physical door opened.
+The event view distinguishes controller acknowledgement from explicit matched
+physical-open confirmation. Automatic checks do not lower thresholds or enroll people.
 
-## Navigation and accessibility
+## Optional technical controls
 
-All previous hash URLs and query parameters remain valid. Ctrl/Cmd+K searches
-screens; title matches rank before descriptive matches. Enter selects the first
-result, Escape closes, Tab stays in the dialog and focus returns afterward.
-A skip link reaches main content. Expert collapse retains the active form rather
-than navigating away. Theme choices persist when storage is available, with a
-safe dark fallback otherwise. Narrow layouts retain full navigation and swipes.
+Connection/decoder settings, face-size measurement and single-image capture live
+under advanced details in the camera journey. Statistical gallery calibration,
+full captures, runtime health, resources, integration management and legacy routes
+remain reachable from settings. No separate daily laboratory navigation is needed.
 
-## Verification boundary
+## Registration through messages
 
-Use the local operational QA fixture with synthetic identities and media for
-browser checks. Verify desktop/mobile, dark/light, person/event selection,
-reference enrollment, video startup, keyboard search and advanced routing.
-Live deployments, pairing, cameras, models and permission rules are unchanged.
+Settings contains one registration page for Telegram and WhatsApp, authorized
+registrars, connection status and recent registrations. Credentials are masked;
+blank credential inputs preserve the current values. Both channels are disabled
+until explicitly configured by a verified Home Assistant administrator.
+
+The Hebrew conversation collects a person or guest's details and face photos,
+then shows a summary for explicit confirmation. FaceID account permissions and
+Access1 entry requests have separate outcomes. A pending request is never shown
+as an applied door permission. Creating a face identity does not create an HA
+login. The current Access1 connection has no user/grant write API; actual external
+permission provisioning remains dependent on that integration.
+
+## Verification
+
+Component tests cover navigation, settings retention, unavailable data and session
+ownership. Real Edge checks use synthetic API fixtures at 1360, 390 and 320px,
+including empty/error states, event dialogs and the complete camera journey.
+Fixtures test interface behavior; actual cameras, HA and Access1 need site acceptance.

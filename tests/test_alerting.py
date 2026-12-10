@@ -98,12 +98,17 @@ class AlertTests(unittest.TestCase):
         from app.access_control import AccessControl
         from app.webui import build_app
         path = self.root / 'access.json'
-        path.write_text(json.dumps({'assignments': {'viewer': 'viewer'}}), encoding='utf-8')
+        viewer, owner = 'b' * 32, 'a' * 32
+        path.write_text(json.dumps({'assignments': {viewer: 'viewer'}}), encoding='utf-8')
         self.processor.access_control = AccessControl(path, enabled=True)
-        client = TestClient(build_app({'faceid': {}, 'frigate': {'url': ''}}, SimpleNamespace(), self.gallery, self.processor, self.root, self.root))
+        self.processor.access_control.accounts.get = Mock(return_value={
+            viewer:{'name':'Viewer','is_admin':False},owner:{'name':'Owner','is_admin':True}})
+        client = TestClient(build_app({'faceid': {}, 'frigate': {'url': ''}}, SimpleNamespace(), self.gallery, self.processor, self.root, self.root),
+                            client=('172.30.32.2', 50000),
+                            headers={'X-Remote-User-Id':owner, 'X-Ingress-Path':'/api/hassio_ingress/session'})
         endpoint = f'/api/persons/{self.slug}/policy'
         self.assertEqual(client.patch(endpoint, json={'watchlist': 'invalid'}).status_code, 422)
-        self.assertEqual(client.patch(endpoint, json={'watchlist': 'black'}, headers={'x-remote-user-id': 'viewer'}).status_code, 403)
+        self.assertEqual(client.patch(endpoint, json={'watchlist': 'black'}, headers={'x-remote-user-id': viewer}).status_code, 403)
         self.assertEqual(client.patch(endpoint, json={'watchlist': 'white', 'notify_on_recognition': True}).status_code, 200)
         self.assertEqual(Gallery(self.root).alert_policy('Alice'), {'watchlist': 'white', 'notify_on_recognition': True})
         self.assertEqual(client.get('/api/users').json()['users'][0]['watchlist'], 'white')

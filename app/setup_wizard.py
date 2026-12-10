@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -19,6 +20,7 @@ import shutil
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -660,6 +662,10 @@ def camera_status(value: dict, camera: str) -> dict:
 
 # ---------- walk test ----------
 
+class WalkTestConflict(ValueError):
+    """The requested transition conflicts with the current walk test or delivery."""
+
+
 class WalkTest:
     """Setup walk test: shows recognition and liveness results; Access1 is never asked.
 
@@ -672,6 +678,7 @@ class WalkTest:
         self._clock = clock
         self._lock = threading.Lock()
         self._camera, self._started, self._until, self._results = None, 0.0, 0.0, []
+        self._posting = {}
 
     def start(self, camera: str, seconds: int = 120) -> dict:
         if not isinstance(camera, str) or not camera.strip():
@@ -680,45 +687,103 @@ class WalkTest:
             raise ValueError("seconds must be between 10 and 300")
         with self._lock:
             now = self._clock()
-            self._camera, self._started, self._until, self._results = camera, now, now + seconds, []
+            if now < self._until:
+                raise WalkTestConflict("A camera walk test is already running")
+            if self._posting.get(camera):
+                raise WalkTestConflict("An Access1 request is already in progress for this camera")
+            started = max(now, math.nextafter(self._started, math.inf))
+            self._camera, self._started, self._until, self._results = camera, started, now + seconds, []
+            status = self._status(now)
         log.info("setup walk test started on %s for %d s: Access1 requests are not sent", camera, seconds)
-        return self.status()
+        return status
 
-    def stop(self) -> dict:
+    def stop(self, camera=None, started_at=None) -> dict:
         with self._lock:
+            now = self._clock()
+            if now < self._until and (camera != self._camera or type(started_at) not in (float, int)
+                                      or started_at != self._started):
+                raise WalkTestConflict("Walk test session has changed; refresh its status")
             self._until = 0.0
-        return self.status()
+            return self._status(now)
 
     def active(self, camera) -> bool:
         with self._lock:
             return camera == self._camera and self._clock() < self._until
 
-    def intercept(self, event_id, st: dict, decision) -> bool:
-        """True when this recognition belongs to the walk test (no Access1 request)."""
-        camera = st.get("camera")
-        if not self.active(camera):
-            return False
-        liveness = st.get("liveness") or {}
-        started = st.get("start_time")
-        now = self._clock()
-        result = {"event_id": event_id, "person": getattr(decision, "person", None),
-                  "score": getattr(decision, "score", None), "margin": getattr(decision, "margin", None),
-                  "liveness_confirmed": bool(liveness.get("confirmed")),
-                  "liveness_score": liveness.get("score"), "live_frames": liveness.get("live_frames", 0),
-                  "recognized_after_seconds": round(now - started, 2)
-                  if isinstance(started, (int, float)) and 0 <= now - started < 3600 else None,
-                  "at": now}
+    @contextmanager
+    def delivery(self, camera):
+        """Reserve an actual POST, so a test cannot start between the check and dispatch."""
         with self._lock:
+            allowed = camera != self._camera or self._clock() >= self._until
+            if allowed:
+                self._posting[camera] = self._posting.get(camera, 0) + 1
+        try:
+            yield allowed
+        finally:
+            if allowed:
+                with self._lock:
+                    self._posting[camera] -= 1
+                    if not self._posting[camera]:
+                        del self._posting[camera]
+
+    def intercept(self, event_id, st: dict, decision, *, source=None) -> bool:
+        """Suppress every submission for the active camera, including historical jobs."""
+        observed_at = st.get("walk_sample_at")
+        if observed_at is None:
+            observed_at = st.get("access1_evidence_ts")
+        active = self.record_recognition(event_id, st, decision, source=source, observed_at=observed_at)
+        return active or bool(st.get("walk_test_only"))
+
+    def record_recognition(self, event_id, st, decision, *, source, observed_at=None):
+        """Return whether the camera is under test and record eligible live results once."""
+        camera = st.get("camera")
+        with self._lock:
+            now = self._clock()
+            if camera != self._camera or now >= self._until:
+                return False
+            st["walk_test_only"] = True
+            started = st.get("start_time")
+            if (source not in ("snapshot", "live_camera", "secure_live_snapshot", "bounded_local_stream",
+                               "stream_camera", "continuous_camera")
+                    or any(st.get(key) for key in ("ended", "end_time", "polled", "recovered"))
+                    or type(started) not in (int, float) or not self._started <= started <= now):
+                return True
+            if source != "snapshot" or observed_at is not None:
+                if (type(observed_at) not in (int, float) or not self._started <= observed_at <= now
+                        or now - observed_at >= 10):
+                    return True
+            liveness = st.get("liveness") or {}
+            if source == "bounded_local_stream":
+                liveness = st.get("stream_liveness") or {**liveness, "confirmed":False}
+            confirmed = bool(liveness.get("confirmed"))
+            state = liveness.get("state") or ("live" if confirmed else "unavailable")
+            history = st.get("liveness_history")
+            if not confirmed and history and history[-1].get("live") is not True:
+                state = history[-1].get("state") or state
+            result = {"event_id": event_id, "person": getattr(decision, "person", None),
+                      "score": getattr(decision, "score", None), "margin": getattr(decision, "margin", None),
+                      "liveness_state": state, "liveness_confirmed": confirmed,
+                      "liveness_score": liveness.get("score"), "live_frames": liveness.get("live_frames", 0),
+                      "recognized_after_seconds": round(now - started, 2), "at": now}
+            for index, previous in enumerate(self._results):
+                if previous["event_id"] == event_id:
+                    if confirmed and not previous["liveness_confirmed"] and previous["person"] == result["person"]:
+                        self._results[index] = {**previous, "liveness_state":state, "liveness_confirmed":True,
+                                                "liveness_score":result["liveness_score"],
+                                                "live_frames":result["live_frames"]}
+                    return True
             self._results = (self._results + [result])[-self.MAX_RESULTS:]
         log.info("setup walk test: %s recognized on %s; Access1 request not sent", result["person"], camera)
         return True
 
     def status(self) -> dict:
         with self._lock:
-            now = self._clock()
-            return {"camera": self._camera, "active": now < self._until,
-                    "remaining_seconds": max(0, round(self._until - now)),
-                    "started_at": self._started or None, "results": list(self._results)}
+            return self._status(self._clock())
+
+    def _status(self, now):
+        return {"camera": self._camera, "active": now < self._until,
+                "remaining_seconds": max(0, round(self._until - now)),
+                "started_at": self._started or None, "results": list(self._results)}
 
 
 # ---------- apply ----------

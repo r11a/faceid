@@ -20,6 +20,20 @@ beforeEach(() => {
 afterEach(async () => { if (renderer) await act(() => renderer.unmount()); renderer = null; });
 async function open() { await act(async () => { renderer = create(<FaceExplorer source={{ person: "alice" }} />); }); }
 
+it('keeps operator face search and enrollment while withholding all administrator history scans', async () => {
+  useResource.mockImplementation(path => ({data:path==='faces/index' ? {running:false,events_total:100,events_indexed:1,events_missing:99,remote_available:true} : {users:[]},reload:vi.fn()}));
+  const session={data:{role:'operator',enforced:true,tabs:['users','activity']}};
+  const enroll=vi.fn();
+  await act(async () => {renderer=create(<FaceExplorer source={{sample_id:'s1'}} session={session} onEnroll={enroll} />);});
+  const content=JSON.stringify(renderer.toJSON());
+  expect(content).toContain('החיפוש בהיסטוריה חלקי');
+  for(const label of ['השלם חיפוש בהיסטוריה','סרוק תמונות היסטוריות זמינות','סרוק מחדש גם תמונות ללא פנים']) expect(content).not.toContain(label);
+  expect(renderer.root.findByProps({'aria-label':'תצוגת ציר זמן'})).toBeTruthy();
+  await act(() => renderer.root.findAllByType('button').find(button=>button.children.includes('הוסף לגלריה')).props.onClick());
+  expect(enroll).toHaveBeenCalledOnce();
+  expect(api.mock.calls.every(([,options])=>options?.method !== 'POST')).toBe(true);
+});
+
 it("versions native result evidence while retaining its supplied face crop", async () => {
   api.mockResolvedValue({ total: 1, cameras: ["Door"], events: [{ event_id: "faceid-door-1", updated_ts: 100, camera: "Door", image: "api/faces/sample/s1/image" }] });
   await open();

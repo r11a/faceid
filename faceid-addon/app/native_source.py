@@ -20,6 +20,7 @@ import logging
 import re
 import threading
 import time
+from contextlib import nullcontext
 
 from . import event_sources, live_frames
 from .camera_profiles import MAX_NATIVE_CAMERAS, TRIGGER_FPS
@@ -80,6 +81,7 @@ class Watcher:
         self.last_face = 0.0
         self.last_update = 0.0
         self.last_frame = None      # (generation, sequence)
+        self.last_backend_generation = None
         self.last_frame_at = None
         self.started_at = None
         self.state = 'connecting'
@@ -109,9 +111,9 @@ class Watcher:
         return {'box': [max(0.0, x1 - dx), max(0.0, y1 - dy), min(float(width), x2 + dx), min(float(height), y2 + dy)],
                 'frame_time': frame_time, 'space': 'stream'}
 
-    def frame(self, faces, shape, now, frame_time, image=None):
+    def frame(self, faces, shape, now, frame_time, image=None, arrived=None):
         """One distinct frame's detections (`image`: the frame, for the wake-up picture)."""
-        self.last_frame_at = now
+        self.last_frame_at = now if arrived is None else arrived
         door = self._door_faces(faces, shape)
         if len(faces) > 1:
             self.state, self.streak = 'two_faces', 0
@@ -165,8 +167,62 @@ class Watcher:
 
     # ---- loop ----
 
+    def _detect(self, engine):
+        backend_generation = None
+
+        def admit(record):
+            nonlocal backend_generation
+            backend_generation = getattr(engine, 'backend_generation', 0)
+            return (not self.stop_event.is_set()
+                    and (record['generation'], record['sequence']) != self.last_frame)
+
+        queued = time.perf_counter()
+        live_work = getattr(engine, 'live_work', None)
+        with resource_camera_tag(self.camera), live_work() if live_work else nullcontext():
+            detect_record = getattr(engine, 'detect_frame_record', None)
+            if detect_record is not None:
+                record, faces = detect_record(self.reader, admit=admit)
+            else:
+                record = self.reader.frame_record()
+                faces = []
+                if record is not None and admit(record):
+                    faces = engine.detect_faces(record['image'])
+                else:
+                    record = None
+        if record is not None and record.get('processing_rejected'):
+            record = None
+        if record is not None:
+            self.detect_ms = round((time.perf_counter() - queued) * 1000, 1)
+        return record, faces, backend_generation
+
+    def _dispatch_detection(self, record, faces, backend_generation, engine, now):
+        generation = getattr(self.reader, 'generation', record['generation'] if record else None)
+        current_backend = getattr(engine, 'backend_generation', 0)
+        if self.last_frame is not None and self.last_frame[0] != generation:
+            reason = 'stream_generation_changed'
+        elif self.last_backend_generation is not None and self.last_backend_generation != current_backend:
+            reason = 'backend_changed'
+        else:
+            reason = None
+        if reason is not None:
+            self.end(reason, now)
+            self.state, self.streak, self.last_frame = 'connecting', 0, None
+            self.last_frame_at, self.started_at = None, now
+            self.last_backend_generation = None
+
+        current_record = getattr(self.reader, 'record_is_current', None)
+        if (record is None or record['generation'] != generation or backend_generation != current_backend
+                or not 0 <= now - record['arrived'] <= STALE_SECONDS
+                or (current_record is not None and not current_record(record))):
+            self.no_frame(now)
+            return
+        self.last_frame = (record['generation'], record['sequence'])
+        self.last_backend_generation = current_backend
+        self.frame(faces, record['image'].shape, now, self.source.wall() - (now - record['arrived']),
+                   record['image'], record['arrived'])
+
     def run(self):
-        clock, wall = self.source.clock, self.source.wall
+        clock = self.source.clock
         self.started_at = clock()
         engine = self.source.processor.engine
         while not self.stop_event.is_set():
@@ -183,26 +239,13 @@ class Watcher:
                         continue
                 record = self.reader.frame_record()
                 key = (record['generation'], record['sequence']) if record else None
-                if record is None or key == self.last_frame:
-                    with self.dispatch_lock:
-                        if not self.stop_event.is_set():
-                            self.no_frame(clock())
-                else:
-                    self.last_frame = key
-                    work = getattr(engine, 'live_work', None)
-                    started = time.perf_counter()
-                    with resource_camera_tag(self.camera):   # Resources page: this camera's engine time
-                        if work is not None:
-                            with work():
-                                faces = engine.detect_faces(record['image'])
-                        else:
-                            faces = engine.detect_faces(record['image'])
-                    self.detect_ms = round((time.perf_counter() - started) * 1000, 1)
-                    now = clock()
-                    with self.dispatch_lock:
-                        if not self.stop_event.is_set():
-                            self.frame(faces, record['image'].shape, now, wall() - (now - record['arrived']),
-                                       record['image'])
+                # Only a readiness check; the scheduler selects the frame after waiting.
+                record, faces, backend_generation = None, (), None
+                if key is not None and key != self.last_frame:
+                    record, faces, backend_generation = self._detect(engine)
+                with self.dispatch_lock:
+                    if not self.stop_event.is_set():
+                        self._dispatch_detection(record, faces, backend_generation, engine, clock())
             except Exception:
                 log.exception('Native trigger on %s failed; retrying', self.camera)
                 self.state = 'error'

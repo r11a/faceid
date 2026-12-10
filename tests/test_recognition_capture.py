@@ -25,7 +25,9 @@ def processor_fixture():
                                read_status=lambda: {'status':'ok', 'fallback_used':False})
     engine = SimpleNamespace(health=lambda: {'backend':'cpu', 'providers':['CPUExecutionProvider'],
         'cpu_tuning':{'threads':4, 'allow_spinning':False, 'applied':True},
-        'runtime':{'insightface':'0.7.3'}, 'password':'DO_NOT_EXPORT',
+        'runtime':{'insightface':'0.7.3', 'openvino':'2025.4.1'}, 'password':'DO_NOT_EXPORT',
+        'models':{'recognition':{'sha256':'a'*64, 'path':'DO_NOT_EXPORT'},
+                  'detection':{'sha256':'DO_NOT_EXPORT'}, 'unrecognized':{'sha256':'b'*64}},
         'stream_detection':{'frame_requests':11, 'unavailable_frames':2, 'rejected_frames':3,
                             'compute':{'p50_ms':415.2}, 'url':'rtsp://DO_NOT_EXPORT'},
         'embedding':{'calls':9, 'compute':{'p50_ms':1200}, 'person':'DO_NOT_EXPORT'}})
@@ -83,6 +85,8 @@ class CaptureTests(unittest.TestCase):
         self.assertNotIn('DO_NOT_EXPORT', exported)
         self.assertNotIn('direct_rtsp_url', exported)
         self.assertEqual(result['before']['engine']['stream_detection']['frame_requests'], 11)
+        self.assertEqual(result['before']['engine']['runtime']['openvino'], '2025.4.1')
+        self.assertEqual(result['before']['engine']['models'], {'recognition': {'sha256': 'a'*64}})
         self.assertFalse(result['capture_starts_recognition'])
         self.assertTrue(result['normal_recognition_continues'])
         self.assertFalse(result['access1_disabled_by_build'])

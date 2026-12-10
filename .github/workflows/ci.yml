@@ -22,6 +22,31 @@ jobs:
           --entrypoint /opt/faceid/venv/bin/python
           faceid-ci:local /check_addon_image.py
 
+      - name: Restore pinned buffalo_l models
+        id: buffalo-l-models
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/faceid-models/models/buffalo_l
+          key: faceid-buffalo-l-v0.7-80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f
+
+      - name: Fetch and verify the official buffalo_l models
+        if: steps.buffalo-l-models.outputs.cache-hit != 'true'
+        run: |
+          archive="$RUNNER_TEMP/buffalo_l.zip"
+          curl --fail --location --retry 3 --output "$archive" \
+            https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip
+          python3 tests/check_real_models.py --model-root "$RUNNER_TEMP/faceid-models" --extract "$archive"
+
+      - name: Compare genuine SCRFD and ArcFace on packaged ORT and OpenVINO CPU
+        run: >-
+          docker run --rm --pull=never --network none --read-only
+          --tmpfs /tmp:rw,noexec,nosuid,size=128m
+          -e PYTHONDONTWRITEBYTECODE=1
+          -v "$PWD/tests/check_real_models.py:/check_real_models.py:ro"
+          -v "$RUNNER_TEMP/faceid-models:/acceptance-models:ro"
+          --entrypoint /opt/faceid/venv/bin/python
+          faceid-ci:local /check_real_models.py --model-root /acceptance-models
+
   smoke:
     runs-on: ubuntu-latest
     steps:

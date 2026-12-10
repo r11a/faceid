@@ -15,6 +15,7 @@ from app.mqtt_listener import EventProcessor
 from app.liveness import LivenessDetector
 from app.access1 import Access1Integration
 from app.live_frames import LiveFrameReader, LiveFramePool
+from app.frigate_api import FrigateAPI
 from test_access1 import Audit, Gallery
 
 
@@ -518,6 +519,442 @@ class StreamTests(unittest.TestCase):
     def test_legacy_default(self):
         self.assertEqual(self.profiles.get('old')['observation_source'],'snapshots')
         self.assertFalse(self.profiles.get('old')['trust_local_video_network'])
+
+    def test_model_error_retries_identical_anchor_within_original_window(self):
+        original = self.engine.detect_faces
+        def detect(image):
+            if image[0, 0, 0] == 0 and self.frigate.association_frame.call_count == 1:
+                raise RuntimeError("model busy")
+            return original(image)
+        self.engine.detect_faces = detect
+        session = self.trigger()
+        deadline = session['deadline']
+        self.frame(1)
+        self.assertIs(self.m.sessions.get('event-1'), session)
+        self.assertTrue(any(item.get('reason') == 'anchor_processing_failed' for item in session['timeline']))
+        session['anchor_retry_at'] = 0
+        for n in (2, 3, 4, 5): self.frame(n)
+        self.assertEqual(session['deadline'], deadline)
+        self.assertEqual(self.integration._queue.qsize(), 1)
+
+    def test_reader_capacity_retries_without_new_event_or_extended_deadline(self):
+        acquire = self.frigate.live_frames.acquire_observation
+        acquire.side_effect = [None, self.reader]
+        session = self.trigger()
+        self.assertIsNotNone(session)
+        deadline = session['deadline']
+        session['reader_retry_at'] = 0
+        for n in (1, 2, 3): self.frame(n)
+        self.assertEqual(acquire.call_count, 2)
+        self.assertEqual(session['deadline'], deadline)
+        self.assertEqual(self.integration._queue.qsize(), 1)
+
+    def test_three_live_unmatched_samples_survive_as_unknown_review(self):
+        self.gallery.match_candidates.return_value = []
+        self.gallery.save_unknown = Mock(return_value='review')
+        self.p.clip_analysis = self.p.hires_enroll = False
+        session = self.trigger()
+        for n in (1, 2, 3): self.frame(n)
+        self.assertEqual(session['st']['stream_samples'], 0)
+        self.trigger(kind='end')
+        self.p._finalize_events(now=time.time()+10)
+        self.gallery.save_unknown.assert_called_once()
+        crop, _, metadata = self.gallery.save_unknown.call_args.args
+        self.assertTrue(crop.size)
+        self.assertEqual(metadata['decision'], 'unknown')
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_camera_identity_published_once_while_access_waits_for_its_own_proof(self):
+        session = self.trigger()
+        self.frame(1); self.frame(2)
+        self.assertEqual(session['st']['best_person'], 'Alice')
+        self.assertTrue(self.integration._queue.empty())
+        self.frame(3)
+        self.assertEqual(self.integration._queue.qsize(), 1)
+        self.p._publish_recognition.assert_called_once()
+
+    def test_unbound_camera_face_has_its_own_id_and_no_access(self):
+        session = self.trigger()
+        for n in (1, 2, 3, 4):
+            self.frame(n, [self.face(n, other=True)])
+        self.p._publish_recognition.assert_called_once()
+        eid, state, name, _ = self.p._publish_recognition.call_args.args
+        self.assertNotEqual(eid, session['eid'])
+        self.assertTrue(state['continuous_sighting'])
+        self.assertEqual(name, 'Alice')
+        self.assertIsNone(session['st']['best_person'])
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_fresh_update_can_reobserve_without_reusing_expired_samples(self):
+        first = self.trigger()
+        self.frame(1)
+        first['deadline'] = time.monotonic()-1
+        self.m.tick()
+        self.assertIsNone(self.trigger(kind='update', frame_time=time.time()-45))
+        second = self.trigger(kind='update', frame_time=time.time(), box=[0, 0, 80, 80])
+        self.assertIsNotNone(second)
+        self.assertNotEqual(first['token'], second['token'])
+        self.frame(2); self.frame(3)
+        self.assertTrue(self.integration._queue.empty())
+        self.frame(4)
+        self.assertEqual(self.integration._queue.qsize(), 1)
+        self.m.finish(second, 'observation_expired')
+        self.assertIsNone(self.trigger(kind='update', frame_time=time.time(), box=[0, 0, 80, 80]))
+
+    def test_archival_event_crop_and_matching_clip_recognize_without_access(self):
+        session = self.trigger()
+        self.trigger(kind='end')
+        self.frigate.event = Mock(return_value={'id':session['eid'],'camera':'front','label':'person','end_time':time.time(),
+                                                'data':{'type':'object','box':[.1,.2,.5,.7]}})
+        self.frigate.archived_person_crop = Mock(return_value=np.zeros((100,100,3), np.uint8))
+        tracked = self.face(2)
+        self.p.clip_analyzer.analyze = Mock(return_value=[SimpleNamespace(
+            face=tracked, frame=np.ones((100,100,3), np.uint8), frame_index=1, quality=self.m._quality())])
+        self.p._finalize_events(now=time.time()+10)
+        self.assertFalse(self.p.clip_queue.empty())
+        self.p._work_once(self.p.clip_queue)
+        self.assertEqual(session['st']['best_person'], 'Alice')
+        self.assertTrue(self.p.clip_analyzer.analyze.call_args.kwargs['subject_only'])
+        self.frigate.archived_person_crop.assert_called_once_with(session['eid'], [.1,.2,.5,.7])
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_box_rejection_explains_effective_geometry(self):
+        self.p.box_association = True
+        self.frigate.detect_size = lambda _: (200, 100)
+        self.trigger(box=[0,0,100,100], frame_time=time.time())
+        with patch('app.stream_observation.capture_emit') as emit:
+            self.frame(1, [self.face(1, other=True)])
+        rows = [call.kwargs for call in emit.call_args_list if call.args[3] == 'association_box']
+        self.assertTrue(any(row.get('reason') == 'box_aspect_ratio_mismatch'
+                            and row.get('detect_width') == 200 and row.get('image_width') == 100 for row in rows))
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_false_positive_update_cancels_existing_access_evidence(self):
+        session = self.trigger()
+        self.frame(1); self.frame(2)
+        self.trigger(kind='update', false_positive=True)
+        self.frame(3)
+        self.assertNotIn(session['eid'], self.m.sessions)
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_fresh_frame_time_without_box_can_restart_observation(self):
+        first = self.trigger()
+        self.m.finish(first, 'observation_expired')
+        self.assertIsNotNone(self.trigger(kind='update', frame_time=time.time()))
+
+    def test_frigate_end_received_without_start_can_recover_archive_only(self):
+        self.trigger(kind='end', end_time=time.time())
+        st = self.p.events.get('event-1')
+        self.assertIsNotNone(st)
+        self.assertTrue(st['ended'])
+        self.assertTrue(st['stream_observation'])
+        self.assertFalse(st['clip_analyzed'])
+        self.frigate.live_frames.acquire_observation.assert_not_called()
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_mismatched_archive_metadata_never_reaches_gallery(self):
+        session = self.trigger()
+        self.trigger(kind='end')
+        self.frigate.event = Mock(return_value={'id': session['eid'], 'camera':'other', 'label':'person', 'end_time':time.time()})
+        self.frigate.snapshot = Mock()
+        self.p._process_clip(session['eid'])
+        self.gallery.match_candidates.assert_not_called()
+        self.frigate.snapshot.assert_not_called()
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_same_event_cannot_submit_another_identity_after_initial_recognition(self):
+        session = self.trigger()
+        self.frame(1); self.frame(2)
+        self.gallery.match_candidates.return_value = [('other','Other',.95)]
+        for n in (3,4,5):self.frame(n)
+        self.assertEqual(session['st']['best_person'], 'Alice')
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_advisory_camera_recognizes_a_small_face_without_access_or_pad(self):
+        self.p.liveness.analyze.return_value = {'state':'insufficient', 'live':None, 'face_px':48}
+        session = self.trigger()
+        for n in (1,2,3):self.frame(n, [self.face(n, bbox=[0,0,48,48])])
+        self.assertEqual(session['st']['best_person'], 'Alice')
+        self.assertEqual(session['st']['stream_samples'], 0)
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_unknown_review_uses_normal_gallery_when_access_liveness_is_absent(self):
+        self.p.liveness = None
+        self.gallery.match_candidates.return_value = []
+        session = self.trigger()
+        self.frame(1)
+        self.assertIsNotNone(session['st']['best_unknown'])
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_terminal_anchor_rejection_still_allows_only_local_recognition(self):
+        self.p.box_association = True
+        self.frigate.detect_size = lambda _: (100,100)
+        session = self.trigger(box=[0,0,100,100], frame_time=time.time())
+        with patch('app.stream_observation.fetch_anchor', return_value=(None, 'crop_not_active')):
+            for n in (1,2,3): self.frame(n)
+        self.assertIsNone(session['st']['best_person'])
+        self.p._publish_recognition.assert_called_once()
+        self.assertNotEqual(self.p._publish_recognition.call_args.args[0], session['eid'])
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_box_delivery_invalid_after_another_event_appears_even_if_it_ends(self):
+        self.p.box_association = True
+        self.frigate.detect_size = lambda _: (100,100)
+        self.trigger(box=[0,0,100,100], frame_time=time.time())
+        for n in (1,2,3):self.frame(n, [self.face(n, other=True)])
+        event = self.integration._queue.get_nowait()
+        self.trigger('another')
+        self.trigger('another', kind='end')
+        self.assertEqual(self.integration.present(event)['state'], 'blocked')
+        self.integration.transport.call.assert_not_called()
+
+    def test_guest_evaluation_only_after_three_distinct_attributed_samples(self):
+        self.p.guest_access = SimpleNamespace(threshold=.75, margin=.1,
+            candidates=lambda *args, **kwargs: [('guest:visit','Visitor',.99)],
+            evaluate=Mock(return_value={'authorized':False}))
+        self.gallery.match_candidates.return_value = []
+        self.trigger()
+        self.frame(1); self.frame(2)
+        self.p.guest_access.evaluate.assert_not_called()
+        self.frame(3)
+        self.p.guest_access.evaluate.assert_called_once()
+        self.assertFalse(self.p.guest_access.evaluate.call_args.kwargs['second_factor'])
+
+    def test_archive_restart_preserves_subject_only_job_and_event_end(self):
+        from app.audit import AuditStore
+        self.p.audit = AuditStore(self.root/'event-review.db')
+        self.trigger(); self.trigger(kind='end')
+        self.p._finalize_events(now=time.time()+10)
+        self.p.events.clear()
+        self.p._queued_jobs.clear()
+        self.p.clip_queue.get_nowait()
+        self.profiles.update('front', min_face_px=24, role='entry', observation_source='snapshots')
+        self.p._dispatch_pending_jobs()
+        st = self.p.events['event-1']
+        self.assertTrue(st.get('stream_observation'))
+        self.assertTrue(st['ended'])
+        self.frigate.event = Mock(return_value={'id':'event-1','label':'person','camera':'other','end_time':time.time()})
+        self.p.clip_analyzer.analyze = Mock()
+        self.p._work_once(self.p.clip_queue)
+        self.p.clip_analyzer.analyze.assert_not_called()
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_archival_metadata_outage_retries_before_no_face(self):
+        from app.media_errors import ClipNotReady
+        session = self.trigger()
+        self.trigger(kind='end')
+        self.frigate.event = Mock(return_value=None)
+        with self.assertRaises(ClipNotReady): self.p._process_clip(session['eid'])
+        self.assertFalse(session['st']['clip_analyzed'])
+
+    def test_archival_manual_false_positive_and_missing_box_cannot_label_an_event(self):
+        session = self.trigger()
+        self.trigger(kind='end')
+        base = {'id':session['eid'], 'camera':'front','label':'person','end_time':time.time()}
+        self.frigate.archived_person_crop = Mock()
+        self.frigate.snapshot = Mock()
+        for delta in ({'data':{'type':'api','box':[0,0,1,1]}}, {'data':{'type':'object'}},
+                      {'false_positive':True, 'data':{'type':'object','box':[0,0,1,1]}}):
+            self.frigate.event = Mock(return_value={**base, **delta})
+            self.p._process_clip(session['eid'])
+        self.frigate.archived_person_crop.assert_not_called()
+        self.frigate.snapshot.assert_not_called()
+        self.gallery.match_candidates.assert_not_called()
+
+    def test_canonical_end_recovers_expired_session_even_when_mqtt_offline(self):
+        first = self.trigger()
+        self.m.finish(first, 'observation_expired')
+        self.m.set_online(False)
+        ended = time.time()-1
+        self.p._polled_event({'id':'event-1','label':'person','camera':'front','end_time':ended})
+        self.assertEqual(first['st']['end_time'], ended)
+        self.assertFalse(first['st']['clip_analyzed'])
+        self.assertFalse(self.m.sessions)
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_empty_observed_frame_retires_the_local_encounter_after_absence(self):
+        self.trigger()
+        self.frame(1,[self.face(1,other=True)])
+        track, = self.m.camera_sightings['front']
+        self.m.trackers['front'].absence_seconds = 0
+        self.frame(2, [])
+        self.assertIn(track, self.p.events)
+        self.frame(3,[self.face(3,other=True)])
+        self.assertNotIn(track, self.m.camera_sightings['front'])
+
+    def test_required_inconclusive_pad_preserves_unknown_review_without_access(self):
+        self.profiles.update('front',min_face_px=24,role='entry',liveness_mode='required')
+        self.gallery.match_candidates.return_value = []
+        self.p.liveness.analyze.return_value = {'state':'insufficient','live':None,'score':None}
+        s = self.trigger()
+        for n in (1,2,3):self.frame(n)
+        self.assertEqual((s['st'].get('best_unknown') or {}).get('decision'), 'unknown')
+        self.assertFalse(s['st']['liveness']['confirmed'])
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_access_score_and_margin_come_only_from_distinct_qualified_samples(self):
+        self.trigger()
+        self.p.liveness.analyze.return_value = {'state':'insufficient','live':None,'score':None}
+        self.gallery.match_candidates.return_value = [('alice','Alice',.99),('x','X',.01)]
+        self.frame(1); self.frame(2)
+        self.p.liveness.analyze.return_value = {'state':'live','live':True,'score':.9}
+        self.gallery.match_candidates.return_value = [('alice','Alice',.62),('x','X',.44)]
+        for n in (3,4,5):self.frame(n)
+        event = self.integration._queue.get_nowait()
+        self.assertAlmostEqual(event['score'], .62)
+
+    def test_unbound_small_unknown_is_reviewable_in_required_mode(self):
+        self.profiles.update('front',min_face_px=24,role='entry',liveness_mode='required')
+        self.gallery.match_candidates.return_value = []
+        self.p.liveness.analyze.return_value = {'state':'insufficient','live':None,'score':None}
+        self.trigger()
+        self.frame(1, [self.face(1,other=True)])
+        state, = self.m.camera_sightings['front'].values()
+        self.assertEqual((state.get('best_unknown') or {}).get('decision'), 'unknown')
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_unbound_known_cannot_publish_when_required_pad_service_is_missing(self):
+        self.profiles.update('front',min_face_px=24,role='entry',liveness_mode='required')
+        self.p.liveness = None
+        self.trigger()
+        for n in (1,2,3):self.frame(n, [self.face(n,other=True)])
+        self.p._publish_recognition.assert_not_called()
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_clean_archive_crop_maps_relative_width_height_on_png_fallback(self):
+        from contextlib import nullcontext
+        import cv2
+        image = np.arange(80*100*3, dtype=np.uint8).reshape(80,100,3)
+        encoded = cv2.imencode('.png', image)[1].tobytes()
+        request = Mock(side_effect=[nullcontext(SimpleNamespace(status_code=404)),
+                                    nullcontext(SimpleNamespace(status_code=200, content=encoded))])
+        client = SimpleNamespace(request=request)
+        crop = FrigateAPI.archived_person_crop(client, 'person-id', [.25,.25,.5,.5])
+        np.testing.assert_array_equal(crop, image[20:60,25:75])
+        self.assertEqual([c.args[1].split('/')[-1] for c in request.call_args_list],
+                         ['snapshot-clean.webp','snapshot-clean.png'])
+        self.assertIsNone(FrigateAPI.archived_person_crop(client, 'person-id', [.6,.3,.6,.5]))
+
+    def test_missed_end_can_recover_archive_at_final_expiration(self):
+        s = self.trigger()
+        self.m.finish(s,'observation_expired')
+        self.p._finalize_events(now=time.time()+601)
+        self.assertEqual(self.p.clip_queue.get_nowait()['kind'], 'stream_archive')
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_first_fresh_update_after_deadline_can_restart_before_scheduler_tick(self):
+        first = self.trigger()
+        first['deadline'] = time.monotonic()-1
+        second = self.trigger(kind='update',frame_time=time.time()-.1)
+        self.assertIsNotNone(second)
+        self.assertNotEqual(first['token'], second['token'])
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_stream_unknown_keeps_attributed_crop_through_review_enrollment(self):
+        self.p.hires_enroll = True
+        self.p.clip_analysis = False
+        self.gallery.match_candidates.return_value = []
+        self.gallery.save_unknown = Mock(return_value='review')
+        self.trigger(); self.frame(1); self.trigger(kind='end')
+        with patch('app.mqtt_listener.upgrade_face',return_value=None) as upgrade:
+            self.p._finalize_events(now=time.time()+10)
+        upgrade.assert_not_called()
+        self.gallery.save_unknown.assert_called_once()
+
+    def test_verified_live_reference_guides_clip_when_clean_copy_is_absent(self):
+        s = self.trigger()
+        self.frame(1)
+        self.trigger(kind='end')
+        self.frigate.event = Mock(return_value={'id':s['eid'],'camera':'front','label':'person','end_time':time.time(),
+                                                'data':{'type':'object','box':[.1,.2,.5,.7]}})
+        self.frigate.archived_person_crop = Mock(return_value=None)
+        sample = lambda n: SimpleNamespace(face=self.face(n), frame=np.full((100,100,3), n, np.uint8),
+                                            frame_index=n,quality=self.m._quality())
+        self.p.clip_analyzer.analyze = Mock(return_value=[sample(2), sample(3)])
+        self.p._process_clip(s['eid'])
+        self.assertEqual(s['st']['best_person'], 'Alice')
+        self.assertEqual(s['st']['final_decision'].confirmations, 2)
+        self.assertTrue(self.p.clip_analyzer.analyze.call_args.kwargs['subject_only'])
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_verified_event_end_during_anchor_refresh_revokes_lease(self):
+        s = self.trigger()
+        self.frame(1, [self.face(1, other=True)])
+        s['anchor_next_refresh'] = 0
+        with patch('app.stream_observation.fetch_anchor',return_value=(None,'event_ended')):
+            self.frame(2)
+        self.assertNotIn(s['eid'], self.m.sessions)
+        self.assertFalse(s['st']['clip_analyzed'])
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_walk_records_ordinary_identity_with_frame_arrival_before_access_proof(self):
+        self.p.setup_walk_test = Mock()
+        self.p.setup_walk_test.active.return_value = True
+        self.p.liveness.analyze.return_value = {'state':'insufficient','live':None,'score':None}
+        s = self.trigger()
+        self.frame(1); self.frame(2)
+        record = self.p.setup_walk_test.record_recognition
+        record.assert_called_once()
+        self.assertEqual(record.call_args.args[0], s['eid'])
+        self.assertEqual(record.call_args.kwargs['source'], 'bounded_local_stream')
+        self.assertAlmostEqual(record.call_args.kwargs['observed_at'],
+                               s['wall_started']+self.reader.record['arrived']-s['started'], places=4)
+        self.assertFalse(s['st']['liveness']['confirmed'])
+        self.assertTrue(self.integration._queue.empty())
+
+    @patch('app.stream_observation.time.time', return_value=1000.)
+    @patch('app.stream_observation.time.monotonic', return_value=100.)
+    def test_stopped_walk_encounter_remains_dry_after_rearm_but_next_event_can_submit(self, _monotonic, wall):
+        from app.setup_wizard import WalkTest
+        # Lifecycle assertions must not depend on independently quantized OS clocks.
+        walk = self.p.setup_walk_test = WalkTest(clock=wall)
+        run = walk.start('front')
+        self.integration.enqueue = Mock(wraps=self.integration.enqueue)
+        self.p.guest_access = SimpleNamespace(threshold=.75, margin=.1,
+            candidates=lambda *args, **kwargs: [('guest:visit','Visitor',.99)],
+            evaluate=Mock(return_value={'authorized':False}))
+        self.gallery.match_candidates.return_value = []
+        s = self.trigger()
+        self.frame(1); self.frame(2)
+        self.assertEqual(len(walk.status()['results']), 1)
+        walk.stop('front',run['started_at'])
+        self.m.finish(s, 'observation_expired')
+        self.trigger(kind='update',frame_time=time.time())
+        for n in (3,4,5):self.frame(n)
+        self.assertTrue(self.integration._queue.empty())
+        self.integration.enqueue.assert_not_called()
+        self.p.guest_access.evaluate.assert_not_called()
+        self.trigger(kind='end')
+        self.p.guest_access = None
+        self.gallery.match_candidates.return_value = [('alice','Alice',.93)]
+        self.trigger('new-encounter')
+        for n in (6,7,8):self.frame(n)
+        self.assertEqual(self.integration._queue.qsize(), 1)
+
+    def test_walk_result_clock_pair_excludes_session_initialization_delay(self):
+        from app.setup_wizard import WalkTest
+        clock = {'wall': 1000., 'mono': 100.}
+        walk = self.p.setup_walk_test = WalkTest(clock=lambda: clock['wall'])
+        original = self.p._new_event_state
+
+        def initialize(*args, **kwargs):
+            state = original(*args, **kwargs)
+            clock['wall'] += .2
+            clock['mono'] += .2
+            return state
+
+        with patch('app.stream_observation.time.time', side_effect=lambda: clock['wall']), \
+             patch('app.stream_observation.time.monotonic', side_effect=lambda: clock['mono']), \
+             patch.object(self.p, '_new_event_state', side_effect=initialize):
+            walk.start('front')
+            session = self.trigger()
+            self.frame(1)
+            clock['wall'] += .05
+            clock['mono'] += .05
+            self.frame(2)
+            self.assertEqual(len(walk.status()['results']), 1)
+            self.assertAlmostEqual(session['st']['walk_sample_at'], clock['wall'])
+            self.assertTrue(self.integration._queue.empty())
 
     def client(self):
         from fastapi.testclient import TestClient

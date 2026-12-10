@@ -47,7 +47,8 @@ score_rejected_count largest_face_px minimum_face_px minimum_quality image_width
 anchor_face_px anchor_sharpness anchor_frontal
 anchor_quality anchor_pitch anchor_rank anchor_refreshes bbox_x1 bbox_y1 bbox_x2 bbox_y2
 sharpness frontal pitch box_age_ms reopens connected_s generation_before generation_after
-retry_in_s lag_ms read_wait_ms instant_read_pct first_usable_ms'''.split())
+retry_in_s lag_ms read_wait_ms instant_read_pct first_usable_ms minimum_pad_face_px
+detect_width detect_height event_count box_max_age_ms box_x1 box_y1 box_x2 box_y2'''.split())
 # Stream reader diagnostics: per resource sample, and per reopen record.
 READER_SAMPLE = ('state', 'generation', 'reopens', 'lag_ms', 'drift_ms', 'read_wait_ms', 'instant_read_pct')
 REOPEN_FIELDS = ('reason', 'connected_s', 'generation_before', 'retry_in_s', 'lag_ms',
@@ -57,7 +58,7 @@ old_handled source_changed enabled fast_recognition high_resolution profile_fall
 requested_trust saved_trust persisted_trust direct_rtsp_configured source_matches_request
 trust_matches_request matched_one_to_one passed required execution_confirmed
 door_open_confirmed usable live confirmed duplicate event_active source_boundary
-old_event_before_capture anchor_strong'''.split())
+old_event_before_capture anchor_strong box_enabled'''.split())
 # High-rate stages fold into one record per reason with a repeat count.
 REPEATING = {'snapshot_skipped'}
 # Bounded per event and needed to reconstruct its timeline; evicted last.
@@ -75,7 +76,7 @@ liveness_state profile_read_status configuration_read_status trust_policy source
 outcome liveness_mode timing_stage context active_backend association_rule'''.split())
 PROFILE_KEYS = {'observation_source', 'trust_local_video_network', 'enabled', 'recognition_mode',
                 'fast_recognition', 'high_resolution', 'direct_rtsp_configured', 'liveness_mode',
-                'min_face_px', 'burst_frames', 'recognition_interval_seconds',
+                'min_face_px', 'night_min_face_px', 'burst_frames', 'recognition_interval_seconds',
                 'recognition_rearm_seconds', 'require_second_factor'}
 
 
@@ -143,8 +144,15 @@ def _engine_snapshot(engine):
     result['cpu_tuning'] = {key: tuning[key] for key in ('threads', 'allow_spinning', 'applied')
                             if type(tuning.get(key)) in (int, bool)}
     result['runtime'] = {key: value for key, value in (raw.get('runtime') or {}).items()
-                         if key in ('insightface', 'onnxruntime') and isinstance(value, str)
+                         if key in ('insightface', 'onnxruntime', 'openvino') and isinstance(value, str)
                          and re.fullmatch(r'[0-9][0-9A-Za-z.+\-]{0,48}', value)}
+    models = raw.get('models') or {}
+    result['models'] = {}
+    for task in ('detection', 'recognition'):
+        model = models.get(task)
+        digest = model.get('sha256') if isinstance(model, dict) else None
+        if isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest):
+            result['models'][task] = {'sha256': digest}
     for key in ('inference', 'embedding', 'stream_detection'):
         value = raw.get(key) or {}
         result[key] = _metric_dict(value)
@@ -244,6 +252,9 @@ class RecognitionCapture:
                 if type(value) is bool or _number(value) or _category(value) is not None:
                     safe[key] = value
             safe['camera'] = camera
+            from .liveness import MIN_PAD_FACE_PX
+            safe['minimum_pad_face_px'] = MIN_PAD_FACE_PX
+            safe['box_enabled'] = profile.get('event_source') == 'native' or bool(getattr(self.processor, 'box_association', False))
             result['profile'] = safe
             from .camera_profiles import profile_capture_fields
             result['profile_revision'] = profile_capture_fields(profile)['profile_revision']

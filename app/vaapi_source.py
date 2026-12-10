@@ -13,6 +13,7 @@ import queue
 import re
 import subprocess
 import threading
+import time
 
 import numpy as np
 
@@ -95,14 +96,25 @@ class VaapiCapture:
         self.frames = 0
         self.position_ms = float('nan')
         self._open = True
+        self._released = False
+        self._release_lock = threading.Lock()
         self._infos = queue.Queue(maxsize=32)
+        self._read_sizes = queue.Queue(maxsize=1)
+        self._raw_frames = queue.Queue(maxsize=1)
         self._thread = threading.Thread(target=self._parse_stderr, daemon=True,
                                         name='faceid-vaapi-info')
+        # One worker per subprocess keeps pipe reads interruptible even on
+        # platforms where select() does not support subprocess pipes.
+        self._raw_thread = threading.Thread(target=self._read_stdout, daemon=True,
+                                            name='faceid-vaapi-pixels')
         self._thread.start()
+        self._raw_thread.start()
 
     def _parse_stderr(self):
         try:
             for raw in iter(self.process.stderr.readline, b''):
+                if not self._open:
+                    break
                 info = parse_showinfo(raw.decode('utf-8', 'replace'))
                 if info is not None:
                     try:
@@ -130,24 +142,42 @@ class VaapiCapture:
             filled += count
         return buffer
 
+    def _read_stdout(self):
+        while self._open:
+            size = self._read_sizes.get()
+            if size is None or not self._open:
+                return
+            try:
+                data = self._read_exact(size)
+            except (OSError, ValueError):
+                data = None
+            try:
+                self._raw_frames.put_nowait(data)
+            except queue.Full:  # release() has already woken the reader.
+                return
+            if data is None:
+                return
+
     def read(self):
         if not self._open:
             return False, None
+        timeout = READ_TIMEOUT if self.frames else OPEN_TIMEOUT
+        deadline = time.monotonic() + timeout
         try:
-            info = self._infos.get(timeout=READ_TIMEOUT if self.frames else OPEN_TIMEOUT)
+            info = self._infos.get(timeout=timeout)
+            if info is None or not self._open:
+                self.release()
+                return False, None
+            position_ms, width, height = info
+            self._read_sizes.put_nowait(width * height * 3)
+            data = self._raw_frames.get(timeout=max(0, deadline - time.monotonic()))
         except queue.Empty:
-            info = None
             self.stalled = self.frames > 0
-        if info is None:
-            self._open = False
-            return False, None
-        position_ms, width, height = info
-        try:
-            data = self._read_exact(width * height * 3)
-        except (OSError, ValueError):
             data = None
-        if data is None:
-            self._open = False
+        except queue.Full:  # release() raced with submission of the read size.
+            data = None
+        if data is None or not self._open:
+            self.release()
             return False, None
         self.frames += 1
         self.position_ms = position_ms
@@ -157,17 +187,26 @@ class VaapiCapture:
         return self.position_ms if prop == POS_MSEC else 0.0
 
     def release(self):
-        self._open = False
-        try:
-            self.process.kill()
-        except OSError:
-            pass
-        for stream in (self.process.stdout, self.process.stderr):
+        with self._release_lock:
+            if self._released:
+                return
+            self._released = True
+            self._open = False
+            for pending in (self._infos, self._read_sizes, self._raw_frames):
+                try:
+                    pending.put_nowait(None)
+                except queue.Full:
+                    pass
             try:
-                stream.close()
-            except (OSError, AttributeError):
+                self.process.kill()
+            except OSError:
                 pass
-        try:
-            self.process.wait(timeout=2)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+            try:
+                self.process.wait(timeout=2)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            for stream in (self.process.stdout, self.process.stderr):
+                try:
+                    stream.close()
+                except (OSError, AttributeError):
+                    pass

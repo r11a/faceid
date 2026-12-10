@@ -74,6 +74,19 @@ class ContinuousRecognitionTests(unittest.TestCase):
         self.service._sync_live_cameras()
         self.frigate.sync_live_cameras.assert_called_with([])
 
+    def test_walk_records_continuous_encounter_without_access_queue(self):
+        self.p.setup_walk_test = Mock()
+        with patch('app.mqtt_listener.capture_emit') as capture:
+            self.frame([self.face(n=1)])
+            self.frame([self.face(n=2)])
+        completed = [entry for entry in capture.call_args_list if entry.args[3] == 'recognition_complete']
+        self.assertEqual([entry.kwargs['source_boundary'] for entry in completed], ['camera_recognition'])
+        recorded = self.p.setup_walk_test.record_recognition
+        recorded.assert_called_once()
+        self.assertEqual(recorded.call_args.kwargs['source'], 'continuous_camera')
+        self.assertGreaterEqual(recorded.call_args.kwargs['observed_at'], recorded.call_args.args[1]['start_time'])
+        self.p.setup_walk_test.intercept.assert_not_called()
+
     def test_continuous_sync_releases_reader_when_observation_source_changes(self):
         self.frigate.supports_live_frames = True
         self.set_mode('presence', high_resolution=True)

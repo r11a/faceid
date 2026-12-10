@@ -1,5 +1,5 @@
 """6.8.7: the Access1 attempt row commits without a disk flush; lock and commit are timed."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import sqlite3
 import tempfile
 import unittest
@@ -52,7 +52,7 @@ class AttemptCommitTests(unittest.TestCase):
         self.assertLess(sql.index('PRAGMA synchronous=NORMAL'), sql.index('BEGIN IMMEDIATE'))
         self.assertLess(sql.index('BEGIN IMMEDIATE'), insert)
         self.assertEqual(Recording.statements[insert][1], 1)  # NORMAL while inserting
-        with sqlite3.connect(self.audit.path) as con:
+        with closing(sqlite3.connect(self.audit.path)) as con:
             self.assertEqual(con.execute('SELECT COUNT(*) FROM access1_attempts').fetchone()[0], 1)
 
     def test_duplicate_is_still_refused_and_never_posted_twice(self):

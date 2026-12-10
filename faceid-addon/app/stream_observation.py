@@ -23,7 +23,7 @@ from . import event_sources
 from .decision import DecisionAccumulator
 from .face_tracks import FaceTracker
 from .quality import measure_face_quality
-from .subject_association import anchor_grade, single_anchor, usable_faces, mutual_assignments
+from .subject_association import anchor_grade, single_anchor, usable_faces, mutual_assignments, overlapping_indices
 from .recognition_capture import active as capture_active, emit as capture_emit, preview as capture_preview
 from .resources import camera_tag as resource_camera_tag
 
@@ -80,6 +80,7 @@ class StreamObservations:
         self.pending = set()
         self.next_start = {}
         self.trackers = {}
+        self.camera_sightings = {}
         self.previews = {}
         self.anchor_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='faceid-anchor')
         self.anchor_pending = {}
@@ -118,11 +119,16 @@ class StreamObservations:
                 _LOGGER.info('Stream observation event=%s stage=%s reason=%s elapsed_ms=%s',session['eid'],stage,reason or 'none',item['elapsed_ms'])
 
     def public(self, session):
+        st = session['st']
         return {'event_id':session['eid'], 'camera':session['camera'], 'source':session['profile']['observation_source'],
                 'trust_policy':'explicit_local_network', 'capture_freshness_proven':False,
                 'state':session['state'], 'reason':session['reason'], 'timeline':list(session['timeline']),
                 'active_backend':session.get('active_backend'), 'native_device':session.get('native_device'),
                 'samples':session['st'].get('stream_samples',0),
+                'identity_state': ('recognized' if st.get('best_person') else
+                                   (st.get('best_unknown') or {}).get('decision', 'pending')),
+                'identity_required_samples': self.processor.min_confirmations,
+                'access_submitted': bool(st.get('access_submitted')),
                 'reader':session['reader'].report() if hasattr(session.get('reader'),'report') else None,
                 'required_samples':session['st'].get('stream_required',3)}
 
@@ -143,14 +149,29 @@ class StreamObservations:
             if future is not None:future.cancel()
             self.note(session,'finished',reason)
             session['state']='finished'
-            session['st']['ended']=True
-            session['st']['end_time']=session['st'].get('end_time') or time.time()
+            st = session['st']
+            if reason in ('observation_expired', 'evidence_expired', 'transport_disconnected', 'frigate_offline',
+                          'inference_backend_changed') and not st.get('done'):
+                # A later source update must start a new lease with all-new proof.
+                if reason in ('observation_expired', 'evidence_expired'):
+                    expired_at = min(session['deadline'], st.get('stream_deadline', float('inf')))
+                    st['stream_rearm_after'] = min(time.time(), session['wall_started'] + (expired_at - session['started']))
+                else:
+                    st['stream_rearm_after'] = time.time()
+            else:
+                st['ended'] = True
+                st['end_time'] = st.get('end_time') or time.time()
+            if reason == 'event_ended' and session['source'] == event_sources.FRIGATE:
+                st['clip_analyzed'] = False
+            st['stream_proof'] = None
+            st.pop('recognition_guard', None)
             self.completed.append(self.public(session))
             self.sessions.pop(session['eid'],None)
             camera=session['camera']
             if not any(s['camera']==camera for s in self.sessions.values()):
                 self.media_for(camera).release(camera)
                 self.trackers.pop(camera,None)
+                self._retire_sightings(camera)
                 self.next_start.pop(camera,None)
                 self.last_images.pop(camera,None)
                 self.preview_frames.pop(camera,None)
@@ -172,26 +193,52 @@ class StreamObservations:
     def sighting(self, sight):
         """S3 entry point: one normalized trigger record from any event source."""
         camera,eid,kind=sight['camera'],sight['id'],sight['kind']
-        if not self.online and sight['source']!=event_sources.NATIVE:
+        if not self.online and sight['source']!=event_sources.NATIVE and not (kind=='end' and sight['ended']):
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='transport_disconnected');return
         if not isinstance(eid,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,200}',eid):
             capture_emit(self.processor,None,camera,'stream_route',result='skipped',reason='invalid_event_id');return
         with self.lock:session=self.sessions.get(eid)
         if session:
-            if camera!=session['camera']:
+            if camera!=session['camera'] or sight['source']!=session['source']:
                 capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='event_camera_changed');return
-            if kind=='end' or sight['ended']:self.finish(session,sight.get('reason') or 'event_ended')
+            if sight['retained']:
+                return
+            if sight['label'] != 'person' or sight['false_positive']:
+                self.finish(session, 'subject_withdrawn')
+                return
+            if kind=='end' or sight['ended']:
+                if sight.get('end_time'): session['st']['end_time'] = sight['end_time']
+                self.finish(session,sight.get('reason') or 'event_ended')
+            elif kind == 'update' and (reason := self.valid(session)) in ('observation_expired', 'evidence_expired'):
+                self.finish(session, reason)
+                # The same fresh source update can open a new lease below.
+                session = None
             else:
                 self._store_box(session, sight)
                 capture_emit(self.processor,eid,camera,'stream_route',result='existing',reason='session_already_active')
-            return
+            if session:return
         retained=sight['retained']
-        if retained or kind not in ('new','update') or sight['ended'] or sight['false_positive']:
+        old = self.processor.events.get(eid)
+        waiting = old and old.get('stream_rearm_after') and old['camera'] == camera and old.get('event_source') == sight['source']
+        if waiting and not retained and (kind == 'end' or sight['ended'] or sight['false_positive']):
+            with self.lock:
+                if self.processor.events.get(eid) is old:
+                    old.update(ended=True, end_time=sight.get('end_time') or time.time(), clip_analyzed=bool(
+                        sight['false_positive'] or sight['source'] != event_sources.FRIGATE))
+                    old.pop('stream_rearm_after', None)
+            return
+        observed = (sight.get('box') or {}).get('frame_time') or sight.get('frame_time')
+        rearm = (waiting and not old['ended'] and not old.get('access_submitted') and kind == 'update'
+                 and type(observed) in (float, int) and old['stream_rearm_after'] <= observed <= time.time()
+                 and time.time() - observed <= BOX_MAX_AGE)
+        archive_end = kind == 'end' and sight['source'] == event_sources.FRIGATE and not old
+        if retained or (not archive_end and (kind not in ('new','update') or sight['ended'])) or sight['false_positive']:
             reason=('retained_event' if retained else 'event_ended' if kind=='end' or sight['ended']
                     else 'false_positive' if sight['false_positive'] else 'unsupported_event_type')
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason=reason)
             return
-        if sight['label']!='person' or eid in self.seen or eid in self.processor._handled:
+        if sight['label']!='person' or (not rearm and (eid in self.seen or eid in self.processor._handled
+                or (self.processor.audit and self.processor.audit.was_finalized(eid) is True))):
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',
                          reason='not_person_event' if sight['label']!='person' else 'already_handled');return
         if not self.processor.camera_enabled(camera):
@@ -203,18 +250,32 @@ class StreamObservations:
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='other_event_source',
                          event_source=sight['source']);return
         with self.lock:
-            if eid in self.sessions or eid in self.seen:
+            if eid in self.sessions or (not rearm and eid in self.seen):
                 capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='already_handled');return
-            self.seen.append(eid)
-            self.processor._handled.append(eid)
-            start=time.monotonic()
+            if archive_end:
+                self.seen.append(eid)
+                self.processor._handled.append(eid)
+                self.processor.events[eid] = self.processor._new_event_state(
+                    eid, camera, start_time=sight['start_time'], end_time=sight.get('end_time') or time.time(),
+                    stream_observation=True, event_source=sight['source'], clip_analyzed=False)
+                return
+            # Pair these clocks before initialization. Sampling wall time after
+            # setup would add its duration again when projecting frame arrivals.
+            wall_started=time.time();start=time.monotonic()
             st=self.processor._new_event_state(eid,camera,start_time=sight['start_time'],
-                stream_observation=True, clip_analyzed=True, mqtt_received_monotonic=time.perf_counter())
+                stream_observation=True, clip_analyzed=True, event_source=sight['source'],
+                mqtt_received_monotonic=time.perf_counter())
+            if rearm:
+                if self.processor.events.get(eid) is not old or old['ended']:return
+                st['start_time'] = old['start_time']
+                for key in ('best_unknown','best_person','best_score','final_decision','recognition_occurrence',
+                            'notification_complete','announced','walk_test_only'):
+                    if key in old:st[key]=old[key]
             if sight['source']==event_sources.NATIVE:st['native_event']=True   # no Frigate event behind it
             st['stream_required']=max(3,self.processor.min_confirmations,
                                       getattr(getattr(self.processor,'liveness',None),'required_frames',3))
             session={'eid':eid,'camera':camera,'source':sight['source'],'profile':profile,'revision':revision,'started':start,
-                     'wall_started':time.time(),'deadline':start+30,'state':'observing','reason':'trigger_received',
+                     'wall_started':wall_started,'deadline':start+30,'state':'observing','reason':'trigger_received',
                      'timeline':deque(maxlen=128),'st':st,'reader':None,'generation':None,'sequence':None,
                      'anchor':None,'anchor_attempts':0,'track':None,'hashes':set(),'token':uuid4().hex}
             engine = self.processor.engine
@@ -224,11 +285,15 @@ class StreamObservations:
             self.note(session,'trigger_received')
             if sum(s['camera']==camera for s in self.sessions.values())>=4:
                 session['state']='finished';self.note(session,'finished','session_capacity');self.completed.append(self.public(session));return
+            if not rearm:
+                self.seen.append(eid)
+                self.processor._handled.append(eid)
             neighbours = [s for s in self.sessions.values() if s['camera'] == camera]
             session['early_allowed'] = not neighbours
             for neighbour in neighbours:
                 neighbour['early_allowed'] = False
                 neighbour.pop('early_candidate', None)
+                neighbour['box_epoch'] = neighbour.get('box_epoch', 0) + 1
             self._store_box(session, sight)
             self.sessions[eid]=session
             self.processor.events[eid]=st
@@ -236,9 +301,13 @@ class StreamObservations:
         if sight.get('image') is not None:self._save_picture(eid,sight['image'])
         if not profile.get('trust_local_video_network'):
             self.finish(session,'local_network_trust_required');return
+        self._acquire_reader(session, direct)
+
+    def _acquire_reader(self, session, direct):
+        camera = session['camera']
         media=self.media_for(camera)
         try:
-            if profile['observation_source']=='direct_rtsp':
+            if session['profile']['observation_source']=='direct_rtsp':
                 from .acquisition_diagnostics import validate_direct
                 url=validate_direct(direct)
             else:url=media.live_url(camera)
@@ -250,9 +319,13 @@ class StreamObservations:
                         media.release(camera)
                     return
                 session['reader']=reader
-                st['recognition_guard']=lambda:self.processing_valid(session)
+                if reader is not None:
+                    session['st']['recognition_guard']=lambda:self.processing_valid(session)
         except Exception:reader=None
-        if reader is None:self.finish(session,'reader_unavailable_capacity_or_source_conflict');return
+        if reader is None:
+            session['reader_retry_at'] = time.monotonic() + ANCHOR_REFRESH_INTERVAL
+            if session['reason'] != 'reader_unavailable_capacity_or_source_conflict':
+                self.note(session, 'reader_wait', 'reader_unavailable_capacity_or_source_conflict')
 
     def _save_picture(self, eid, image):
         """S4: a native event's picture from its wake-up frame; recognition evidence replaces it later."""
@@ -282,6 +355,8 @@ class StreamObservations:
         if self.valid(session) is not None:return False
         reader=session['reader'];proof=session['st'].get('stream_proof')
         if proof and (reader is None or reader.generation!=proof.get('generation')):return False
+        if proof and proof.get('box_epoch') is not None and proof['box_epoch'] != session.get('box_epoch', 0):
+            return False
         return reader is not None and reader.frame_record() is not None
 
     def tick(self):
@@ -310,6 +385,8 @@ class StreamObservations:
         st=session['st']
         st['liveness_history']=[];st['liveness']=None;st['liveness_subject']=None
         st['liveness_keys']=set();st['decision']=DecisionAccumulator(self.processor.policy)
+        st['stream_live_history']=[];st['stream_liveness']=None
+        st.pop('stream_decision', None)
         st['stream_samples']=0;st.pop('stream_deadline',None);st.pop('stream_proof',None)
         session['track']=None
         if session['reason']!=reason:self.note(session,'evidence_reset',reason)
@@ -335,8 +412,6 @@ class StreamObservations:
             if refreshing:
                 if not self._refresh_due(session):return True
             else:
-                if session.get('anchor_transient_failures', 0) >= ANCHOR_TRANSIENT_RETRIES:
-                    self.finish(session,'association_anchor_unavailable');return False
                 if time.monotonic() < session.get('anchor_retry_at', 0):return False
             with self.lock:
                 if self.valid(session):return False
@@ -366,6 +441,9 @@ class StreamObservations:
         except Exception:
             anchor, reason, crop_received = None, 'anchor_processing_failed', None
         details = session.pop('anchor_details', None) or {}
+        if reason in ('subject_mismatch', 'event_ended'):
+            self.finish(session, reason)
+            return False
         if refreshing:
             session['anchor_next_refresh'] = time.monotonic() + ANCHOR_REFRESH_INTERVAL
             if anchor is None:
@@ -385,15 +463,24 @@ class StreamObservations:
             else:
                 self.note(session, 'anchor_refresh_rejected', 'anchor_not_better')
             return True
-        if crop_received is None:
-            self.finish(session, reason);return False
+        if crop_received is None or reason == 'anchor_fetch_failed':
+            session['anchor_retry_at'] = time.monotonic() + ANCHOR_REFRESH_INTERVAL
+            self.note(session, 'anchor_retry_scheduled', reason)
+            return False
         if not crop_received:
             session['anchor_transient_failures'] = session.get('anchor_transient_failures', 0) + 1
-            if reason in TRANSIENT_ANCHOR and session['anchor_transient_failures'] < ANCHOR_TRANSIENT_RETRIES:
-                session['anchor_retry_at'] = time.monotonic() + ANCHOR_TRANSIENT_INTERVAL
+            if reason in TRANSIENT_ANCHOR:
+                interval = (ANCHOR_TRANSIENT_INTERVAL if session['anchor_transient_failures'] < ANCHOR_TRANSIENT_RETRIES
+                            else ANCHOR_FACE_BACKOFF)
+                session['anchor_retry_at'] = time.monotonic() + interval
                 self.note(session,'anchor_retry_scheduled',reason)
             else:
-                self.finish(session,reason)
+                # Invalid/inactive Frigate input cannot bind an event, even by box.
+                # Independent camera tracks can still be recognized on this lease.
+                session['attribution_disabled'] = reason
+                session['anchor_retry_at'] = session['deadline']
+                self.reset(session, reason)
+                self.note(session, 'anchor_rejected', reason)
             return False
         if self.valid(session):return False
         session['anchor_transient_failures'] = 0
@@ -528,6 +615,12 @@ class StreamObservations:
     def _step_model(self, camera):
         with self.lock:sessions=[s for s in self.sessions.values() if s['camera']==camera]
         if not sessions or all(s['st'].get('done') for s in sessions):return
+        for s in sessions:
+            if s['reader'] is None and time.monotonic() >= s.get('reader_retry_at', float('inf')) and not self.valid(s):
+                _, direct, _ = self.processor.camera_profiles.observation_config(camera)
+                self._acquire_reader(s, direct)
+        sessions = [s for s in sessions if s['reader'] is not None]
+        if not sessions:return
         reader=sessions[0]['reader']
         if reader is None:return
         for s in sessions:
@@ -536,7 +629,9 @@ class StreamObservations:
                 reconnect=s['generation'] is not None
                 self.reset(s,'stream_generation_changed');s['generation']=reader.generation
                 s['sequence']=None
-                if reconnect:self.trackers.pop(camera,None)
+                if reconnect:
+                    self.trackers.pop(camera,None)
+                    self._retire_sightings(camera)
             # S4: native-woken events have no Frigate anchor; they bind by the wake-up box.
             if not s['st'].get('done') and s.get('source')!=event_sources.NATIVE:self._anchor(s)
         sessions = [s for s in sessions if self.valid(s) is None]
@@ -556,9 +651,6 @@ class StreamObservations:
                         and 0 <= time.monotonic() - record['arrived'] <= 1):
                     self._associate(camera, sessions, sessions, reader, record, usable, early=True, found_count=1)
                     return
-        sessions = [s for s in sessions if s['anchor'] is not None or s['early_allowed']]
-        if not sessions:
-            return
         def admit(record):
             active=[s for s in sessions if not s['st'].get('done') and self.valid(s) is None]
             fresh=[s for s in active if s['sequence']!=record['sequence']]
@@ -631,22 +723,16 @@ class StreamObservations:
         for s in fresh:
             capture_emit(self.processor,s['eid'],camera,'association_candidates',**(diagnostics or {}))
         if not usable or len(usable)>4:
+            with self.lock:
+                tracker = self.trackers.get(camera)
+                if tracker is not None:
+                    _, expired = tracker.update([], record['arrived'])
+                    self._retire_sightings(camera, expired)
             for s in fresh:capture_preview(self.processor,s['eid'],camera,image,'input')
             for s in fresh:self.reset(s,'no_usable_face' if not usable else 'overcrowded_frame')
             return
         if len(sessions) == 1 and sessions[0]['anchor'] is None:
             s = sessions[0]
-            if (self._box_binding(s) and len(found) == 1 and len(usable) == 1
-                    and self.valid(s) is None and reader.generation == record['generation']):
-                with self.lock:
-                    lone = sum(x['camera'] == camera for x in self.sessions.values()) == 1
-                    box = s.get('frigate_box')
-                if lone and self._inside_box(camera, box, record, usable[0][0]):
-                    with self.lock:
-                        s.pop('early_candidate', None)
-                    self._associate(camera, sessions, fresh, reader, record, usable,
-                                    found_count=1, anchorless=True)
-                    return
             with self.lock:
                 s.pop('early_candidate', None)
                 if (s['early_allowed'] and self.valid(s) is None and reader.generation == record['generation']
@@ -655,7 +741,9 @@ class StreamObservations:
                     if not s.get('early_face_seen'):
                         s['early_face_seen'] = True
                         self.note(s, 'early_face_detected')
-            return
+            if len(usable) > 1 and len(overlapping_indices([face for face, _ in usable])) == len(usable):
+                self.reset(s, 'overlap_or_crossing')
+                return
         self._associate(camera, sessions, fresh, reader, record, usable, found_count=len(found))
 
     def _box_binding(self, session):
@@ -671,7 +759,7 @@ class StreamObservations:
             if box and (current is None or box['frame_time'] >= current['frame_time']):
                 session['frigate_box'] = box
 
-    def _box_face(self, camera, session, tracks, record, found_count):
+    def _box_face(self, camera, session, tracks, record, found_count, diagnostics=None):
         """Index of the one face inside Frigate's current box for a lone person event.
 
         Only with exactly one person event on the camera and exactly one detected
@@ -679,45 +767,92 @@ class StreamObservations:
         sample needs its own fresh box check: a previously bound tracker key is never
         enough, because one person can replace another in the same spot.
         """
-        if not self._box_binding(session) or found_count != 1 or len(tracks) != 1:
-            return None
         with self.lock:
-            if sum(s['camera'] == camera for s in self.sessions.values()) != 1:
-                return None
+            count = sum(s['camera'] == camera for s in self.sessions.values())
             box = session.get('frigate_box')
-        return 0 if self._inside_box(camera, box, record, tracks[0][1]) else None
+        enabled = self._box_binding(session)
+        reason = (session.get('attribution_disabled') or ('box_disabled' if not enabled else 'box_multiple_events' if count != 1
+                  else 'box_face_count' if found_count != 1 or len(tracks) != 1 else None))
+        if diagnostics is not None:
+            diagnostics.update(box_enabled=enabled, event_count=count, candidate_count=found_count,
+                               association_rule='faceid_box' if session['source'] == event_sources.NATIVE else 'frigate_box')
+        if reason:
+            if diagnostics is not None:diagnostics['reason'] = reason
+            return None
+        return 0 if self._inside_box(camera, box, record, tracks[0][1], diagnostics) else None
 
-    def _inside_box(self, camera, box, record, face):
+    def _inside_box(self, camera, box, record, face, diagnostics=None):
         """Face centre inside Frigate's fresh person box, mapped to the stream frame."""
         # 6.9.0: a camera whose source or geometry changed since it was validated
         # binds faces by a stored-face (anchor) match only until it is revalidated.
         stream_box = bool(box) and box.get('space') == 'stream'
+        def reject(reason):
+            if diagnostics is not None:diagnostics['reason'] = reason
+            return False
         geometry = getattr(self.processor, 'setup_geometry', None)
         # The geometry guard protects Frigate's detect-to-stream mapping; a stream box has none.
         if not stream_box and geometry is not None and not geometry.box_association_allowed(camera):
-            return False
+            return reject('box_geometry_unverified')
+        if not box:return reject('box_missing')
         if stream_box:
             # A box from the stream frame itself (native source): no mapping needed.
             size = record['image'].shape[1::-1]
         else:
             size = self.media_for(camera).detect_size(camera)
-        if not box or not size:
-            return False
+        if not size or min(size) <= 0:return reject('box_detect_size_unavailable')
         frame_wall = time.time() - (time.monotonic() - record['arrived'])
-        if abs(frame_wall - box['frame_time']) > BOX_MAX_AGE:
-            return False
         height, width = record['image'].shape[:2]
+        age = frame_wall - box['frame_time']
+        if diagnostics is not None:
+            diagnostics.update(image_width=width,image_height=height,detect_width=size[0],detect_height=size[1],
+                               box_age_ms=age*1000,box_max_age_ms=BOX_MAX_AGE*1000,
+                               box_x1=box['box'][0],box_y1=box['box'][1],box_x2=box['box'][2],box_y2=box['box'][3])
+        if abs(age) > BOX_MAX_AGE:return reject('box_stale')
         sx, sy = width / size[0], height / size[1]
         if abs(sx - sy) > 0.05 * max(sx, sy):
-            return False  # Different aspect ratios: no trustworthy mapping.
+            return reject('box_aspect_ratio_mismatch')
         x1, y1, x2, y2 = box['box']
         mx, my = (x2 - x1) * BOX_MARGIN, (y2 - y1) * BOX_MARGIN
         fx1, fy1, fx2, fy2 = (float(v) for v in face.bbox)
         cx, cy = (fx1 + fx2) / 2, (fy1 + fy2) / 2
-        return (x1 - mx) * sx <= cx <= (x2 + mx) * sx and (y1 - my) * sy <= cy <= (y2 + my) * sy
+        inside = (x1 - mx) * sx <= cx <= (x2 + mx) * sx and (y1 - my) * sy <= cy <= (y2 + my) * sy
+        return inside or reject('box_face_outside')
 
-    def _associate(self, camera, sessions, fresh, reader, record, usable, *, early=False, found_count=None,
-                   anchorless=False):
+    def _retire_sightings(self, camera, expired=None):
+        states = self.camera_sightings.get(camera, {})
+        for eid in list(states) if expired is None else expired:
+            state = states.pop(eid, None)
+            if state:
+                state.update(ended=True, end_time=time.time())
+                state['recognition_guard'] = state.get('configuration_guard')
+                self.processor.events[eid] = state
+        if not states:self.camera_sightings.pop(camera, None)
+
+    def _camera_face(self, camera, track, record, face, quality, sessions, reader):
+        """An unassigned camera track has its own encounter ID, never a Frigate object ID."""
+        def current():
+            return reader.generation == record['generation'] and any(self.valid(s) is None for s in sessions)
+        sample_at = sessions[0]['wall_started'] + (record['arrived'] - sessions[0]['started'])
+        with self.lock:
+            if not current():return
+            states = self.camera_sightings.setdefault(camera, {})
+            state = states.get(track)
+            if state is None:
+                state = self.processor._new_event_state(track, camera, start_time=sample_at,
+                                                        continuous_sighting=True, clip_analyzed=True)
+                state['liveness_history'] = deque(maxlen=32)
+                revision = sessions[0]['revision']
+                state['configuration_guard'] = lambda: (self.processor.camera_enabled(camera) and
+                    self.processor.camera_profiles.observation_config(camera)[2] == revision)
+                states[track] = state
+        if state['done']:return
+        state['recognition_guard'] = current
+        state['walk_sample_at'] = sample_at
+        state['attempts'] += 1
+        with state['processing_lock']:
+            self.processor._process_face(track, state, record['image'], face, quality=quality, source='stream_camera')
+
+    def _associate(self, camera, sessions, fresh, reader, record, usable, *, early=False, found_count=None):
         image = record['image']
         capture = (getattr(self.processor.engine, 'supports_embedding_timing', False) is True
                    and capture_active(self.processor, camera))
@@ -732,8 +867,7 @@ class StreamObservations:
                     for session in fresh:
                         capture_emit(self.processor, session['eid'], camera, name, duration_ms=timings[name]*1000)
         with self.lock:
-            sessions=[s for s in sessions if self.valid(s) is None
-                      and (s['anchor'] is not None or (anchorless and len(sessions) == 1))]
+            sessions=[s for s in sessions if self.valid(s) is None]
             if early and (not sessions or not sessions[0]['early_allowed']):
                 return
             if reader.generation != record['generation']:
@@ -741,7 +875,8 @@ class StreamObservations:
             if not any(not s['st'].get('done') for s in sessions):return
             tracker=self.trackers.setdefault(camera,FaceTracker(max_tracks=16))
             previous={key:track.bbox.copy() for key,track in tracker._tracks.items()}
-            tracks,_=tracker.update([f for f,_ in usable],record['arrived'])
+            tracks,expired=tracker.update([f for f,_ in usable],record['arrived'])
+            self._retire_sightings(camera, expired)
         ambiguous_tracks=set()
         for i,(key,face) in enumerate(tracks):
             for other_key,other in tracks[i+1:]:
@@ -761,6 +896,7 @@ class StreamObservations:
         best=mutual_assignments([s['anchor'] if s['anchor'] is not None else _NO_ANCHOR for s in sessions],
                                 [f for _,f in tracks],diagnostics=diagnostics)
         fresh_tokens={s['token'] for s in fresh}
+        assigned = {tracks[col][0] for col in best if col is not None}
         for row,s in enumerate(sessions):
             if s['token'] not in fresh_tokens or (early and not s['early_allowed']):continue
             if record['arrived'] < s['started']:
@@ -778,13 +914,19 @@ class StreamObservations:
                              **detail)
             col=best[row]
             rule='anchor'
+            box_epoch=s.get('box_epoch', 0)
             if col is None and found_count is not None:
-                col=self._box_face(camera,s,tracks,record,found_count)
+                box_details = {}
+                col=self._box_face(camera,s,tracks,record,found_count,box_details)
+                if col is None:
+                    capture_emit(self.processor,s['eid'],camera,'association_box',accepted=False,**box_details)
                 rule='frigate_box'
             if col is None:
                 s['anchor_misses']=s.get('anchor_misses',0)+1
                 capture_preview(self.processor,s['eid'],camera,image,'input')
-                self.reset(s,'association_ambiguous');continue
+                if s['anchor'] is not None or s['track'] is not None:
+                    self.reset(s,'association_ambiguous')
+                continue
             s['anchor_misses']=0
             if rule=='frigate_box':
                 box=s.get('frigate_box') or {}
@@ -795,6 +937,8 @@ class StreamObservations:
                              box_age_ms=(frame_wall-box.get('frame_time',frame_wall))*1000,
                              **_face_fields(tracks[col][1],qualities))
             track,face=tracks[col]
+            assigned.add(track)
+            s.pop('early_candidate', None)
             if track in ambiguous_tracks:
                 self.reset(s,'overlap_or_crossing');continue
             if s['st'].get('done'):continue
@@ -812,16 +956,25 @@ class StreamObservations:
             self.retain_preview(s,image,'associated',face.bbox)
             capture_preview(self.processor,s['eid'],camera,image,'subject',bbox=face.bbox)
             st=s['st']
-            if st.get('stream_deadline',float('inf'))<=time.monotonic():self.reset(s,'evidence_expired');s['track']=track
             if self.valid(s) or reader.generation!=record['generation'] or (early and not s['early_allowed']):continue
             with st['processing_lock']:
                 if self.valid(s):continue
+                old_proof = st.get('stream_proof') or {}
+                if old_proof.get('box_epoch') is not None and old_proof['box_epoch'] != s.get('box_epoch', 0):
+                    self.reset(s, 'box_event_competition')
+                    old_proof = {}
+                    s['track'] = track
+                if rule == 'frigate_box' and box_epoch != s.get('box_epoch', 0):continue
                 if early:
                     if not s['early_allowed'] or reader.generation != record['generation']:
                         continue
                     self.note(s, 'early_face_associated')
                 st.setdefault('stream_deadline',record['arrived']+10)
-                st['stream_proof']={'session':s['token'],'generation':record['generation'],'track':track}
+                st['walk_sample_at'] = s['wall_started'] + (record['arrived'] - s['started'])
+                st['stream_proof']={'session':s['token'],'generation':record['generation'],'track':track,
+                                    'box_epoch':box_epoch if rule == 'frigate_box' else old_proof.get('box_epoch')}
+                if rule == 'anchor' and s['source'] == event_sources.FRIGATE:
+                    st['archive_live_reference'] = s['anchor'].copy()
                 st['attempts']+=1;st['last_try']=time.time()
                 previous_samples = st.get('stream_samples', 0)
                 self.processor._process_face(s['eid'],st,image,face,quality=qualities[id(face)],source=SOURCE)
@@ -832,6 +985,14 @@ class StreamObservations:
                 if st.get('done'):
                     s['state']='recognized' if st.get('best_person') else 'finished'
                     self.note(s,'recognition_complete')
+        # Give a just-requested crop a short chance to bind the first frame. A
+        # delayed/poor crop must not suppress recognition of the camera's own tracks.
+        if not early and any(record['arrived'] >= s['started'] and
+                (s['anchor'] is not None or s.get('anchor_retry_at') or
+                 record['arrived'] - s['started'] >= ANCHOR_REFRESH_INTERVAL) for s in fresh):
+            for track, face in tracks:
+                if track not in assigned and track not in ambiguous_tracks:
+                    self._camera_face(camera, track, record, face, qualities[id(face)], sessions, reader)
 
     def evidence(self, event):
         """Validate internal proof again at connector delivery; no wire extension."""
@@ -842,10 +1003,12 @@ class StreamObservations:
         proof=event.get('stream_proof') or {}
         st=s['st'];reader=s['reader']
         if (proof!=st.get('stream_proof') or proof.get('session')!=s['token'] or
-            reader is None or reader.generation!=proof.get('generation') or s['track']!=proof.get('track')):
+            reader is None or reader.generation!=proof.get('generation') or s['track']!=proof.get('track')
+            or (proof.get('box_epoch') is not None and proof['box_epoch'] != s.get('box_epoch', 0))):
             return None,'stream_association_changed'
         if reader.frame_record() is None:return None,'stream_not_ready'
-        if st.get('stream_samples',0)<st['stream_required'] or not (st.get('liveness') or {}).get('confirmed'):
+        if (st.get('stream_samples',0)<st['stream_required'] or not (st.get('stream_liveness') or {}).get('confirmed')
+                or event.get('slug') != st.get('liveness_subject')):
             return None,'liveness_unconfirmed'
         remaining=min(st.get('stream_deadline',0),s['deadline'])-time.monotonic()
         if remaining<=0:return None,'evidence_expired'
@@ -904,6 +1067,6 @@ class StreamObservations:
 
     def receipt(self, event, result):
         with self.lock:s=self.sessions.get(event.get('event_id'))
-        if s:
+        if s and (event.get('stream_proof') or {}).get('session') == s['token']:
             self.note(s,'access1_result',str(result.get('state','unknown')))
             if result.get('state')!='pending':self.finish(s,'access1_'+str(result.get('state','unknown')))
