@@ -34,6 +34,7 @@
 .desk-media .event-video>div { position:relative; }
 .desk-stage .desk-play { position:absolute; bottom:16px; inset-inline-start:16px; width:39px; height:39px; display:grid; place-items:center; border:1px solid #ffffff60; border-radius:50%; background:#121414bb; color:white; }.desk-play svg { width:17px; height:17px; }
 .desk-missing { color:#a3aaa8; position:absolute; inset:0; display:grid; align-content:center; justify-items:center; gap:8px; font-size:12px; }
+.desk-stage .loading { padding:0; color:inherit; font-size:12px; }
 .desk-evidence-tools { flex:none; }.desk-evidence-tools .desk-tabs { padding:3px; background:var(--surface); border-radius:6px; }
 .desk-evidence-facts { flex:none; padding:14px 16px; border:1px solid var(--border-soft); border-radius:7px; background:var(--surface); }
 .desk-evidence-facts h3 { margin:0; font-size:14px; font-weight:500; }.desk-evidence-facts small { color:var(--muted); font-size:12px; }

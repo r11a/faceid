@@ -15,6 +15,7 @@ import requests
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
+from starlette.concurrency import run_in_threadpool
 
 from . import logbuffer, VERSION
 from .engine import FaceEngine, crop_face, find_face_padded
@@ -33,6 +34,7 @@ from .acquisition_diagnostics import register_acquisition_routes
 from .recognition_capture import emit as recognition_capture_emit, active as recognition_capture_active
 from .camera_profiles import profile_capture_fields
 from .camera_calibration import CameraCalibration, CalibrationUnavailable
+from .image_delivery import ImageDelivery
 from .bot_api import register as register_bot_routes, WEBHOOK_PATH as BOT_WEBHOOK_PATH
 from pathlib import Path as _P
 
@@ -54,6 +56,8 @@ class RenameBody(BaseModel):
 
 def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path) -> FastAPI:
     app = FastAPI(title="FaceID")
+    image_delivery = ImageDelivery()
+    app.add_event_handler('shutdown', image_delivery.close)
     camera_calibration = CameraCalibration(processor, engine)
     register_face_routes(app, processor, gallery, engine)
     register_access1_routes(app, processor, gallery, data_dir)
@@ -879,27 +883,28 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         return result
 
     @app.get("/api/activity/{event_id}/image")
-    def activity_image(event_id: str):
+    async def activity_image(event_id: str, thumbnail: bool = False):
         """Proxy and cache a review image without exposing Frigate credentials."""
         if processor.audit is None:
             raise HTTPException(404, "Audit is not available")
         exists = getattr(processor.audit, "event_exists", None)
-        known = exists(event_id) if callable(exists) else processor.audit.event_detail(event_id) is not None
+        known = await run_in_threadpool(exists, event_id) if callable(exists) else (
+            await run_in_threadpool(processor.audit.event_detail, event_id)) is not None
         if not known:
             raise HTTPException(404, "Unknown event")
-        cached = processor.audit.evidence_path(event_id)
-        # S4: FaceID's own (native-) events have no Frigate snapshot; their picture is saved at wake-up.
-        if not cached.is_file() and not event_id.startswith(("faceid-", "native-")):
-            image = processor.frigate.snapshot(event_id, crop=True)
-            cached = processor.audit.save_evidence(event_id, image)
-        if cached is None or not cached.is_file():
+        cached = await image_delivery.evidence(processor.audit, processor.frigate, event_id)
+        if cached is None or not await run_in_threadpool(cached.is_file):
             raise HTTPException(
                 404, "The event image is no longer available in Frigate"
             )
-        return FileResponse(
-            cached, media_type="image/jpeg",
-            headers={"Cache-Control": "private, no-cache" if event_id.startswith("faceid-") else "private, max-age=86400"},
-        )
+        headers = {"Cache-Control": "private, no-cache" if event_id.startswith("faceid-") else "private, max-age=86400"}
+        if thumbnail:
+            try:
+                content = await run_in_threadpool(image_delivery.thumbnail, cached)
+            except (OSError, ValueError):
+                raise HTTPException(404, "The event image is no longer available") from None
+            return Response(content, media_type="image/jpeg", headers=headers)
+        return FileResponse(cached, media_type="image/jpeg", headers=headers)
 
     def frigate_clip_response(event_id, headers):
         from urllib.parse import quote

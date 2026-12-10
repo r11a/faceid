@@ -18,15 +18,22 @@ function EventRow({ event, people, selected, onSelect }) {
   const person = identityForEvent(event, people);
   const name = person?.name || (event.ground_truth !== "__unknown__" && (event.ground_truth || (event.status === "recognized" && event.person))) || "לא מזוהה";
   return <button className={`desk-event-row ${person?.watchlist === "black" ? "blacklist-outline" : ""}`} aria-pressed={selected} onClick={() => onSelect(event)}>
-    <Photo src={eventImageUrl(event)} name="" /><span><strong>{name}</strong><small>{event.camera || "מצלמה לא ידועה"}</small><time>{dateTime(eventTime(event))}</time></span>
+    <Photo src={eventImageUrl(event, { thumbnail: true })} name="" /><span><strong>{name}</strong><small>{event.camera || "מצלמה לא ידועה"}</small><time>{dateTime(eventTime(event))}</time></span>
   </button>;
 }
 
 function EvidencePhoto({ event, play }) {
   const image = useImageRetry(eventImageUrl(event));
-  return <div className="desk-stage">
-    {image.url && !image.failed ? <img src={assetUrl(image.url)} alt={`תמונת האירוע · ${event.camera || "מצלמה"}`} onError={image.onError} /> :
+  const [loadedUrl, setLoadedUrl] = useState(null);
+  const currentUrl = useRef(image.url);
+  currentUrl.current = image.url;
+  const pending = Boolean(image.url && !image.failed && loadedUrl !== image.url);
+  return <div className="desk-stage" aria-busy={pending}>
+    {image.url && !image.failed ? <img key={image.url} src={assetUrl(image.url)} alt={`תמונת האירוע · ${event.camera || "מצלמה"}`} decoding="async" loading="eager" fetchPriority="high"
+      onLoad={() => { if (currentUrl.current === image.url) setLoadedUrl(image.url); }}
+      onError={() => { if (currentUrl.current === image.url) { setLoadedUrl(null); image.onError(); } }} /> :
       <div className="desk-missing"><ImageOff /><span>תמונת האירוע אינה זמינה</span></div>}
+    {pending && <div className="desk-missing"><Loading text="טוען תמונה…" /></div>}
     <button className="desk-play" aria-label="נגן את קליפ האירוע" onClick={play}><Play /></button>
   </div>;
 }
@@ -75,7 +82,7 @@ export function ClipSequence({ events, people = [], selection, total = events.le
     <aside className="home-sequence-sidebar" aria-label="רצף הופעות">
       {selection && <div className="home-person-summary"><Photo src={selection.photo} name={selection.name} /><div><b>{selection.name}</b>{!selection.person && <span className="home-muted">התאמות דומות · זהות לא מאומתת</span>}</div></div>}
       <div className="home-sequence-heading"><div><h3>רצף הופעות</h3><span className="home-muted">{rows.length} מתוך {total} · מהישן לחדש</span></div><button className="text-button" onClick={() => start(0)}><Play />נגן רצף</button></div>
-      <ol ref={route} className="home-route">{rows.map((row, i) => <li key={row.event_id}><button className={i === index ? "active" : ""} aria-current={i === index ? "step" : undefined} onClick={() => start(i)}><Photo className="home-route-photo" src={eventImageUrl(row)} event={row} name={`אירוע ${i + 1}`} /><span className="home-route-copy"><b>{row.camera || "מצלמה לא ידועה"}</b><time>{dateTime(eventTime(row))}</time></span><span className="home-route-number">{i + 1}</span><Play /></button></li>)}</ol>
+      <ol ref={route} className="home-route">{rows.map((row, i) => <li key={row.event_id}><button className={i === index ? "active" : ""} aria-current={i === index ? "step" : undefined} onClick={() => start(i)}><Photo className="home-route-photo" src={eventImageUrl(row, { thumbnail: true })} event={row} name={`אירוע ${i + 1}`} /><span className="home-route-copy"><b>{row.camera || "מצלמה לא ידועה"}</b><time>{dateTime(eventTime(row))}</time></span><span className="home-route-number">{i + 1}</span><Play /></button></li>)}</ol>
     </aside>
   </div>;
 }
@@ -193,7 +200,7 @@ export function DashboardPage({ navigate, health, session }) {
       </header>
       {context && <div className="home-attention" role="status"><span>{context}</span>{hasPermission(session, 'health-center') && <button className="text-button" onClick={() => navigate("health")}>בדיקת חיבורים <ArrowLeft /></button>}</div>}
       {listPending ? <Loading /> : error ? <ErrorState error={error} retry={appearances.reload} /> : selected ? <>
-        <div className="desk-media">{playingId === selected.event_id ? <EventVideo eventId={selected.event_id} /> : <EvidencePhoto event={selected} play={() => { setFocusId(selected.event_id); setPlayingId(selected.event_id); }} />}</div>
+        <div className="desk-media">{playingId === selected.event_id ? <EventVideo eventId={selected.event_id} /> : <EvidencePhoto key={eventImageUrl(selected)} event={selected} play={() => { setFocusId(selected.event_id); setPlayingId(selected.event_id); }} />}</div>
         <div className="desk-evidence-tools"><div className="desk-tabs" role="group" aria-label="תצוגת האירוע"><button aria-pressed={playingId !== selected.event_id} onClick={() => setPlayingId(null)}>תמונה</button><button aria-pressed={playingId === selected.event_id} onClick={() => { setFocusId(selected.event_id); setPlayingId(selected.event_id); }}>קליפ</button></div>
           <button className="button primary" onClick={() => navigate(`events?event=${encodeURIComponent(selected.event_id)}`)}>{canPeople ? 'בדיקת האירוע' : 'פרטי האירוע'} <ArrowLeft /></button></div>
         <div className="desk-evidence-facts"><div><h3>{evidenceName}</h3><small>{selection && !selection.person ? "התאמה דומה · זהות לא מאומתת" : decision[selected.status]?.[0] || "החלטה לא זמינה"} · {dateTime(eventTime(selected))}</small></div>

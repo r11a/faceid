@@ -1,3 +1,38 @@
+FaceID 7.0.1 — UI image delivery verification, 2026-12-10
+
+Backend: 1,082 passed in the full suite (Python 3.14.3); the three optional
+OpenSSL/jq/genuine-model tests were then enabled and passed separately using
+the installed tools and cached buffalo_l weights (1,085 unique tests covered).
+The first sandbox run exposed an unrelated SQLite URI/temp-path incompatibility;
+rerunning with a workspace temp directory resolved it without product changes.
+The OpenSSL subprocess requires the normal host environment on this workstation.
+Frontend: 207 passed across 21 files. Production Vite build passed.
+
+Image regressions cover concurrent cache misses, cached delivery during 40 slow
+misses, bounded workers/pending/cache storage, cancellation and error cleanup,
+native evidence replacement, no upscaling, original-byte preservation and enforced
+authorization/no-store. Prior behavior reproduced duplicate upstream requests and
+spurious 404 responses when requests shared the same temporary evidence filename.
+
+Synthetic 900x720 JPEG: 287,189 bytes original versus 2,657 bytes for the 160x128
+thumbnail (99.07% less). First conversion 12.1 ms, cached derivative 0.187 ms.
+These figures describe one local fixture, not every camera or actual-site latency.
+Under 100 revisions over ten seconds, visual refreshes fall from 50 to 10;
+all 100 urgent alert notifications retain immediate dispatch in the test.
+
+Real Edge browser, local actual API routes with synthetic evidence: queue images
+160x128, selected original 900x720, eager/high priority, successful event selection,
+loading state cleared and no console errors. Large face grids retain originals.
+Before the fix, the actual HA interface fetched 900x720 originals into 63px tiles;
+after opening an older event page two visible images remained pending at 12.8 s.
+No camera, recognition policy, Access1 setting or installed HA add-on was changed.
+Uncached upstream images can still take time; this patch isolates them from cached
+delivery and reduces display payloads. NUC acceptance follows installation.
+
+The packaged Linux CI and source/add-on mirror checks remain release gates.
+
+Previous release verification follows.
+
 FaceID 7.0.0 — verification record, 2026-12-10
 Status: testing release; actual-site acceptance remains required.
 
