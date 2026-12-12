@@ -2,13 +2,14 @@
 
 For each camera set to `event_source: native` (or `native_shadow`), one reader stays open on
 the camera's recognition stream (its main stream, or Frigate's restream). The face detector
-looks at it a few times per second. Exactly one face inside the door area (the camera's
-`roi`) on two distinct frames in a row opens a Sighting; the stream observer then runs the
+looks at it a few times per second. Each spatially distinct face inside the door area
+(the camera's `roi`) on two consecutive frames opens a Sighting; the stream observer runs the
 normal pipeline on the **same reader**: quality, liveness, decision, walk test, history.
 
 - The sighting box is the face box, widened, in the reader's own pixels (`space: stream`).
-- A second face ends the sighting at once; when one face remains, a new one starts, so
-  pending evidence from the first person never counts for the second.
+- Up to three door faces receive separate sightings. Ambiguous crossings end affected
+  sightings; even a lone face must pass spatial continuity checks.
+- Per-person access claims survive stream failures and clear only after trusted empty frames.
 - 2 s of valid frames without a face end it. No fresh frame for 1 s ends it at once and the
   camera shows as unavailable.
 - Shadow cameras (Frigate keeps waking FaceID) only log when the native trigger would have
@@ -17,6 +18,7 @@ normal pipeline on the **same reader**: quality, liveness, decision, walk test, 
 Recognition, liveness, thresholds, decision and the Access1 request are not touched here.
 """
 import logging
+import math
 import re
 import threading
 import time
@@ -32,6 +34,7 @@ log = logging.getLogger(__name__)
 WAKE_FRAMES = 2        # distinct frames in a row with one face in the door area
 HOLD_SECONDS = 2.0     # valid frames without a face before the sighting ends
 STALE_SECONDS = 1.0    # no fresh frame for this long: stream unavailable
+ABSENCE_MAX_GAP = 1.5  # allow scheduling jitter at the one-Hz active rate
 UPDATE_SECONDS = 0.5   # box refresh while the face stays
 BOX_WIDEN = 0.5        # face box grows by half its size on each side
 CPU_FPS = 2.0          # checks per second at most without a GPU (S4.2)
@@ -39,6 +42,8 @@ EVENT_FPS = 1.0        # while an event is open the pipeline does the face work;
                        # only watches for a second face or the face leaving (S4.2)
 MAX_CAMERAS = MAX_NATIVE_CAMERAS
 SYNC_SECONDS = 5.0
+MAX_PEOPLE = 3
+NEAR_WIDTHS = 1.0
 
 
 def native_capture(url, decode):
@@ -63,6 +68,28 @@ def _slug(camera):
     return re.sub(r'[^A-Za-z0-9_.-]', '_', camera)[:80]
 
 
+def _bbox(face):
+    return tuple(float(v) for v in face.bbox)
+
+
+def _near(previous, current):
+    """7.3.0: plausible motion of one face between two checks (boxes x1, y1, x2, y2)."""
+    old_w, new_w = previous[2] - previous[0], current[2] - current[0]
+    if old_w <= 0 or new_w <= 0 or not 0.5 <= new_w / old_w <= 2.0:
+        return False
+    dx = (current[0] + current[2] - previous[0] - previous[2]) / 2
+    dy = (current[1] + current[3] - previous[1] - previous[3]) / 2
+    return (dx * dx + dy * dy) ** 0.5 <= NEAR_WIDTHS * min(old_w, new_w)
+
+
+class _Person:
+    """7.3.0: one door face followed from check to check; `event` is its sighting id."""
+    __slots__ = ('bbox', 'streak', 'last_face', 'last_update', 'event')
+
+    def __init__(self, bbox, now):
+        self.bbox, self.streak, self.last_face, self.last_update, self.event = bbox, 0, now, 0.0, None
+
+
 class Watcher:
     """One camera's trigger: decides from detected faces; the loop feeds it frames."""
 
@@ -76,10 +103,9 @@ class Watcher:
         self.reader = None
         self.stop_event = threading.Event()
         self.thread = None
-        self.active = None          # current sighting id
-        self.streak = 0
-        self.last_face = 0.0
-        self.last_update = 0.0
+        self.people = []
+        self.empty_since = None
+        self.skipped = 0
         self.last_frame = None      # (generation, sequence)
         self.last_backend_generation = None
         self.last_frame_at = None
@@ -93,14 +119,15 @@ class Watcher:
 
     # ---- decisions (no I/O except the source callbacks) ----
 
-    def _door_faces(self, faces, shape):
+    def _door_faces(self, faces, shape, min_px=None):
         height, width = shape[:2]
         left, top, right, bottom = self.roi
+        min_px = self.min_face_px if min_px is None else min_px
         inside = []
         for face in faces:
             x1, y1, x2, y2 = (float(v) for v in face.bbox)
             cx, cy = (x1 + x2) / 2 / width, (y1 + y2) / 2 / height
-            if x2 - x1 >= self.min_face_px and left <= cx <= right and top <= cy <= bottom:
+            if x2 - x1 >= min_px and left <= cx <= right and top <= cy <= bottom:
                 inside.append(face)
         return inside
 
@@ -111,59 +138,128 @@ class Watcher:
         return {'box': [max(0.0, x1 - dx), max(0.0, y1 - dy), min(float(width), x2 + dx), min(float(height), y2 + dy)],
                 'frame_time': frame_time, 'space': 'stream'}
 
+    @property
+    def active(self):
+        """The first open sighting id (None when no sighting is open)."""
+        return next((person.event for person in self.people if person.event is not None), None)
+
+    def _match(self, door):
+        """7.3.0: pair each followed person with this check's door faces.
+
+        Returns (pairs, crossed, new): a pair needs exactly one plausible face for the person
+        and exactly one plausible person for the face; persons with more than one candidate
+        either way are `crossed`; faces in no pair are `new`. A lone pair still needs plausible spatial motion."""
+        boxes = [_bbox(face) for face in door]
+        near = [[_near(person.bbox, box) for box in boxes] for person in self.people]
+        per_face = [sum(row[j] for row in near) for j in range(len(door))]
+        pairs, crossed = [], []
+        for i, person in enumerate(self.people):
+            candidates = [j for j, ok in enumerate(near[i]) if ok]
+            if len(candidates) == 1 and per_face[candidates[0]] == 1:
+                pairs.append((person, door[candidates[0]]))
+            elif len(candidates) > 1 or any(per_face[j] > 1 for j in candidates):
+                crossed.append(person)
+        used = {id(face) for _, face in pairs}
+        return pairs, crossed, [face for face in door if id(face) not in used]
+
     def frame(self, faces, shape, now, frame_time, image=None, arrived=None):
         """One distinct frame's detections (`image`: the frame, for the wake-up picture)."""
-        self.last_frame_at = now if arrived is None else arrived
+        try:
+            valid_faces = all(len(face.bbox) == 4 and all(math.isfinite(float(v)) for v in face.bbox)
+                              and face.bbox[2] > face.bbox[0] and face.bbox[3] > face.bbox[1]
+                              for face in faces)
+        except (AttributeError, TypeError, ValueError):
+            valid_faces = False
+        if not valid_faces:
+            self.state = 'error'
+            self.end('invalid_detections', now)
+            return
+        arrival = now if arrived is None else arrived
+        if self.last_frame_at is not None and not 0 <= arrival - self.last_frame_at <= ABSENCE_MAX_GAP:
+            self.empty_since = None
+        self.last_frame_at = arrival
         door = self._door_faces(faces, shape)
-        if len(faces) > 1:
-            self.state, self.streak = 'two_faces', 0
-            self.end('second_face', now)
-        elif len(door) == 1:
-            self.state = 'face'
-            self.streak += 1
-            self.last_face = now
-            box = self._box(door[0], shape, frame_time)
-            if self.active is None and self.streak >= WAKE_FRAMES and now >= self.quiet_until:
-                self.start(box, frame_time, now, image)
-            elif self.active is not None and now - self.last_update >= UPDATE_SECONDS:
-                self.last_update = now
-                self.source.emit(self, 'update', box=box)
-        else:
-            self.state, self.streak = 'no_face', 0
-            if self.active is not None and now - self.last_face >= HOLD_SECONDS:
-                self.end('face_left', now)
+        pairs, crossed, new = self._match(door)
+        for person in crossed:
+            self._end(person, 'faces_crossed', now)
+            self.people.remove(person)
+        seen = set()
+        for person, face in pairs:
+            seen.add(id(person))
+            person.bbox, person.last_face = _bbox(face), now
+            person.streak += 1
+            box = self._box(face, shape, frame_time)
+            if person.event is None and person.streak >= WAKE_FRAMES and now >= self.quiet_until:
+                self._start(person, box, frame_time, now, image)
+            elif person.event is not None and now - person.last_update >= UPDATE_SECONDS:
+                person.last_update = now
+                self.source.emit(self, 'update', box=box, event_id=person.event)
+        for person in [p for p in self.people if id(p) not in seen and p not in crossed]:
+            person.streak = 0
+            if person.event is None:
+                self.people.remove(person)
+            elif now - person.last_face >= HOLD_SECONDS:
+                self._end(person, 'face_left', now)
+                self.people.remove(person)
+        for face in new:
+            if len(self.people) >= MAX_PEOPLE:
+                break
+            person = _Person(_bbox(face), now)
+            person.streak = 1
+            self.people.append(person)
+        self.state = 'no_face' if not door else 'face' if len(door) == 1 else 'faces'
+        # 7.3.1: the door area is empty only without any face in it (also a small one).
+        if door or self._door_faces(faces, shape, 0):
+            self.empty_since = None
+        elif self.empty_since is None:
+            self.empty_since = now
+        elif now - self.empty_since >= HOLD_SECONDS:
+            self.source.release(self.camera)
 
     def no_frame(self, now):
         """No new frame this turn: after STALE_SECONDS the stream counts as unavailable."""
+        self.empty_since = None
         reference = self.last_frame_at if self.last_frame_at is not None else self.started_at
         if reference is None:
             self.started_at = reference = now
         if now - reference >= STALE_SECONDS:
-            self.state, self.streak = 'unavailable', 0
+            self.state = 'unavailable'
             self.end('stream_unavailable', now)
 
-    def start(self, box, frame_time, now, image=None):
+    def _start(self, person, box, frame_time, now, image=None):
         self.wakes += 1
         self.last_wake = frame_time
-        self.last_update = now
+        person.last_update = now
+        event_id = base = f'native-{_slug(self.camera)}-{int(frame_time * 1000)}'
+        number = 2
+        while any(other.event == event_id for other in self.people):
+            event_id, number = f'{base}-{number}', number + 1   # 7.3.0: two wakes on one frame
+        person.event = event_id
         if self.shadow:
             log.info('Native trigger (shadow) on %s: face in the door area', self.camera)
-            self.active = 'shadow'
-            self.source.emit(self, 'new', box=box, start_time=frame_time,
-                             event_id=f'native-{_slug(self.camera)}-{int(frame_time * 1000)}')
+            self.source.emit(self, 'new', box=box, start_time=frame_time, event_id=event_id)
             return
-        self.active = f'native-{_slug(self.camera)}-{int(frame_time * 1000)}'
-        log.info('Native trigger on %s: face in the door area (event %s)', self.camera, self.active)
-        self.source.emit(self, 'new', box=box, start_time=frame_time, image=_picture(image, box))
+        log.info('Native trigger on %s: face in the door area (event %s)', self.camera, event_id)
+        self.source.emit(self, 'new', box=box, start_time=frame_time, event_id=event_id,
+                         image=_picture(image, box))
 
-    def end(self, reason, now=None):
-        if self.active is None:
+    def _end(self, person, reason, now=None):
+        if person.event is None:
             return
         if not self.shadow:
-            if self.rewake_seconds and self.source.recognized(self.active):
+            # 6.10.2: a person who was just recognized does not open a new event at once
+            # (looking away and back); anyone else waits at most REWAKE_SECONDS.
+            if self.rewake_seconds and self.source.recognized(person.event):
                 self.quiet_until = (self.source.clock() if now is None else now) + self.rewake_seconds
-            self.source.emit(self, 'end', reason=reason)
-        self.active = None
+            self.source.emit(self, 'end', reason=reason, event_id=person.event)
+        person.event = None
+
+    def end(self, reason, now=None):
+        """End every open sighting on this camera (stream lost, camera changed, error)."""
+        self.empty_since = None
+        for person in self.people:
+            self._end(person, reason, now)
+        self.people = []
 
     # ---- loop ----
 
@@ -208,7 +304,7 @@ class Watcher:
             reason = None
         if reason is not None:
             self.end(reason, now)
-            self.state, self.streak, self.last_frame = 'connecting', 0, None
+            self.state, self.last_frame = 'connecting', None
             self.last_frame_at, self.started_at = None, now
             self.last_backend_generation = None
 
@@ -249,6 +345,8 @@ class Watcher:
                     except TimeoutError:
                         if not self.shadow:
                             raise
+                        self.skipped += 1
+                        self.empty_since = None
                         self.stop_event.wait(max(0.0, 1.0 / self.rate() - (clock() - began)))
                         continue
                 with self.dispatch_lock:
@@ -273,7 +371,8 @@ class Watcher:
     def report(self):
         return {'camera': self.camera, 'mode': 'shadow' if self.shadow else 'native', 'state': self.state,
                 'fps': self.rate(), 'wakes': self.wakes, 'last_wake': self.last_wake,
-                'detect_ms': self.detect_ms, 'event_open': self.active is not None and not self.shadow}
+                'detect_ms': self.detect_ms, 'event_open': self.active is not None and not self.shadow,
+                'people': sum(person.event is not None for person in self.people), 'skipped': self.skipped}
 
 
 class NativeSource:
@@ -286,6 +385,8 @@ class NativeSource:
         self.clock, self.wall = clock, wall
         self.lock = threading.RLock()
         self.sync_lock = threading.Lock()
+        self.claims = {}
+        self.claim_lock = threading.Lock()
         self.watchers = {}
         self.waiting = {}
         self.running = threading.Event()
@@ -378,10 +479,26 @@ class NativeSource:
     def _supervise(self, stopped):
         while not stopped.is_set():
             try:
+                self.expire_shadows()
                 self.sync()
             except Exception:
                 log.exception('Native trigger: camera sync failed')
             stopped.wait(SYNC_SECONDS)
+
+    def expire_shadows(self):
+        """6.12.1: shadow ends by itself after 1 or 24 hours. It counts as off at once (sync then
+        stops its watcher); the stored keys go when no session runs on that camera."""
+        profiles = getattr(self.processor, 'camera_profiles', None)
+        expire = getattr(profiles, 'expire_shadows', None)
+        if expire is None:
+            return []
+        lock = getattr(self.observations, 'lock', None)
+        with lock if lock is not None else threading.Lock():
+            busy = {session.get('camera') for session in getattr(self.observations, 'sessions', {}).values()}
+        ended = expire(busy=busy)
+        for camera in ended:
+            log.info('Shadow measurement on %s ended (its time is over); Frigate keeps waking FaceID', camera)
+        return ended
 
     def stop(self):
         with self.sync_lock:
@@ -408,6 +525,16 @@ class NativeSource:
     def report(self):
         with self.lock:
             return {**self.waiting, **{camera: watcher.report() for camera, watcher in self.watchers.items()}}
+
+    def claim(self, camera, slug, event_id):
+        """7.3.1: True when this event may ask Access1 for this person at this camera: no other
+        event did since the door area was last empty (Watcher.frame releases it)."""
+        with self.claim_lock:
+            return self.claims.setdefault(camera, {}).setdefault(slug, event_id) == event_id
+
+    def release(self, camera):
+        with self.claim_lock:
+            self.claims.pop(camera, None)
 
     def recognized(self, event_id):
         """True when the stream pipeline settled this native event (recognized or ignored)."""

@@ -22,9 +22,9 @@ class ReportingTests(unittest.TestCase):
 
     def test_mqtt_health_reads_client_state_not_webhooks(self):
         for connected in [True,False]:
-            processor=SimpleNamespace(client=SimpleNamespace(is_connected=lambda:connected))
-            self.assertEqual(EventProcessor.mqtt_health(processor),{'connected':connected})
-        self.assertEqual(EventProcessor.mqtt_health(SimpleNamespace(client=None)),{'connected':False})
+            processor=SimpleNamespace(cfg={"mqtt":{"host":"broker"}}, client=SimpleNamespace(is_connected=lambda:connected))
+            self.assertEqual(EventProcessor.mqtt_health(processor),{'connected':connected, 'configured':True})
+        self.assertEqual(EventProcessor.mqtt_health(SimpleNamespace(cfg={}, client=None)),{'connected':False, 'configured':False})
 
     def test_mqtt_rejection_never_announces_success(self):
         processor=SimpleNamespace(_publish_discovery=Mock())

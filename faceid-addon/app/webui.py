@@ -366,12 +366,12 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
     @app.get("/api/unknowns")
     def unknowns():
         clusters = gallery.unknown_clusters(eps=float(cfg["faceid"].get("cluster_eps", 0.45)))
-        frigate_url = cfg["frigate"]["url"].rstrip("/")
+        frigate_url = str((cfg.get("frigate") or {}).get("url") or "").rstrip("/")
         for c in clusters:
             for u in c:
                 if u.pop("has_full", False):
                     u["full_url"] = f"media/unknowns/{u['id']}_full.jpg"
-                elif u.get("event_id"):
+                elif u.get("event_id") and frigate_url:
                     # Backfill-Bestand: Vollbild live aus Frigate (solange Event-Retention reicht)
                     u["full_url"] = f"{frigate_url}/api/events/{u['event_id']}/snapshot.jpg"
         return JSONResponse(clusters)
@@ -570,6 +570,9 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
 
     @app.post("/api/backfill")
     def start_backfill(body: BackfillBody):
+        from .setup_wizard import frigate_configured
+        if not frigate_configured(cfg):
+            raise HTTPException(409, "History scanning requires a configured Frigate connection")
         if backfill_state["running"]:
             raise HTTPException(409, "History scan already running")
         days = max(1, min(int(body.days), 60))
@@ -2057,6 +2060,7 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
                 "watchdog": (processor.runtime_health.report()
                              if getattr(processor, "runtime_health", None) else None),
                 "frigate": {
+                    "configured": bool(getattr(processor.frigate, "configured", False)),
                     "secure_mode": processor.frigate.secure_mode,
                     "authenticated": bool(processor.frigate.username),
                     "tls_verified": bool(processor.frigate.verify_tls),

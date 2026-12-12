@@ -108,18 +108,19 @@ class LagToggleTests(unittest.TestCase):
         self.assertEqual(reader.rejections.get("buffering_growth", 0), 0)
         self.assertGreater(reader.drift_ms, 2000)
 
-    def test_follow_can_accept_a_slow_decoder_that_strict_rejects(self):
+    def test_follow_and_strict_reject_decoder_lag_above_drift_limit(self):
         for strict in (False, True):
             reader = LiveFrameReader("rtsp://fixture/front")
             reader.strict_lag = strict
             for n in range(1, 751):
                 reader.note_read(.126)
                 accepted = reader.accept_position(n * 120, 100 + n * .126, 100)
-            self.assertEqual(accepted, not strict)
+            self.assertFalse(accepted)
             if strict:
                 self.assertGreater(reader.lag_ms, 4400)
             else:
-                self.assertLess(reader.lag_ms, 550)
+                self.assertGreater(reader.lag_ms, 2000)
+                self.assertLessEqual(reader.drift_rate, 25)
 
     def test_strict_check_is_the_695_rule(self):
         reader = LiveFrameReader("rtsp://fixture/front")

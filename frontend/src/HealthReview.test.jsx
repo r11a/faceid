@@ -241,3 +241,13 @@ describe("transient image delivery", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 });
+
+it("treats absent optional connections as unconfigured instead of faults", () => {
+  resources({health:{engine:{providers:["CPU"]},mqtt:{configured:false,connected:false}},"system-report":{frigate:{configured:false,reachable:false},mqtt:{configured:false,connected:false}},users:{users:[]}});
+  const healthHtml=renderToStaticMarkup(<HealthPage />);
+  expect(healthHtml).not.toContain('class="bad"');
+  expect(healthHtml).toContain('אופציונלי · לא הוגדר');
+  const automationHtml=renderToStaticMarkup(<AutomationsPage />);
+  expect(automationHtml).not.toContain('דורש טיפול');
+  expect(automationHtml).toContain('MQTT אופציונלי');
+});

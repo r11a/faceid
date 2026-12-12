@@ -3,6 +3,7 @@ import { Camera, CheckCircle2, CircleAlert, DoorOpen, Play, Plug, RotateCcw, Sca
 import { api } from "../api.js";
 import { useResource } from "../hooks.js";
 import { IntercomPage, LiveFrame } from "./Security.jsx";
+import { ReadinessLines, VIEW_RESULTS } from "./setupChecks.jsx";
 import { CameraCheck } from "./CameraCheck.jsx";
 import { Badge, ErrorState, Loading, PageHeader, Panel, percent, useToast } from "../ui.jsx";
 
@@ -64,14 +65,14 @@ export function ConnectStep({ discovery, reload }) {
     const mqtt = { host: form.host.trim(), port: Number(form.port) };
     if (form.user) mqtt.user = form.user;
     if (form.mqtt_password) mqtt.password = form.mqtt_password;
-    const result = await setupApi("apply", { connection: mqtt.host ? { frigate, mqtt } : { frigate } });
+    const result = await setupApi("apply", { connection: { frigate, mqtt } });
     setRestart(Boolean(result?.restart_required)); reload();
   }, "החיבור נשמר");
   const f = discovery.frigate, m = discovery.mqtt, s = discovery.system;
   return <Panel>
     <div className="health-list">
-      <Row ok={f.reachable} title="Frigate" text={f.reachable ? `מחובר: ${f.url} · ${f.cameras.length} מצלמות` : f.configured ? `לא ניתן לקרוא את Frigate בכתובת ${f.url}` : "לא הוגדרה כתובת"} />
-      <Row ok={m.configured} title="MQTT" text={m.configured ? `ברוקר: ${m.host}:${m.port}` : "לא הוגדר ברוקר. התקינו את Mosquitto או הזינו ברוקר"} />
+      <Row ok={f.reachable} title="Frigate (אופציונלי)" text={f.reachable ? `מחובר: ${f.url} · ${f.cameras.length} מצלמות` : f.configured ? `לא ניתן לקרוא את Frigate בכתובת ${f.url}` : "לא הוגדרה כתובת"} />
+      <Row ok={m.configured} title="MQTT" text={m.configured ? `ברוקר: ${m.host}:${m.port}` : "אופציונלי · מצלמות ישירות פועלות ללא MQTT"} />
       <Row ok={s.gpu_device} title="מאיץ גרפי" text={s.gpu_device ? `GPU זמין · מנוע ${s.backend || "—"}` : `אין GPU: זיהוי ופענוח במעבד · מנוע ${s.backend || "—"}`} />
       {f.reachable && !f.topic_prefix_matches && <Row ok={false} title="קידומת MQTT של Frigate" text={`Frigate משתמש ב־${f.topic_prefix}; עדכנו את frigate_topic_prefix בהגדרות התוסף`} />}
     </div>
@@ -86,29 +87,59 @@ export function ConnectStep({ discovery, reload }) {
         <label>משתמש MQTT<input value={form.user} onChange={set("user")} placeholder={m.user_set ? "ללא שינוי" : "אופציונלי"} dir="ltr" /></label>
         <label>סיסמת MQTT<input type="password" value={form.mqtt_password} onChange={set("mqtt_password")} placeholder={m.password_set ? "ללא שינוי" : "אופציונלי"} dir="ltr" /></label>
       </div>
-      <button className="button primary" disabled={busy || !form.url.trim()} onClick={save}>שמירת חיבור</button>
+      <button className="button primary" disabled={busy} onClick={save}>שמירת חיבור</button>
     </details>
     <RestartNotice show={restart} />
   </Panel>;
 }
 
+export function FrigateSetupCard({ item, onApplied }) {
+  const [trust, setTrust] = useState(false);
+  const [view, setView] = useState(false);
+  const [result, setResult] = useState(null);
+  const [busy, run] = useAction();
+  useEffect(() => { setTrust(false); setView(false); setResult(null); }, [item?.camera]);
+  if (!item) return null;
+  const proposal = item.proposal;
+  const hard = item.blockers.some(code => ["camera_disabled", "person_not_tracked", "no_restream"].includes(code));
+  const apply = () => run(async () => {
+    const value = await setupApi(`cameras/${encodeURIComponent(item.camera)}/use-frigate`, { trust: true, view_confirmed: view });
+    setResult(value); onApplied?.();
+  }, "הגדרות Frigate הוחלו");
+  return <div className="verify-box"><h4>מוכנות לזיהוי</h4>
+    <ReadinessLines item={item} />
+    {proposal && <>
+      <h4>שימוש בהגדרות של Frigate</h4>
+      <small>FaceID יגדיר במצלמה זו: מקור Restream <b dir="ltr">{proposal.restream}</b> (הזרם ש־Frigate מציג) ואמון ברשת המקומית{proposal.approve_view ? ", ואישור התמונה אם סימנתם שהיא נכונה" : ""}.</small>
+      <label className="face-check"><input type="checkbox" checked={trust} disabled={busy} aria-label="אמון ברשת המקומית" onChange={event => setTrust(event.target.checked)} />
+        <span><b>אמון ברשת המקומית</b><small>FaceID יקרא את הווידאו מ־Frigate ברשת המקומית, ללא הצפנה. סמנו רק אם הרשת בין FaceID ל־Frigate פרטית.</small></span></label>
+      {proposal.approve_view && <label className="face-check"><input type="checkbox" checked={view} disabled={busy} aria-label="התמונה נכונה" onChange={event => setView(event.target.checked)} />
+        <span><b>התמונה מראה את אזור הכניסה כרגיל</b><small>מאשר את המצלמה (התאמה מהירה לתיבת האדם של Frigate) כשצורת הזרם תואמת לגודל הזיהוי.</small></span></label>}
+      {hard && <small>תקנו קודם את הבעיה ב־Frigate (למעלה).</small>}
+      <button className="button primary" disabled={busy || !trust || hard} onClick={apply}>השתמש בהגדרות של Frigate</button>
+    </>}
+    {result?.view && <small>{VIEW_RESULTS[result.view] || result.view}</small>}
+  </div>;
+}
+
 const TRIGGER_STATES = {
-  connecting: "מתחבר לזרם", no_face: "פעיל · אין פנים", face: "פעיל · פנים באזור הדלת", two_faces: "פעיל · יותר מאדם אחד",
-  unavailable: "אין תמונה מהזרם", capacity: "אין מקום לזרם נוסף (עד 2 מצלמות)", error: "תקלה: מנסה שוב",
+  same_person_at_door: "האדם כבר זוהה · ממתין לעזיבה", others_at_door: "אנשים נוספים באזור הדלת", connecting: "מתחבר לזרם", no_face: "פעיל · אין פנים", face: "פעיל · פנים באזור הדלת", two_faces: "פעיל · יותר מאדם אחד",
+  unavailable: "אין תמונה מהזרם", faces: "פעיל · כמה אנשים באזור הדלת, כל אחד בנפרד", capacity: "אין מקום לזרם נוסף", error: "תקלה: מנסה שוב",
 };
-const WAKEUPS = [["frigate", "Frigate מעיר"], ["native", "FaceID מעיר"], ["shadow", "Frigate מעיר + מדידת FaceID (צל)"]];
+const WAKEUPS = [["frigate", "Frigate מעיר"], ["native", "FaceID מעיר"], ["shadow1", "מדידת צל לשעה"], ["shadow24", "מדידת צל ל־24 שעות"]];
 
 // 6.10.0: what wakes FaceID on each camera, and cameras FaceID reads directly (not in Frigate).
-export function FaceIdCameras({ frigateCameras, reload }) {
+export function FaceIdCameras({ frigateCameras, reload, selectedCamera }) {
   const native = useResource("setup/native", { poll: 5000 });
   const [busy, run] = useAction();
   const [form, setForm] = useState({ name: "", url: "" });
   if (!native.data) return null;
-  const { direct_cameras: direct, triggers, wakeup: wakeups = {} } = native.data;
+  const { direct_cameras: allDirect, triggers, wakeup: wakeups = {} } = native.data;
+  const direct = selectedCamera ? allDirect.filter(camera => camera === selectedCamera) : allDirect;
   const wakeup = (camera, value) => run(async () => {
-    await setupApi(`cameras/${encodeURIComponent(camera)}/wakeup`, value === "shadow"
-      ? { event_source: "frigate", native_shadow: true } : { event_source: value, native_shadow: false });
-    native.reload();
+    await setupApi(`cameras/${encodeURIComponent(camera)}/wakeup`, value.startsWith("shadow")
+      ? { event_source: "frigate", native_shadow: true, shadow_hours: value === "shadow24" ? 24 : 1 } : { event_source: value, native_shadow: false });
+    native.reload(); reload();
   }, "ההתעוררות עודכנה");
   const delayControl = camera => {
     const seconds = wakeups[camera]?.rewake_seconds || 0;
@@ -132,16 +163,16 @@ export function FaceIdCameras({ frigateCameras, reload }) {
     native.reload(); reload();
   }, "המצלמה הוסרה מ־FaceID");
   const state = camera => triggers[camera] ? `${TRIGGER_STATES[triggers[camera].state] || triggers[camera].state}${triggers[camera].detect_ms ? ` · ${triggers[camera].detect_ms} ms לפריים` : ""}` : "לא פעיל";
-  const used = frigateCameras.filter(camera => camera.used_by_faceid && !direct.includes(camera.camera));
+  const used = frigateCameras.filter(camera => camera.used_by_faceid && !direct.includes(camera.camera) && (!selectedCamera || selectedCamera === camera.camera));
   return <div className="verify-box"><h4>מה מעיר את FaceID</h4>
-    <small>FaceID מעיר: גלאי הפנים של FaceID מסתכל על הזרם כמה פעמים בשנייה ומתחיל זיהוי כשיש פנים אחדות באזור הדלת. צל: Frigate ממשיך להעיר, ו־FaceID רק רושם בהקלטת הזיהוי מתי היה מתעורר (להשוואה). דורש מקור זרם (Restream או RTSP ישיר) ואמון ברשת המקומית.</small>
+    <small>FaceID מעיר: גלאי הפנים של FaceID מסתכל על הזרם כמה פעמים בשנייה ומתחיל זיהוי נפרד לכל אדם באזור הדלת. צל: Frigate ממשיך להעיר, ו־FaceID רק רושם בהקלטת הזיהוי מתי היה מתעורר (להשוואה). דורש מקור זרם (Restream או RTSP ישיר) ואמון ברשת המקומית.</small>
     <small>אפשר להגדיר עד {native.data.max_cameras} מצלמות במצבי FaceID וצל יחד. במצב FaceID הזרם נשאר פתוח. המתנה אחרי זיהוי חלה על כל מי שמגיע למצלמה, וברירת המחדל היא ללא המתנה.</small>
     <div className="health-list">
       {used.map(camera => {
         const current = wakeups[camera.camera] || {};
-        const value = current.event_source === "native" ? "native" : current.native_shadow ? "shadow" : "frigate";
+        const value = current.event_source === "native" ? "native" : current.native_shadow ? (current.native_shadow_hours === 24 ? "shadow24" : "shadow1") : "frigate";
         return <div className="setting-row" key={camera.camera}>
-          <div><b dir="ltr">{camera.camera}</b><span>Frigate מקליט{value !== "frigate" ? ` · ${state(camera.camera)}` : ""}</span></div>
+          <div><b dir="ltr">{camera.camera}</b><span>Frigate מקליט{value !== "frigate" ? ` · ${state(camera.camera)}${current.native_shadow_until && current.native_shadow ? ` · צל עד ${new Date(current.native_shadow_until * 1000).toLocaleTimeString("he-IL")}` : ""}` : ""}</span></div>
           <select value={value} disabled={busy} aria-label={`התעוררות ב־${camera.camera}`} onChange={event => wakeup(camera.camera, event.target.value)}>
             {WAKEUPS.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select>
           {value === "native" && delayControl(camera.camera)}</div>;
@@ -151,13 +182,13 @@ export function FaceIdCameras({ frigateCameras, reload }) {
         {delayControl(camera)}
         <button className="button danger-ghost" disabled={busy} onClick={() => remove(camera)}>הסרה</button></div>)}
     </div>
-    <h4>הוספת מצלמה ל־FaceID בלבד</h4>
+    {!selectedCamera && <><h4>הוספת מצלמה ל־FaceID בלבד</h4>
     <small>מצלמה או ערוץ NVR שאינם ב־Frigate: FaceID קורא את הזרם הראשי ומתעורר בעצמו. כתובת RTSP פרטית (פורט 554 או 8554). הכתובת נשמרת ב־FaceID ואינה מוצגת שוב.</small>
     <div className="button-row">
       <input dir="ltr" placeholder="שם המצלמה" aria-label="שם המצלמה" value={form.name} disabled={busy} onChange={event => setForm({ ...form, name: event.target.value })} />
       <input dir="ltr" type="password" autoComplete="off" placeholder="rtsp://user:pass@192.168.1.20:554/..." aria-label="כתובת RTSP" value={form.url} disabled={busy} onChange={event => setForm({ ...form, url: event.target.value })} />
       <button className="button primary" disabled={busy || !form.name.trim() || !form.url.trim()} onClick={add}>הוספה</button>
-    </div>
+    </div></>}
   </div>;
 }
 
@@ -302,6 +333,9 @@ export function SetupPage({ navigate }) {
   const discovery = useResource("setup/discover");
   const native = useResource("setup/native");
   const studio = useResource("cameras/studio?days=7");
+  const readiness = useResource("setup/readiness", { poll: 5000 });
+  const [trustFrigate, setTrustFrigate] = useState(false);
+  const [acknowledge, setAcknowledge] = useState(false);
   const walkTest = useResource("setup/walk-test", { poll: 2000 });
   const [busy, run] = useAction();
   const query = new URLSearchParams((globalThis.location?.hash || "").split("?")[1] || "");
@@ -321,6 +355,8 @@ export function SetupPage({ navigate }) {
   const walk = walkTest.data;
   if (selected && cameras.includes(selected)) return <CameraCheck key={selected} camera={selected}
     profile={studio.data?.cameras?.find(item => item.camera === selected)} direct={direct.includes(selected)}
+    wake={<FaceIdCameras selectedCamera={selected} frigateCameras={discovery.data.frigate.cameras} reload={reload} />}
+    readiness={<FrigateSetupCard item={readiness.data?.cameras?.find(item => item.camera === selected)} onApplied={() => { reload(); readiness.reload(); }} />}
     setup={setupApi} walkTest={walkTest} onSaved={reload} onClose={close}
     advanced={<><ViewStep selectedCamera={selected} discovery={discovery.data} status={status.data} reload={reload} reloadStatus={status.reload} /><IntercomPage fixedCamera={selected} compact /></>} />;
   return <section className="setup-product">
@@ -330,6 +366,7 @@ export function SetupPage({ navigate }) {
       <button className="button secondary" onClick={() => startCamera(walk.camera)}>חזרה לבדיקה</button>
       <button className="button secondary" disabled={busy} onClick={() => run(async () => { await setupApi("walk-test/stop", { camera: walk.camera, started_at: walk.started_at }); walkTest.reload(); })}>עצירת בדיקה</button></div>}
     {(!discovery.data?.frigate?.reachable || !discovery.data?.mqtt?.configured) && <ConnectStep discovery={discovery.data} reload={reload} />}
+    <FaceIdCameras frigateCameras={discovery.data.frigate.cameras} reload={reload} />
     <Panel><div className="panel-heading"><h2>המצלמות שלך</h2><span className="muted">הגדרה ובדיקה במקום אחד</span></div>
       <div className="setup-camera-list">{cameras.map(name => {
         const camera = discovery.data.frigate.cameras.find(item => item.camera === name);
@@ -345,10 +382,21 @@ export function SetupPage({ navigate }) {
     <Panel><div className="setup-next-actions"><div><Users /><h2>מי צריך להיות מזוהה?</h2><p className="muted">הוסף אנשים ותמונות ברורות. אפשר לעדכן אותם בכל עת.</p><button className="button secondary" onClick={() => navigate("people")}>ניהול אנשים</button></div>
       <div><DoorOpen /><h2>בקרת כניסה</h2><p className="muted">חיבור אופציונלי. זיהוי אנשים זמין גם ללא בקרת כניסה.</p><button className="button secondary" onClick={() => navigate("access1")}>חיבור בקרת כניסה</button></div></div></Panel>
     <details className="camera-check-service" onToggle={event => setServiceOpen(event.currentTarget.open)}><summary>חיבורים וכלי התקנה מתקדמים</summary>
-      {serviceOpen && <><ConnectStep discovery={discovery.data} reload={reload} /><FaceIdCameras frigateCameras={discovery.data.frigate.cameras} reload={reload} />
+      {serviceOpen && <><ConnectStep discovery={discovery.data} reload={reload} />
       <SiteTransfer reloadStatus={status.reload} />
       {status.data.rollback_available && <button className="button secondary" disabled={busy} onClick={() => run(async () => { await setupApi("rollback", {}); reload(); }, "השינוי האחרון בוטל")}>ביטול שינוי ההגדרה האחרון</button>}</>}
     </details>
-    {status.data.state !== "completed" && <div className="button-row"><button className="button primary" disabled={busy || Boolean(status.data.setup_mode?.length)} onClick={() => run(async () => { await setupApi("complete", {}); status.reload(); navigate("home"); })}>סיום הגדרה</button></div>}
+    {readiness.data?.cameras?.some(item => item.proposal) && <Panel><h3>שימוש בזרם המוגדר ב־Frigate</h3>
+      <label><input type="checkbox" checked={trustFrigate} onChange={event => setTrustFrigate(event.target.checked)} />אני נותן אמון ברשת הווידאו המקומית</label>
+      {readiness.data.cameras.filter(item => item.proposal).map(item => <button key={item.camera} className="button secondary" disabled={busy || !trustFrigate} onClick={() => run(async () => {
+        await setupApi(`cameras/${encodeURIComponent(item.camera)}/use-frigate`, { trust: true }); reload(); readiness.reload();
+      })}>שימוש בזרם של {item.camera}</button>)}
+      <p className="muted">אחרי השמירה, פתחו הגדרה ובדיקה כדי לאשר את התמונה.</p>
+    </Panel>}
+    {readiness.data && !readiness.data.can_finish && <Panel><h3>בדיקות שנותרו</h3>
+      {readiness.data.blockers.map((item, index) => <p key={index}>{item.camera ? `${item.camera}: ` : ''}{{camera_not_ready:'המצלמה דורשת הגדרה',walk_test_needed:'נדרשת בדיקת זיהוי',no_camera:'לא הוגדרה מצלמה',people_needed:'נדרש אדם עם לפחות שלוש תמונות'}[item.reason] || item.reason}</p>)}
+      <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)} />הבנתי שהבדיקות לא הושלמו; סיום ההגדרה אינו אישור שהזיהוי או בקרת הכניסה מוכנים.</label>
+    </Panel>}
+    {status.data.state !== "completed" && <div className="button-row"><button className="button primary" disabled={busy || !readiness.data || (!readiness.data.can_finish && !acknowledge)} onClick={() => run(async () => { await setupApi("complete", acknowledge ? { acknowledge_incomplete: true } : {}); status.reload(); navigate("home"); })}>סיום הגדרה</button></div>}
   </section>;
 }

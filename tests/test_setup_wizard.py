@@ -146,7 +146,7 @@ class ConnectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)
             cfg = {"frigate": {"url": "https://192.168.1.10:8971", "username": "a"}, "mqtt": {"host": ""}}
-            self.assertEqual(setup.missing_connections(cfg), ["mqtt"])
+            self.assertEqual(setup.missing_connections(cfg), [])
             (data / setup.CONNECTION_FILE).write_text(json.dumps(
                 {"frigate": {"url": "http://frigate:5000", "password": ""},
                  "mqtt": {"host": "core-mosquitto", "port": 1883}}))
@@ -154,7 +154,7 @@ class ConnectionTests(unittest.TestCase):
             self.assertEqual(cfg["frigate"], {"url": "http://frigate:5000", "username": "a"})
             self.assertEqual(setup.missing_connections(cfg), [])
             self.assertEqual(setup.missing_connections({"frigate": {"url": "ftp://x"}, "mqtt": {"host": "m"}}),
-                             ["frigate"])
+                             [])
 
     def test_connection_secrets_and_setup_files_stay_out_of_the_gallery_backup(self):
         import io

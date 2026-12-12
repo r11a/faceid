@@ -214,12 +214,14 @@ def main():
     processor.camera_profiles = CameraProfiles(
         data_dir / "camera_profiles.json", default_min_face_px=processor.min_face_px
     )
+    processor.camera_profiles.expire_shadows()
     live_frames.CAMERA_DECODE = processor.camera_profiles.decode_map()
     if frigate is not None:
         frigate.restream_overrides = processor.camera_profiles.restream_map()  # 6.9.8 stream picker
     from .face_search import recognition_active
     processor.setup_missing = setup_missing
-    processor.setup_walk_test = setup_wizard.WalkTest()
+    processor.setup_walk_test = setup_wizard.WalkTest(
+        revision=lambda camera: setup_wizard.walk_profile_revision(processor.camera_profiles, camera))
     processor.setup_geometry = setup_wizard.GeometryMonitor(
         data_dir, setup_state, frigate, processor.camera_profiles,
         enabled=processor.camera_enabled, busy=lambda: recognition_active(processor))
@@ -279,7 +281,7 @@ def main():
                     " and ".join(name.upper() if name == "mqtt" else name.capitalize() for name in setup_missing))
     elif not start_operational_services(processor,start_connector):
         log.warning('DIAGNOSTIC-ONLY BUILD: automatic recognition and Access1 connector are NOT started; saved settings unchanged')
-    if "frigate" not in setup_missing:
+    if setup_wizard.frigate_configured(cfg):
         processor.setup_geometry.start()
     if not setup_missing and not DIAGNOSTIC_ONLY:
         from .keep_open import KeepOpen

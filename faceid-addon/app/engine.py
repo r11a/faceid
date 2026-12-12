@@ -712,6 +712,7 @@ class FaceEngine:
             record['processing_started_monotonic'] = started
             record['processing_age_ms'] = (started-record['arrived'])*1000
             record['detection_scheduler_wait_ms'] = (scheduled-queued)*1000
+            record['detection_blocked_by'] = self._lock.top_blocker()
             if admit is not None and not admit(record):
                 record['processing_rejected'] = 'duplicate_frame'
                 with self._metrics_lock:

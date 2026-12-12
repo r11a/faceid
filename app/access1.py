@@ -210,7 +210,15 @@ class Access1Integration:
             retained=set() if configured else set(old) - old_direct
             if direct is None:
                 retained.update(old_direct)
-            updated={name:old.get(name) or str(uuid4()) for name in visible | retained}
+            # 7.1.0: a name that moves between a FaceID-only camera and a Frigate camera
+            # is another physical camera; a new ID makes Access1 ask for its door again.
+            # Only when both catalogues are known and ownership was recorded before.
+            moved=set()
+            if configured and direct is not None and 'direct_cameras' in self.config:
+                moved={name for name in old if (name in old_direct and name in frigate_names)
+                       or (name not in old_direct and name in direct and name not in frigate_names)}
+            updated={name:(str(uuid4()) if name in moved else old.get(name) or str(uuid4()))
+                     for name in visible | retained}
             direct_names=sorted((old_direct if direct is None else direct) - frigate_names)
             if updated!=old or direct_names!=sorted(old_direct):
                 self.config.update(cameras=updated,direct_cameras=direct_names)

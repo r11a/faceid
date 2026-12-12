@@ -6,7 +6,7 @@ import threading
 import requests
 from fastapi import Depends, HTTPException
 
-from .camera_profiles import MAX_NATIVE_CAMERAS, NATIVE_KEYS
+from .camera_profiles import MAX_NATIVE_CAMERAS, NATIVE_KEYS, SHADOW_KEYS
 from . import live_frames
 from . import setup_wizard as setup
 from .access1_admin import require_setup_admin
@@ -38,6 +38,7 @@ def register(app, cfg, engine, gallery, processor, data_dir):
         value = state.read()
         return {"schema_version": value["schema_version"], "state": value["state"],
                 "completed_at": value.get("completed_at"),
+                "incomplete_checks": value.get("incomplete_checks", []),
                 "setup_mode": list(getattr(processor, "setup_missing", []) or []),
                 "cameras": [setup.camera_status(value, camera) for camera in sorted(value["cameras"])],
                 "rollback_available": setup.rollback_available(data_dir)}
@@ -71,7 +72,7 @@ def register(app, cfg, engine, gallery, processor, data_dir):
         store = profiles_store()
         native = native_source()
         return {"max_cameras": MAX_NATIVE_CAMERAS, "direct_cameras": store.direct_cameras(),
-                "wakeup": {camera: {key: profile[key] for key in NATIVE_KEYS}
+                "wakeup": {camera: {key: profile[key] for key in (*NATIVE_KEYS, *SHADOW_KEYS)}
                            for camera in sorted(store.all()) for profile in (store.get(camera),)},
                 "triggers": native.report() if native is not None else {},
                 "running": bool(native is not None and native.running.is_set())}
@@ -106,7 +107,8 @@ def register(app, cfg, engine, gallery, processor, data_dir):
             result = profiles_store().set_wakeup(camera, event_source=body.get("event_source"),
                                                  native_shadow=body.get("native_shadow"),
                                                  trigger_fps=body.get("trigger_fps"),
-                                                 rewake_seconds=body.get("rewake_seconds"))
+                                                 rewake_seconds=body.get("rewake_seconds"),
+                                                 shadow_hours=body.get("shadow_hours"))
         except LookupError as exc:
             raise HTTPException(404, str(exc)) from None
         except ValueError as exc:
@@ -114,7 +116,20 @@ def register(app, cfg, engine, gallery, processor, data_dir):
         native_sync()
         log.info("setup: %s wake-up %s%s", camera, result["event_source"],
                  " (shadow)" if result["native_shadow"] else "")
-        return {key: result[key] for key in ("camera", *NATIVE_KEYS)}
+        return {key: result[key] for key in ("camera", *NATIVE_KEYS, *SHADOW_KEYS)}
+
+    @app.post("/api/setup/cameras/{camera}/role", dependencies=admin)
+    def camera_role(camera: str, body: dict):
+        """7.2.0: the camera check saves only the camera's role (its mode stays as it was)."""
+        known_camera(camera)
+        try:
+            result = profiles_store().set_role(camera, body.get("role"))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except OSError:
+            raise HTTPException(503, "Camera profiles are unavailable") from None
+        log.info("setup: %s role %s", camera, result.get("role"))
+        return {"camera": camera, "role": result.get("role"), "mode": result.get("mode")}
 
     def refresh_streams(profiles):
         if profiles is not None:
@@ -127,7 +142,16 @@ def register(app, cfg, engine, gallery, processor, data_dir):
     def setup_probe(camera: str, body: dict | None = None):
         known_camera(camera)
         alias = (body or {}).get("alias")
-        if alias is None:
+        profiles = getattr(processor, "camera_profiles", None)
+        profile, direct_url, _ = profiles.observation_config(camera) if profiles else ({}, "", None)
+        direct = profile.get("observation_source") == "direct_rtsp"
+        if direct:
+            if alias is not None:
+                raise HTTPException(400, "Direct cameras do not use Frigate restream aliases")
+            if not profile.get("trust_local_video_network") or not direct_url:
+                raise HTTPException(409, "Direct camera stream is not configured or trusted")
+            url = direct_url
+        elif alias is None:
             url = processor.frigate.live_url(camera)
         else:
             # 6.9.8 stream picker: only a restream listed for this camera may be probed.
@@ -141,6 +165,8 @@ def register(app, cfg, engine, gallery, processor, data_dir):
         if not result.get("ok"):
             # Manual fallback: the operator enters width / fps / codec instead.
             return {**result, "manual": True}
+        if direct:
+            return {**result, "recommendation": setup.recommend(result), "box_matching": None, "detect": {}}
         detect = (((processor.frigate.config() or {}).get("cameras") or {}).get(camera) or {}).get("detect") or {}
         box = setup.box_mapping_ok(result["width"], result["height"], detect.get("width"), detect.get("height"))
         return {**result, "recommendation": setup.recommend(result), "box_matching": box,
@@ -238,10 +264,89 @@ def register(app, cfg, engine, gallery, processor, data_dir):
             log.info("setup: site imported: %s", ", ".join(result["applied"]))
         return result
 
+    # 6.11.0: per-camera readiness, "Use Frigate's setup", and a Finish that needs proof.
+    def readiness():
+        frigate = getattr(processor, "frigate", None)
+        config = frigate.config() if frigate is not None else None
+        found = {item["camera"]: item for item in setup.frigate_cameras(
+            config, enabled, getattr(frigate, "restream_overrides", None))} if config else {}
+        profiles = getattr(processor, "camera_profiles", None)
+        value = state.read()
+        test = getattr(processor, "setup_walk_test", None)
+        proven = getattr(test, "proven", set())
+        box_option = bool(getattr(processor, "box_association", False))
+        cameras = []
+        names = set(name for name, item in found.items() if item["used_by_faceid"])
+        names.update(name for name in (profiles.all() if profiles else {}) if enabled(name))
+        for camera in sorted(names):
+            profile = profiles.get(camera) if profiles is not None else {}
+            view = setup.camera_status(value, camera)["status"] if camera in value["cameras"] else "unvalidated"
+            item = setup.camera_readiness(camera, found.get(camera), profile, view, box_option, camera in proven)
+            if profile.get("observation_source") != "direct_rtsp" and camera not in found:
+                item["blockers"].append("frigate_unavailable")
+            if profile.get("event_source", "frigate") == "frigate" and not (cfg.get("mqtt") or {}).get("host"):
+                item["blockers"].append("mqtt_needed")
+            item["ready"] = not item["blockers"]
+            cameras.append(item)
+        persons = gallery.persons() if gallery is not None else {}
+        return {"frigate_reachable": config is not None, "cameras": cameras,
+                "people": {"persons": len(persons), "ready": any(
+                    int((p or {}).get("count", 0)) >= setup.MIN_PERSON_PHOTOS for p in persons.values())},
+                **setup.finish_check(cameras, persons)}
+
+    @app.get("/api/setup/readiness", dependencies=admin)
+    def setup_readiness():
+        return readiness()
+
+    @app.post("/api/setup/cameras/{camera}/use-frigate", dependencies=admin)
+    def setup_use_frigate(camera: str, body: dict):
+        known_camera(camera)
+        if body.get("trust") is not True:
+            raise HTTPException(400, "Tick 'trust the local video network' to use the stream")
+        item = next((entry for entry in readiness()["cameras"] if entry["camera"] == camera), None)
+        if item is None or item["proposal"] is None:
+            raise HTTPException(409, "Nothing to apply for this camera")
+        hard = [reason for reason in item["blockers"] if reason in setup.HARD_BLOCKERS]
+        if hard:
+            raise HTTPException(409, "Fix in Frigate first: " + ", ".join(hard))
+        profiles = getattr(processor, "camera_profiles", None)
+        try:
+            setup.apply_setup(data_dir, profiles, {"sources": {camera: {
+                "observation_source": "frigate_restream", "trust_local_video_network": True}}})
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        refresh_streams(profiles)
+        view = None
+        monitor = geometry()
+        if item["proposal"]["approve_view"] and body.get("view_confirmed") is True and monitor is not None:
+            # The operator confirmed the picture; approval only when Frigate's box maps onto this stream.
+            probe = setup.probe_stream(processor.frigate.live_url(camera))
+            detect = (((processor.frigate.config() or {}).get("cameras") or {}).get(camera) or {}).get("detect") or {}
+            box = setup.box_mapping_ok(probe.get("width"), probe.get("height"), detect.get("width"),
+                                       detect.get("height")) if probe.get("ok") else None
+            if box:
+                try:
+                    monitor.accept(camera)
+                    view = "approved"
+                except LookupError:
+                    view = "probe_failed"
+            else:
+                view = "shape_mismatch" if box is False else "probe_failed"
+        log.info("setup: %s uses Frigate's setup (restream %s, local video trust confirmed%s)",
+                 camera, item["proposal"]["restream"], f", view {view}" if view else "")
+        return {"camera": camera, "view": view,
+                "readiness": next(entry for entry in readiness()["cameras"] if entry["camera"] == camera)}
+
     @app.post("/api/setup/complete", dependencies=admin)
-    def setup_complete():
+    def setup_complete(body: dict | None = None):
         import time
-        value = state.update(lambda v: v.update(state="completed", completed_at=time.time()))
+        check = readiness()
+        override = (body or {}).get("acknowledge_incomplete") is True
+        if not check["can_finish"] and not override:
+            raise HTTPException(409, {"message": "Setup checks are incomplete", "blockers": check["blockers"]})
+        if override:
+            log.warning("Setup completed with explicitly acknowledged incomplete checks: %s", check["blockers"])
+        value = state.update(lambda v: v.update(state="completed", completed_at=time.time(), incomplete_checks=check["blockers"] if override else []))
         return {"state": value["state"], "completed_at": value["completed_at"]}
 
     @app.get("/api/setup/effective", dependencies=admin)

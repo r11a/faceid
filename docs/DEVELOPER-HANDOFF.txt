@@ -1,3 +1,5 @@
+FaceID 7.4.1: full reviewed package integration; see docs/RELEASE-7.4.1-HE.md and CHANGELOG.md. Preserve strict freshness, access proof, three-frame liveness, FP16 default. Native claims release only on continuous trusted absence. Audit WAL uses NORMAL; Access1 durability remains unchanged. Site acceptance is still required.
+
 7.4.0: selective Claude 7.3.1 integration. Read docs/CLAUDE-7.3.1-REVIEW.md and CHANGELOG.md for adopted/deferred scope. f16 is the requested default on capable GPUs, with f32 fallback/override; no live-site changes.
 
 FaceID 7.0.2 development handoff — 2026-12-10

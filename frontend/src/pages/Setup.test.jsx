@@ -48,7 +48,7 @@ const mount = async (kind = "setup") => {
 };
 beforeEach(() => {
   vi.stubGlobal("location", { hash: "#/setup" }); navigate.mockReset(); api.mockReset().mockResolvedValue({});
-  Object.assign(resources, { "setup/status": resource(status), "setup/discover": resource(discovery), "setup/effective": resource(effective),
+  Object.assign(resources, { "setup/readiness": resource({can_finish:true,blockers:[],cameras:[]}), "setup/status": resource(status), "setup/discover": resource(discovery), "setup/effective": resource(effective),
     "cameras/studio?days=7": resource({ cameras: [{ camera: "Enterance", role: "entry" }] }),
     "setup/walk-test": resource({ active: false, camera: null, results: [] }), health: resource({ persons: 4 }),
     "setup/native": resource({ max_cameras: 2, direct_cameras: ["nvr_ch1"], running: true, triggers: {},
@@ -112,8 +112,8 @@ it("retains manual stream settings after an unavailable probe", async () => {
 });
 it("retains source configuration for FaceID-only cameras", async () => {
   await mount("native"); const choice = renderer.root.findByProps({ "aria-label": "התעוררות ב־Enterance" });
-  await act(async () => choice.props.onChange({ target: { value: "shadow" } }));
-  expect(api).toHaveBeenCalledWith("setup/cameras/Enterance/wakeup", expect.objectContaining({ body: JSON.stringify({ event_source: "frigate", native_shadow: true }) }));
+  await act(async () => choice.props.onChange({ target: { value: "shadow1" } }));
+  expect(api).toHaveBeenCalledWith("setup/cameras/Enterance/wakeup", expect.objectContaining({ body: JSON.stringify({ event_source: "frigate", native_shadow: true, shadow_hours: 1 }) }));
 });
 it("previews an imported site before making any persistent change", async () => {
   const site = { format: "faceid-site", version: 1, settings: { stream_warm_seconds: 60 }, cameras: {} };
@@ -122,4 +122,21 @@ it("previews an imported site before making any persistent change", async () => 
   await act(async () => renderer.root.findByProps({ type: "file" }).props.onChange({ target: { files: [{ text: async () => JSON.stringify(site) }] } }));
   expect(JSON.parse(api.mock.calls[0][1].body)).toEqual({ site, apply: false });
   await click("החל את השינויים"); expect(JSON.parse(api.mock.calls[1][1].body)).toEqual({ site, apply: true });
+});
+
+it("requires explicit acknowledgement before finishing incomplete checks", async () => {
+  resources["setup/readiness"] = resource({ can_finish: false, blockers: [{reason:"walk_test_needed", camera:"Enterance"}], cameras:[] });
+  await mount();
+  expect(button("סיום הגדרה").props.disabled).toBe(true);
+  const acknowledgement = renderer.root.findAllByType("input").find(n => n.props.type === "checkbox");
+  await act(() => acknowledgement.props.onChange({target:{checked:true}}));
+  await click("סיום הגדרה");
+  expect(api).toHaveBeenCalledWith("setup/complete", expect.objectContaining({body: JSON.stringify({acknowledge_incomplete:true})}));
+});
+it("offers both bounded shadow durations", async () => {
+  await mount("native");
+  const choice = renderer.root.findByProps({"aria-label":"התעוררות ב־Enterance"});
+  expect(choice.findAllByType("option").map(n => n.props.value)).toEqual(["frigate","native","shadow1","shadow24"]);
+  await act(() => choice.props.onChange({target:{value:"shadow24"}}));
+  expect(api).toHaveBeenCalledWith("setup/cameras/Enterance/wakeup", expect.objectContaining({body:JSON.stringify({event_source:"frigate",native_shadow:true,shadow_hours:24})}));
 });
