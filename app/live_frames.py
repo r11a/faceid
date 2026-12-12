@@ -33,8 +33,9 @@ CAMERA_DECODE = {}
 INSTANT_READ_MS = 10  # a read this fast was already waiting in the decoder
 DRIFT_WINDOW = 10.0  # seconds of blocking reads over which stream clock drift is followed
 # 6.9.9 test toggle (Settings): True uses 6.9.5's strict lag check (fixed connection baseline,
-# no drift following). Read when each connection opens; False is exactly 6.9.4.
+# no drift following). Read when each connection opens; False enables bounded following.
 STRICT_LAG = True
+MAX_DRIFT_RATE = 0.025  # at most 25 ms of clock drift per second
 GPU_RETRY_SECONDS = 600
 GPU_FAILURE_SOURCE_LIMIT = 64
 _gpu = {'checksum': None, 'active_logged': False, 'stall_logged': 0.0}
@@ -69,6 +70,15 @@ def open_capture(url, decode=None, *, software_factory=None):
         cv2.CAP_PROP_READ_TIMEOUT_MSEC, 1000,
         cv2.CAP_PROP_N_THREADS, DECODE_THREADS,
     ])
+
+
+def decoder_kind(capture):
+    """Report the decoder actually opened, not the configured preference."""
+    if capture is None:
+        return None
+    if isinstance(capture, VaapiCapture):
+        return 'vaapi' if capture.device else 'ffmpeg_cpu'
+    return 'opencv_cpu'
 
 
 def _gpu_started(capture):
@@ -164,6 +174,7 @@ class LiveFrameReader:
         self.offset_window = deque()
         self.last_read_live = False
         self.drift_ms = None
+        self.drift_rate = self.followed_at = self.clock_started = None
         self.strict_lag = STRICT_LAG
 
     @property
@@ -181,7 +192,7 @@ class LiveFrameReader:
         self.read_wait_ms = ms if self.read_wait_ms is None else self.read_wait_ms * 0.9 + ms * 0.1
 
     def read_stats(self):
-        return {'lag_ms': self.lag_ms, 'drift_ms': self.drift_ms,
+        return {'lag_ms': self.lag_ms, 'drift_ms': self.drift_ms, 'drift_ms_per_s': self.drift_rate,
                 'read_wait_ms': round(self.read_wait_ms, 1) if self.read_wait_ms is not None else None,
                 'instant_read_pct': round(100 * self.instant_reads / self.reads, 1) if self.reads else None}
 
@@ -195,6 +206,7 @@ class LiveFrameReader:
                 (self.position_arrived is not None and position-self.last_position > max(2,now-self.position_arrived+.75))):
             self.invalidate_clock("timestamp_nonprogressing" if position <= self.last_position else "timestamp_forward_jump")
             return False
+        continuous = self.position_arrived is None or 0 <= now - self.position_arrived <= self.max_age
         self.last_position = position
         self.position_arrived = now
         offset = now - position
@@ -210,14 +222,22 @@ class LiveFrameReader:
             self.clock_offset = self.min_offset
         else:
             window = self.offset_window
-            window.append((now, offset, self.last_read_live))
+            window.append((now, offset, self.last_read_live and continuous))
             while window and now - window[0][0] > DRIFT_WINDOW:
                 window.popleft()
             if all(live for _, _, live in window):
-                self.clock_offset = min(item[1] for item in window)
+                target = min(item[1] for item in window)
+                if self.clock_offset is not None and self.followed_at is not None:
+                    target = min(target, self.clock_offset + MAX_DRIFT_RATE * max(0., now - self.followed_at))
+                self.clock_offset = target
             else:
                 self.clock_offset = self.min_offset if self.clock_offset is None else min(self.clock_offset, offset)
+        self.followed_at = now
+        if self.clock_started is None:
+            self.clock_started = now
         self.drift_ms = round((self.clock_offset - self.min_offset) * 1000)
+        elapsed = now - self.clock_started
+        self.drift_rate = round(self.drift_ms / elapsed, 1) if elapsed >= 10 else None
         self.lag_ms = round((offset - self.clock_offset) * 1000)
         valid=now-started>=.5 and offset-self.clock_offset<=.75
         if not valid:self.invalidate_clock("startup_draining" if now-started<.5 else "buffering_growth")
@@ -311,6 +331,7 @@ class LiveFrameReader:
             if state == "streaming" and age is not None and age > self.max_age:
                 state = "stale"
             return {"state": state, "width": self.width, "height": self.height,
+                    "decoder": decoder_kind(getattr(self, '_capture', None)),
                     "frames": self.frames, "generation":self.generation, "rejection_reason":self.clock_reason, "rejections":dict(self.rejections), "age_ms": round(age * 1000) if age is not None else None,
                     "jpeg_enabled":self.encode_jpeg, "reopens":self.reopens,
                     "reopen_reasons":dict(self.reopen_reasons),
@@ -375,6 +396,7 @@ class LiveFrameReader:
                 self.invalid_clock = False
                 self.timestamp_origin = None
                 self.lag_ms = self.drift_ms = self.min_offset = None
+                self.drift_rate = self.followed_at = self.clock_started = None
                 self.offset_window.clear()
                 self.last_read_live = False
                 self.strict_lag = STRICT_LAG

@@ -195,7 +195,7 @@ class UpgradeParityTests(unittest.TestCase):
 
 
 class BlankInstallTests(unittest.TestCase):
-    def test_starts_in_setup_mode_with_setup_routes_and_no_recognition(self):
+    def test_starts_native_services_without_optional_mqtt(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "config.yaml").write_text(yaml.safe_dump({
@@ -203,9 +203,9 @@ class BlankInstallTests(unittest.TestCase):
                 "mqtt": {"host": "", "port": 1883},
                 "faceid": {"liveness_enabled": False, "camera_graph": "{}"}}), encoding="utf-8")
             effective, app, started, connector = start(root)
-            started.assert_not_called()
-            connector.assert_not_called()
-            self.assertEqual(effective["setup_mode"], ["mqtt"])
+            started.assert_called_once()
+            connector.assert_called_once()
+            self.assertEqual(effective["setup_mode"], [])
             self.assertEqual(setup.SetupState(root / "data").read()["state"], "fresh")
             paths = {route.path for route in app.routes}
             self.assertTrue({"/api/setup/status", "/api/setup/discover", "/api/setup/apply",

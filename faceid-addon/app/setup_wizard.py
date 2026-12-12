@@ -189,7 +189,7 @@ def _clean_connection(section: str, values) -> dict:
     clean = {}
     for key, value in values.items():
         if key == "url":
-            if not valid_url(value):
+            if value != "" and not valid_url(value):
                 raise ValueError("Frigate address must be an http(s) URL")
             clean[key] = value.rstrip("/")
         elif key == "verify_tls":
@@ -197,7 +197,7 @@ def _clean_connection(section: str, values) -> dict:
                 raise ValueError("verify_tls must be true or false")
             clean[key] = value
         elif key == "host":
-            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9.:\[\]_-]{1,253}", value):
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9.:\[\]_-]{0,253}", value):
                 raise ValueError("invalid MQTT host")
             clean[key] = value
         elif key == "port":
@@ -221,20 +221,23 @@ def merge_connection(cfg: dict, data_dir: Path) -> dict:
             continue
         target = cfg.setdefault(section, {})
         for key in fields:
-            if key in values and values[key] not in (None, ""):
+            if key in values and values[key] is not None and (values[key] != "" or key in ("url", "host")):
                 target[key] = values[key]
                 used[section] = True
     return used
 
 
+def frigate_configured(cfg: dict) -> bool:
+    return valid_url((cfg.get("frigate") or {}).get("url"))
+
+
 def missing_connections(cfg: dict) -> list:
-    """Connections FaceID cannot operate without; FaceID then starts in setup mode."""
-    missing = []
-    if not valid_url((cfg.get("frigate") or {}).get("url")):
-        missing.append("frigate")
-    if not (cfg.get("mqtt") or {}).get("host"):
-        missing.append("mqtt")
-    return missing
+    """Connections FaceID cannot operate without; FaceID then starts in setup mode.
+
+    7.2.2: none. Frigate and MQTT are both optional (as in the standalone edition's
+    external-recorder profile): without them FaceID runs on FaceID-only cameras (its own
+    wake-up on a direct stream) and the Access1 connector, which uses neither."""
+    return []
 
 
 def redacted_connection(cfg: dict) -> dict:
@@ -455,7 +458,8 @@ def discover(cfg: dict, frigate, engine=None, enabled=lambda camera: True) -> di
     return {
         "system": {"gpu_device": gpu_available(),
                    "backend": getattr(engine, "active_backend", None),
-                   "native_device": getattr(engine, "native_device", None)},
+                   "native_device": getattr(engine, "native_device", None),
+                   "native_precision": getattr(engine, "native_precision", None)},
         "mqtt": {**connection["mqtt"], "configured": bool(connection["mqtt"]["host"])},
         "frigate": {**connection["frigate"], "configured": valid_url(connection["frigate"]["url"]),
                     "reachable": config is not None,
@@ -662,8 +666,27 @@ def camera_status(value: dict, camera: str) -> dict:
 
 # ---------- walk test ----------
 
+PROBLEM_STAGES = {"evidence_reset", "sample_rejected", "anchor_rejected", "anchor_refresh_rejected",
+                  "association_anchor_unavailable", "stream_not_ready"}
+# Stages that prove a face was tied to the event (the Finish requirement).
+MATCHED_STAGES = {"association_established", "qualifying_sample", "face_track_rebound", "recognition_complete"}
+
+
 class WalkTestConflict(ValueError):
     """The requested transition conflicts with the current walk test or delivery."""
+
+
+def walk_profile_revision(profiles, camera):
+    """Bind proof to the stored profile and its write generation, including remove/re-add."""
+    if profiles is None:
+        return None
+    with profiles._lock:
+        revision = profiles.observation_config(camera)[2]
+        try:
+            stat = profiles.path.stat()
+            return (revision, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        except OSError:
+            return (revision, None)
 
 
 class WalkTest:
@@ -674,11 +697,53 @@ class WalkTest:
     """
     MAX_RESULTS = 20
 
-    def __init__(self, clock=time.time):
+    def __init__(self, clock=time.time, revision=None):
         self._clock = clock
+        self._revision = revision or (lambda camera: None)
+        self._test_revision = None
         self._lock = threading.Lock()
         self._camera, self._started, self._until, self._results = None, 0.0, 0.0, []
         self._posting = {}
+        self._proven = {}
+
+    @property
+    def proven(self):
+        return {camera for camera, revision in list(self._proven.items()) if self._revision(camera) == revision}
+
+    def _upsert(self, event_id, camera, fields):
+        if not event_id:
+            return
+        with self._lock:
+            if camera != self._camera or self._clock() >= self._until:
+                return
+            entry = next((item for item in self._results if item["event_id"] == event_id), None)
+            if entry is None:
+                entry = {"event_id": event_id, "camera": camera, "at": self._clock()}
+                self._results = (self._results + [entry])[-self.MAX_RESULTS:]
+            for key, value in fields.items():
+                if value is not None and not (key == "outcome" and entry.get("outcome") == "recognized"):
+                    entry[key] = value
+
+    def note_session(self, event_id, camera, finish_reason, timeline, samples=0, required=3, native=False):
+        """A stream session ended: its finish reason and the most frequent blocking reason."""
+        counts = {}
+        for item in timeline or []:
+            if item.get("stage") in PROBLEM_STAGES and item.get("reason"):
+                counts[item["reason"]] = counts.get(item["reason"], 0) + 1
+        matched = any(item.get("stage") in MATCHED_STAGES for item in timeline or [])
+        problem = max(counts, key=counts.get) if counts else None
+        if native and not matched and problem is None:
+            return  # a FaceID wake-up that never reached a face check (not an attempt)
+        self._upsert(event_id, camera, {"finish_reason": finish_reason, "reason": problem,
+                                        "matched": matched or None, "samples": samples, "required": required})
+
+    def note_outcome(self, event_id, camera, status, score=None):
+        """The event's final status (unknown, no_face, liveness_unconfirmed, ...)."""
+        self._upsert(event_id, camera, {"outcome": status, "score": score})
+
+    def note_long_event(self, event_id, camera):
+        """A Frigate event older than FaceID's 30 s window: its later updates are not checked."""
+        self._upsert(event_id, camera, {"long_event": True})
 
     def start(self, camera: str, seconds: int = 120) -> dict:
         if not isinstance(camera, str) or not camera.strip():
@@ -693,6 +758,8 @@ class WalkTest:
                 raise WalkTestConflict("An Access1 request is already in progress for this camera")
             started = max(now, math.nextafter(self._started, math.inf))
             self._camera, self._started, self._until, self._results = camera, started, now + seconds, []
+            self._proven.pop(camera, None)
+            self._test_revision = self._revision(camera)
             status = self._status(now)
         log.info("setup walk test started on %s for %d s: Access1 requests are not sent", camera, seconds)
         return status
@@ -765,9 +832,14 @@ class WalkTest:
                       "liveness_state": state, "liveness_confirmed": confirmed,
                       "liveness_score": liveness.get("score"), "live_frames": liveness.get("live_frames", 0),
                       "recognized_after_seconds": round(now - started, 2), "at": now}
+            result.update(outcome="recognized", matched=True)
+            if self._revision(camera) == self._test_revision:
+                self._proven[camera] = self._test_revision
             for index, previous in enumerate(self._results):
                 if previous["event_id"] == event_id:
-                    if confirmed and not previous["liveness_confirmed"] and previous["person"] == result["person"]:
+                    if not previous.get("person"):
+                        self._results[index] = {**previous, **result}
+                    elif confirmed and not previous.get("liveness_confirmed") and previous.get("person") == result["person"]:
                         self._results[index] = {**previous, "liveness_state":state, "liveness_confirmed":True,
                                                 "liveness_score":result["liveness_score"],
                                                 "live_frames":result["live_frames"]}
@@ -783,14 +855,88 @@ class WalkTest:
     def _status(self, now):
         return {"camera": self._camera, "active": now < self._until,
                 "remaining_seconds": max(0, round(self._until - now)),
-                "started_at": self._started or None, "results": list(self._results)}
+                "started_at": self._started or None, "results": [dict(item) for item in self._results], "proven": sorted(self.proven)}
+
+
+# ---------- 6.11.0 readiness ----------
+#
+# Read-only: whether each camera can recognize as configured, and what "Use Frigate's setup"
+# would set. Nothing here writes; the operator confirms the proposal (trust is an explicit tick).
+
+DOOR_ROLES = {"entry", "entry_exit", "intercom"}
+FRIGATE_BLOCKERS = ("camera_disabled", "person_not_tracked")
+HARD_BLOCKERS = {"camera_disabled", "person_not_tracked", "no_restream"}
+BOX_STATUSES = ("validated", "pending")
+MIN_PERSON_PHOTOS = 3
+
+
+def is_door(profile: dict) -> bool:
+    return profile.get("mode") == "intercom" or profile.get("role") in DOOR_ROLES
+
+
+def camera_readiness(camera: str, info: dict | None, profile: dict, view: str, box_option: bool,
+                     proven: bool = False) -> dict:
+    """One camera's readiness. `info`: its Frigate discovery entry (None for a FaceID-only camera);
+    `view`: its step 3 status; `box_option`: the frigate_box_association option."""
+    warnings = set((info or {}).get("warnings") or [])
+    source = profile.get("observation_source", "snapshots")
+    native = profile.get("event_source") == "native"
+    direct = info is None
+    trust = profile.get("trust_local_video_network") is True
+    blockers, notes = [], []
+    if not direct and not native:
+        blockers += [item for item in FRIGATE_BLOCKERS if item in warnings]
+    if source == "snapshots":
+        path = "snapshots"
+        if "snapshots_disabled" in warnings:
+            blockers.append("snapshots_disabled")
+        notes.append("snapshot_path")
+    else:
+        path = "native" if native else "stream"
+        if source == "direct_rtsp" and not profile.get("direct_rtsp_configured"):
+            blockers.append("direct_address_needed")
+        if not trust:
+            blockers.append("trust_off")
+        if source == "frigate_restream" and "no_restream" in warnings:
+            blockers.append("no_restream")
+        if path == "stream" and not (box_option and view in BOX_STATUSES):
+            # No Frigate person box: faces are tied to the event by Frigate's event snapshot only.
+            blockers.append("no_association") if "snapshots_disabled" in warnings else notes.append("anchor_only")
+    proposal = None
+    restream = (info or {}).get("restream")
+    # FaceID wake-up marks the face in its own frame: no Frigate box, so no picture approval.
+    approve = not native and view not in BOX_STATUSES
+    if (not direct and restream and source in ("snapshots", "frigate_restream")
+            and (source == "snapshots" or not trust or approve)):
+        proposal = {"source": "frigate_restream", "restream": restream, "trust": True, "approve_view": approve}
+    return {"camera": camera, "path": path, "source": source, "restream": restream, "trust": trust,
+            "view": view, "liveness_mode": profile.get("liveness_mode"), "door": is_door(profile),
+            "blockers": blockers, "notes": notes, "proposal": proposal, "proven": bool(proven),
+            "ready": not blockers}
+
+
+def finish_check(cameras: list, persons: dict) -> dict:
+    """What still stops Finish: blocked cameras, Door cameras without a matched walk-test face
+    (any camera when none is a Door camera), and no person with enough reference photos."""
+    blockers = [{"camera": item["camera"], "reason": "camera_not_ready"} for item in cameras if not item["ready"]]
+    doors = [item for item in cameras if item["door"]]
+    for item in doors:
+        if not item["proven"]:
+            blockers.append({"camera": item["camera"], "reason": "walk_test_needed"})
+    if cameras and not doors and not any(item["proven"] for item in cameras):
+        blockers.append({"camera": None, "reason": "walk_test_needed"})
+    if not cameras:
+        blockers.append({"camera": None, "reason": "no_camera"})
+    if not any(int((person or {}).get("count", 0)) >= MIN_PERSON_PHOTOS for person in (persons or {}).values()):
+        blockers.append({"camera": None, "reason": "people_needed"})
+    return {"can_finish": not blockers, "blockers": blockers}
 
 
 # ---------- apply ----------
 
 def apply_setup(data_dir: Path, profiles, body: dict) -> dict:
     """Validate everything first, then write all affected files as one operation."""
-    if not isinstance(body, dict) or set(body) - {"connection", "cameras", "settings", "streams"}:
+    if not isinstance(body, dict) or set(body) - {"connection", "cameras", "settings", "streams", "sources"}:
         raise ValueError("unknown setup section")
     writes, restart = {}, False
     lock = getattr(profiles, "_lock", None) or threading.RLock()
@@ -849,6 +995,23 @@ def apply_setup(data_dir: Path, profiles, body: dict) -> dict:
                 entry.pop(RESTREAM_KEY, None)
                 if alias is not None:
                     entry[RESTREAM_KEY] = alias
+                stored[camera] = entry
+            writes[PROFILES_FILE] = stored
+        sources = body.get("sources")
+        if sources is not None:
+            # 6.11.0 "Use Frigate's setup": Frigate restream plus the operator's explicit trust, nothing else.
+            if not isinstance(sources, dict):
+                raise ValueError("invalid sources")
+            stored = writes.get(PROFILES_FILE) or _read_json(data_dir / PROFILES_FILE, {}) or {}
+            for camera, change in sources.items():
+                if not isinstance(camera, str) or not camera.strip() or len(camera) > 128:
+                    raise ValueError("invalid camera name")
+                if change != {"observation_source": "frigate_restream", "trust_local_video_network": True}:
+                    raise ValueError(f"invalid source for {camera}")
+                entry = dict(stored.get(camera) or {})
+                entry.update(change)
+                if "recognition_mode" in entry:
+                    entry["recognition_mode"] = "event"  # as CameraProfiles.update for a stream source
                 stored[camera] = entry
             writes[PROFILES_FILE] = stored
         if not writes:
@@ -1066,7 +1229,8 @@ def effective_config(cfg: dict, processor, engine=None, gallery=None) -> dict:
         "options": {key: faceid.get(key) for key in EFFECTIVE_KEYS},
         "connection": redacted_connection(cfg),
         "engine": {"active_backend": getattr(engine, "active_backend", None),
-                   "native_device": getattr(engine, "native_device", None)},
+                   "native_device": getattr(engine, "native_device", None),
+                   "native_precision": getattr(engine, "native_precision", None)},
         "reader": {"gpu_decode": live_frames.GPU_DECODE, "decode_width": live_frames.DECODE_WIDTH,
                    "decode_step": live_frames.DECODE_STEP,
                    "lag_check": "strict" if live_frames.STRICT_LAG else "follow",

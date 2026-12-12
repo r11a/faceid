@@ -143,7 +143,7 @@ def test_native_does_not_dispatch_invalidated_detection(monkeypatch, invalidated
     engine = test_engine.EngineTests().make_engine()
     source.processor = SimpleNamespace(engine=engine)
     w.reader = LiveFrameReader(URL)
-    w.streak = 1
+    w.frame(ONE, SHAPE, 99.9, 99.9)
     w.last_frame = (1, 1)
     _set_watcher_frame(w.reader, generation=1, sequence=2)
     entered, resume, processed = threading.Event(), threading.Event(), threading.Event()
@@ -190,8 +190,10 @@ def test_native_starts_a_new_streak_after_reconnect(monkeypatch):
     engine = test_engine.EngineTests().make_engine()
     source.processor = SimpleNamespace(engine=engine)
     w.reader = LiveFrameReader(URL)
-    w.streak, w.last_frame = 1, (1, 1)
-    w.active = 'old-sighting'
+    w.frame(ONE, SHAPE, 0, 0)
+    w.frame(ONE, SHAPE, .25, .25)
+    source.sent.clear()
+    w.last_frame = (1, 1)
     _set_watcher_frame(w.reader, generation=2, sequence=2)
     monkeypatch.setattr(engine, '_detect_faces', lambda _: [SimpleNamespace(bbox=np.array([90, 40, 145, 95]))])
     real_frame = w.frame
@@ -207,7 +209,7 @@ def test_native_starts_a_new_streak_after_reconnect(monkeypatch):
     w.stop_event.set()
     assert not worker.is_alive()
     assert [(s['kind'], s['reason']) for s in source.sent] == [('end', 'stream_generation_changed')]
-    assert w.streak == 1
+    assert len(w.people) == 1 and w.people[0].streak == 1
 
 
 def test_removed_watcher_cannot_publish_detection_or_reacquire(tmp_path):

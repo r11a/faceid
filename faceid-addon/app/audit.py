@@ -9,6 +9,38 @@ from pathlib import Path
 from .realtime import RevisionFeed
 
 
+def _visit_member(alias: str) -> str:
+    """6.12.2: a recognition that still counts in its visit (not corrected to someone else)."""
+    return (f"{alias}.visit_event_id IS NOT NULL AND {alias}.status='recognized' "
+            f"AND ({alias}.ground_truth IS NULL OR {alias}.ground_truth={alias}.person)")
+
+
+def _visit_visible(date_to: bool = False) -> str:
+    """6.12.2: lists show each visit once, as its latest recognition (within the dates).
+
+    Rows without a visit keep the 6.12.1 rule (repeats hidden); a recognition corrected
+    to someone else leaves its visit and shows on its own.
+    """
+    newer = ("COALESCE(n.start_ts,n.updated_ts)>COALESCE(events.start_ts,events.updated_ts) OR "
+             "(COALESCE(n.start_ts,n.updated_ts)=COALESCE(events.start_ts,events.updated_ts) "
+             "AND n.event_id>events.event_id)")
+    bound = " AND COALESCE(n.start_ts,n.updated_ts)<=?" if date_to else ""
+    return (f"(CASE WHEN {_visit_member('events')} THEN NOT EXISTS (SELECT 1 FROM events n "
+            f"WHERE n.visit_event_id=events.visit_event_id AND {_visit_member('n')} "
+            f"AND ({newer}){bound}) "
+            "ELSE (COALESCE(events.occurrence,'')!='presence_update' "
+            "OR events.visit_event_id IS NOT NULL) END)")
+
+
+_VISIT_COLUMNS = (
+    f"CASE WHEN {_visit_member('events')} THEN (SELECT COUNT(*) FROM events n "
+    f"WHERE n.visit_event_id=events.visit_event_id AND {_visit_member('n')}) ELSE 1 END AS visit_count, "
+    f"CASE WHEN {_visit_member('events')} THEN (SELECT MIN(COALESCE(n.start_ts,n.updated_ts)) "
+    f"FROM events n WHERE n.visit_event_id=events.visit_event_id AND {_visit_member('n')}) "
+    "ELSE COALESCE(events.start_ts,events.updated_ts) END AS visit_first_ts"
+)
+
+
 class AuditStore:
     def __init__(self, path: Path, retention_days: int = 90):
         self.path = path
@@ -66,7 +98,10 @@ class AuditStore:
     def _connect(self):
         con = sqlite3.connect(self.path, timeout=10)
         con.execute("PRAGMA journal_mode=WAL")
-        con.execute("PRAGMA synchronous=FULL")
+        # 7.2.1: WAL + NORMAL. Commits no longer wait for the disk; a slow disk sync on the
+        # N100 held the write lock for seconds and stalled the Access1 request (capture 58).
+        # Still atomic and crash-safe; only a power cut can drop the newest history rows.
+        con.execute("PRAGMA synchronous=NORMAL")
         return con
 
     @contextmanager
@@ -167,8 +202,13 @@ class AuditStore:
                 ("liveness_score", "REAL"),
                 ("occurrence", "TEXT"),
                 ("recognition_ts", "REAL"),
+                ("visit_event_id", "TEXT"),
             ):
                 self._ensure_column(con, "events", column, declaration)
+            # 6.12.2: a visit's recognitions are found by the event that opened it.
+            con.execute(
+                "CREATE INDEX IF NOT EXISTS events_visit_idx ON events(visit_event_id, start_ts)"
+            )
 
     @staticmethod
     def _ensure_column(con, table: str, column: str, declaration: str):
@@ -285,13 +325,15 @@ class AuditStore:
         confirmations: int = 0,
         occurrence: str | None = None,
         recognition_ts: float | None = None,
+        visit_event_id: str | None = None,
     ):
         with self._lock, self._connection() as con:
             con.execute(
                 """
                 UPDATE events SET end_ts=?, status=?, person=?, score=?, margin=?,
                     confirmations=?, occurrence=?, updated_ts=?,
-                    recognition_ts=COALESCE(recognition_ts, ?)
+                    recognition_ts=COALESCE(recognition_ts, ?),
+                    visit_event_id=COALESCE(?, visit_event_id)
                 WHERE event_id=?
                 """,
                 (
@@ -304,6 +346,7 @@ class AuditStore:
                     occurrence,
                     time.time(),
                     recognition_ts,
+                    visit_event_id,
                     event_id,
                 ),
             )
@@ -362,16 +405,17 @@ class AuditStore:
         self, limit: int = 100, status: str | None = None,
         include_presence_updates: bool = False,
     ):
-        sql = """
+        sql = f"""
             SELECT event_id, camera, start_ts, end_ts, status, person, score,
                    margin, confirmations, updated_ts, ground_truth, scenario_id,
                    ai_description, ai_tags, probable_person, probable_score,
-                   liveness_status, liveness_score, occurrence
+                   liveness_status, liveness_score, occurrence, visit_event_id,
+                   {_VISIT_COLUMNS}
             FROM events
         """
         clauses, params = [], []
         if not include_presence_updates:
-            clauses.append("COALESCE(occurrence,'')!='presence_update'")
+            clauses.append(_visit_visible())
         if status:
             clauses.append("status=?")
             params.append(status)
@@ -395,7 +439,9 @@ class AuditStore:
         identity = "CASE WHEN ground_truth IS NOT NULL THEN NULLIF(ground_truth, '__unknown__') WHEN status='recognized' THEN person END"
         clauses, params = [], []
         if not include_presence_updates:
-            clauses.append("COALESCE(occurrence,'')!='presence_update'")
+            clauses.append(_visit_visible(date_to is not None))
+            if date_to is not None:
+                params.append(float(date_to))
         if confirmed_identity and status == "recognized":
             clauses.append(f"({identity}) IS NOT NULL")
         elif confirmed_identity and status == "unknown":
@@ -440,8 +486,7 @@ class AuditStore:
             confirmations, updated_ts, ground_truth, ground_truth_ts,
             ground_truth_by, scenario_id, ai_description, ai_tags,
             probable_person, probable_score, liveness_status, liveness_score,
-            occurrence
-        """
+            occurrence, visit_event_id, """ + _VISIT_COLUMNS
         with self._lock, self._connection() as con:
             con.row_factory = sqlite3.Row
             total = con.execute(

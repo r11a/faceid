@@ -3,6 +3,7 @@ import json
 import hashlib
 import re
 import threading
+import time
 from pathlib import Path
 
 
@@ -17,6 +18,8 @@ KEEP_KEY = "keep_open"  # 6.9.9: keep this camera's video connected between even
 EVENT_SOURCES = ("frigate", "native")
 MAX_NATIVE_CAMERAS = 2
 NATIVE_KEYS = ("event_source", "native_shadow", "trigger_fps", "rewake_seconds")
+SHADOW_KEYS = ("native_shadow_until", "native_shadow_hours")
+SHADOW_HOURS = (1, 24)
 DIRECT_KEY = "direct_camera"   # a FaceID-only camera (direct RTSP, not in Frigate)
 TRIGGER_FPS = 2.0   # 6.10.2: checks per second while idle (was 4)
 _ALIAS = re.compile(r"[A-Za-z0-9_.-]{1,128}")
@@ -27,13 +30,31 @@ def valid_alias(value) -> bool:
     return isinstance(value, str) and bool(_ALIAS.fullmatch(value)) and value not in (".", "..")
 
 
-def native_settings(stored):
+def shadow_until(stored, now=None):
+    """6.12.1: end of the running shadow measurement (epoch seconds), or None.
+
+    Off once its time is over, without an end time (a shadow set before 6.12.1), beside
+    FaceID's own wake-up, or when the end lies further ahead than its duration (clock change)."""
+    stored = stored if isinstance(stored, dict) else {}
+    until, hours = stored.get("native_shadow_until"), stored.get("native_shadow_hours")
+    now = time.time() if now is None else now
+    if (stored.get("native_shadow") is not True or stored.get("event_source") == "native"
+            or type(until) not in (int, float) or type(hours) is not int or hours not in SHADOW_HOURS
+            or not now < until <= now + hours * 3600 + 60):
+        return None
+    return float(until)
+
+
+def native_settings(stored, now=None):
     """Validated wake-up fields; Frigate wake-up and no shadow unless stored."""
     stored = stored if isinstance(stored, dict) else {}
     source = stored.get("event_source")
     fps = stored.get("trigger_fps")
+    until = shadow_until(stored, now)
     return {"event_source": source if source in EVENT_SOURCES else "frigate",
-            "native_shadow": stored.get("native_shadow") is True,
+            "native_shadow": until is not None,
+            "native_shadow_until": until,
+            "native_shadow_hours": stored["native_shadow_hours"] if until is not None else None,
             "trigger_fps": float(fps) if type(fps) in (int, float) and 1 <= fps <= 8 else TRIGGER_FPS,
             "rewake_seconds": _stored_seconds(stored.get("rewake_seconds"), 0., 0., 30.),
             "direct_camera": stored.get(DIRECT_KEY) is True}
@@ -268,7 +289,7 @@ class CameraProfiles:
                 "roi": roi,
             }
             # Setup-owned stream decode and wake-up survive a camera studio save.
-            profiles[camera].update({key: stored[key] for key in (*DECODE_KEYS, RESTREAM_KEY, KEEP_KEY, *NATIVE_KEYS, DIRECT_KEY)
+            profiles[camera].update({key: stored[key] for key in (*DECODE_KEYS, RESTREAM_KEY, KEEP_KEY, *NATIVE_KEYS, *SHADOW_KEYS, DIRECT_KEY)
                                      if key in stored})
             self._write(profiles)
         return self.get(camera)
@@ -282,11 +303,11 @@ class CameraProfiles:
     @staticmethod
     def _admit_native(profiles, camera):
         configured = {name for name, value in profiles.items() if isinstance(value, dict)
-                      and (value.get("event_source") == "native" or value.get("native_shadow") is True)}
+                      and (value.get("event_source") == "native" or shadow_until(value) is not None)}
         if camera not in configured and len(configured) >= MAX_NATIVE_CAMERAS:
             raise ValueError(f"Up to {MAX_NATIVE_CAMERAS} cameras can use native or shadow wake-up; release a slot first")
 
-    def set_wakeup(self, camera: str, *, event_source=None, native_shadow=None, trigger_fps=None, rewake_seconds=None) -> dict:
+    def set_wakeup(self, camera: str, *, event_source=None, native_shadow=None, trigger_fps=None, rewake_seconds=None, shadow_hours=None) -> dict:
         """6.10.0: what wakes FaceID for one camera (Frigate, or FaceID's own detector), and shadow."""
         if event_source is not None and event_source not in EVENT_SOURCES:
             raise ValueError("unknown wake-up source")
@@ -296,13 +317,15 @@ class CameraProfiles:
             raise ValueError("shadow must be true or false")
         if trigger_fps is not None and (type(trigger_fps) not in (int, float) or not 1 <= trigger_fps <= 8):
             raise ValueError("trigger rate must be between 1 and 8 per second")
+        if shadow_hours is not None and (type(shadow_hours) is not int or shadow_hours not in SHADOW_HOURS):
+            raise ValueError("a shadow measurement runs for 1 or 24 hours")
         with self._lock:
             profiles = self._read()
             stored = profiles.get(camera)
             if not isinstance(stored, dict):
                 raise LookupError("unknown camera")
             wants_native = ((event_source or stored.get("event_source")) == "native"
-                            or (stored.get("native_shadow") if native_shadow is None else native_shadow))
+                            or (shadow_until(stored) is not None if native_shadow is None else native_shadow))
             if wants_native:
                 self._admit_native(profiles, camera)
             if wants_native and stored.get("observation_source", "snapshots") == "snapshots":
@@ -314,11 +337,40 @@ class CameraProfiles:
             stored.update({key: value for key, value in changes.items() if value is not None})
             if stored.get("event_source") == "native":
                 stored["native_shadow"] = False   # shadow only watches next to Frigate's wake-up
+            if native_shadow is True and stored.get("native_shadow") is True:
+                hours = shadow_hours or 1      # 6.12.1: an absolute end, so it survives restarts
+                stored["native_shadow_until"] = round(time.time() + hours * 3600, 1)
+                stored["native_shadow_hours"] = hours
+            if stored.get("native_shadow") is not True:
+                for key in SHADOW_KEYS:
+                    stored.pop(key, None)
             for key, default in (("event_source", "frigate"), ("native_shadow", False)):
                 if stored.get(key) == default:
                     stored.pop(key)            # back to the default: the file is as before
             self._write(profiles)
         return self.get(camera)
+
+    def expire_shadows(self, *, now=None, busy=()) -> list:
+        """6.12.1: remove shadow measurements whose time is over, and any set before 6.12.1
+        (no end time). Only the shadow keys change. A camera with a running session (`busy`)
+        is left for the next pass, so expiry never invalidates a recognition in progress; its
+        shadow already counts as off (see shadow_until)."""
+        now = time.time() if now is None else now
+        ended = []
+        with self._lock:
+            profiles = self._read()
+            for camera, stored in profiles.items():
+                if not isinstance(stored, dict) or camera in busy:
+                    continue
+                shadow = stored.get("native_shadow") is True
+                if (shadow and shadow_until(stored, now) is None) or (
+                        not shadow and any(key in stored for key in SHADOW_KEYS)):
+                    for key in ("native_shadow", *SHADOW_KEYS):
+                        stored.pop(key, None)
+                    ended.append(camera)
+            if ended:
+                self._write(profiles)
+        return ended
 
     def add_direct_camera(self, camera: str, url: str) -> dict:
         """6.10.0: a camera or NVR channel used by FaceID only (not in Frigate): direct main
@@ -341,6 +393,7 @@ class CameraProfiles:
                            "trust_local_video_network": True, "enabled": stored.get("enabled", True),
                            "event_source": "native", DIRECT_KEY: True})
             stored.pop("native_shadow", None)
+            for key in SHADOW_KEYS:stored.pop(key, None)
             profiles[camera] = stored
             self._write(profiles)
         return self.get(camera)

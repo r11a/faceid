@@ -3,7 +3,7 @@ import { Activity, ArrowLeft, Camera, ChevronLeft, ImageOff, List, Play, Search,
 import { api, assetUrl, query } from "../api.js";
 import { eventImageUrl, useImageRetry, useResource } from "../hooks.js";
 import { ActionsMenu, FaceScore, Empty, ErrorState, Loading, Modal, dateTime, decision, relativeTime } from "../ui.jsx";
-import { chronological, clipAfter, eventTime, identityForEvent, latestPeople } from "../home.js";
+import { chronological, clipAfter, eventTime, identityForEvent, latestPeople, visitCount } from "../home.js";
 import { PersonEditor } from "./Daily.jsx";
 import { FaceExplorer } from "./Faces.jsx";
 import { EventVideo } from "../EventVideo.jsx";
@@ -16,9 +16,10 @@ function Photo({ src, name = "פנים", className = "", eager = false, event })
 
 function EventRow({ event, people, selected, onSelect }) {
   const person = identityForEvent(event, people);
+  const visit = visitCount(event);
   const name = person?.name || (event.ground_truth !== "__unknown__" && (event.ground_truth || (event.status === "recognized" && event.person))) || "לא מזוהה";
   return <button className={`desk-event-row ${person?.watchlist === "black" ? "blacklist-outline" : ""}`} aria-pressed={selected} onClick={() => onSelect(event)}>
-    <Photo src={eventImageUrl(event, { thumbnail: true })} name="" /><span><strong>{name}</strong><small>{event.camera || "מצלמה לא ידועה"}</small><time>{dateTime(eventTime(event))}</time></span>
+    <Photo src={eventImageUrl(event, { thumbnail: true })} name="" /><span><strong>{name}</strong><small>{event.camera || "מצלמה לא ידועה"}</small><time>{dateTime(eventTime(event))}</time></span>{visit && <span className="home-event-count" title={visit.label} aria-label={visit.label}>×{visit.count}</span>}
   </button>;
 }
 
@@ -162,7 +163,7 @@ export function DashboardPage({ navigate, health, session }) {
   const identity = selected && identityForEvent(selected, people);
   const evidenceName = selection?.name || identity?.name || (selected?.ground_truth !== "__unknown__" && (selected?.ground_truth || (selected?.status === "recognized" && selected.person))) || "לא מזוהה";
   const listPending = Boolean(loading || dashboard.loading);
-  const context = health?.error ? "מצב החיבורים אינו זמין" : health?.data?.mqtt?.connected === false ? "אין חיבור ל־MQTT" : null;
+  const context = health?.error ? "מצב החיבורים אינו זמין" : health?.data?.mqtt?.configured !== false && health?.data?.mqtt?.connected === false ? "אין חיבור ל־MQTT" : null;
   if (dashboard.loading && !dashboardData) return <Loading />;
   if (dashboard.error) return <ErrorState error={dashboard.error} retry={dashboard.reload} />;
   return <div className="recognition-desk" data-mobile-pane={mobilePane}>

@@ -61,6 +61,7 @@ class EngineTests(unittest.TestCase):
             admitted, faces = engine.detect_frame_record(reader, admit=lambda frame: True)
         self.assertEqual(faces, ['face'])
         self.assertAlmostEqual(admitted['processing_age_ms'], 200)
+        self.assertEqual(admitted['detection_blocked_by'], 'none')
         self.assertEqual(engine.health()['stream_detection']['calls'], 1)
         self.assertEqual(engine.health()['stream_detection']['rejected_frames'], 1)
 

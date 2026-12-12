@@ -102,6 +102,12 @@ class FrigateAPI:
     def secure_mode(self) -> bool:
         return self.base.startswith("https://") and ":5000" not in self.base
 
+    @property
+    def configured(self) -> bool:
+        """7.2.2: False when no Frigate address is set (Frigate is optional)."""
+        parts = urlsplit(self.base)
+        return parts.scheme in ("http", "https") and bool(parts.hostname)
+
     def _login(self) -> bool:
         if not self.username or not self.password:
             return False
@@ -122,6 +128,8 @@ class FrigateAPI:
 
     def request(self, method: str, path: str, **kwargs):
         """Authenticated Frigate request with one automatic session refresh."""
+        if not self.configured:
+            raise requests.exceptions.InvalidURL("Frigate is not configured")
         if self.username and not self._authenticated:
             self._login()
         kwargs.setdefault("timeout", self.timeout)
@@ -144,7 +152,11 @@ class FrigateAPI:
             "tls_verification_enabled": bool(self.session.verify),
             "secure_mode": self.secure_mode,
             "reachable": False,
+            "configured": self.configured,
         }
+        if not self.configured:
+            result["error"] = "Frigate is not configured"
+            return result
         try:
             response = self.request("GET", "/api/profile", timeout=self.timeout)
             result["reachable"] = response.status_code == 200

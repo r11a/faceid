@@ -127,3 +127,5 @@
   .events-workspace .event-row > span:not(.event-thumb)::before { content: attr(data-label); display: block; margin-bottom: 3px; color: var(--muted); font-size: 10px; }
   .events-workspace .event-thumb { grid-row: span 2; }
 }
+
+.events-workspace .event-visit-count { margin-inline-start: 6px; padding: 1px 6px; border: 1px solid var(--border); border-radius: 6px; font-size: 11px; font-weight: 600; }

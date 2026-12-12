@@ -39,8 +39,10 @@ export function HealthPage({ session } = {}) {
     <Metric icon={Gauge} label="ממתינים לבדיקה" value={h.queue ?? '—'} />
   </>;
   const r = report.data || {};
-  const frigateOk = r.frigate?.reachable === true;
-  const mqttOk = r.mqtt?.connected === true;
+  const frigateOptional = r.frigate?.configured === false;
+  const mqttOptional = r.mqtt?.configured === false;
+  const frigateOk = frigateOptional || r.frigate?.reachable === true;
+  const mqttOk = mqttOptional || r.mqtt?.connected === true;
   const runtime = r.advanced?.runtime || h.runtime || {};
   const engine = h.engine || {};
   const hardware = engine.hardware;
@@ -48,10 +50,10 @@ export function HealthPage({ session } = {}) {
   const provider = engine.models?.recognition?.providers?.join(", ") || engine.providers?.join(", ") || runtime.provider || h.provider;
   const checks = [
     ["FaceID", true, `גרסה ${h.version || "—"}`],
-    ["Frigate", frigateOk, frigateOk
+    ["Frigate", frigateOk, frigateOptional ? "אופציונלי · לא הוגדר" : frigateOk
       ? (r.frigate?.tls_verified ? "החיבור פעיל ואימות TLS מופעל" : "החיבור פעיל; אימות TLS כבוי — בדקו את הגדרת Secure במחבר Access1")
       : r.frigate?.error || (r.frigate?.http_status ? `Frigate HTTP ${r.frigate.http_status}` : "החיבור לא אומת")],
-    ["Home Assistant / MQTT", mqttOk, mqttOk ? "מחובר לברוקר; רישום הישויות נבדק ב־Home Assistant" : r.mqtt?.connected === false ? "אין חיבור פעיל לברוקר" : "מצב החיבור לא דווח"],
+    ["Home Assistant / MQTT", mqttOk, mqttOptional ? "אופציונלי · לא הוגדר" : mqttOk ? "מחובר לברוקר; רישום הישויות נבדק ב־Home Assistant" : r.mqtt?.connected === false ? "אין חיבור פעיל לברוקר" : "מצב החיבור לא דווח"],
     ["מנוע זיהוי", Boolean(activeBackend || provider || h.backend), activeBackend || provider || h.backend || "לא דווח"],
   ];
   return <>
@@ -84,12 +86,13 @@ export function AutomationsPage() {
   const toast = useToast();
   const copy = async (value, id) => { await navigator.clipboard.writeText(value); setCopied(id); toast("שם הישות הועתק"); window.setTimeout(() => setCopied(""), 1800); };
   const mqtt = health.data?.mqtt || {};
+  const mqttOptional = mqtt.configured === false;
   const mqttKnown = typeof mqtt.connected === "boolean";
   if (health.loading || users.loading) return <Loading />;
   if (health.error || users.error) return <ErrorState error={health.error || users.error} retry={() => { health.reload(); users.reload(); }} />;
   return <>
     <PageHeader eyebrow="Home Assistant" title="אוטומציות" description="אירוע הזיהוי נשלח מיד לאחר אישור הזהות, ללא המתנה לסיום האירוע." />
-    <Panel className="integration-status"><span className={`integration-icon ${mqttKnown ? mqtt.connected ? "good" : "bad" : ""}`}><Radio /></span><div><h2>{!mqttKnown ? "מצב החיבור אינו זמין" : mqtt.connected ? "Home Assistant מחובר" : "MQTT אינו מחובר"}</h2><p>{!mqttKnown ? "מנהל המערכת יכול לבדוק את מצב MQTT במסך התקינות." : mqtt.connected ? "החיבור לברוקר פעיל. בדוק את הישויות באינטגרציית MQTT ב־Home Assistant." : "בדוק את פרטי MQTT בהגדרות התוסף."}</p></div><Badge tone={!mqttKnown ? "neutral" : mqtt.connected ? "success" : "danger"}>{!mqttKnown ? "לא דווח" : mqtt.connected ? "פעיל" : "דורש טיפול"}</Badge></Panel>
+    <Panel className="integration-status"><span className={`integration-icon ${mqttOptional ? "" : mqttKnown ? mqtt.connected ? "good" : "bad" : ""}`}><Radio /></span><div><h2>{mqttOptional ? "MQTT אופציונלי · לא הוגדר" : !mqttKnown ? "מצב החיבור אינו זמין" : mqtt.connected ? "Home Assistant מחובר" : "MQTT אינו מחובר"}</h2><p>{mqttOptional ? "חיבור MQTT נדרש רק לפרסום אירועים לאוטומציות. זיהוי במצלמות ישירות פועל בלעדיו." : !mqttKnown ? "מנהל המערכת יכול לבדוק את מצב MQTT במסך התקינות." : mqtt.connected ? "החיבור לברוקר פעיל. בדוק את הישויות באינטגרציית MQTT ב־Home Assistant." : "בדוק את פרטי MQTT בהגדרות התוסף."}</p></div><Badge tone={mqttOptional || !mqttKnown ? "neutral" : mqtt.connected ? "success" : "danger"}>{mqttOptional ? "אופציונלי" : !mqttKnown ? "לא דווח" : mqtt.connected ? "פעיל" : "דורש טיפול"}</Badge></Panel>
     <div className="automation-grid">{automationIdeas.map((item, index) => <Panel key={item.title}><span className={`automation-icon tone-${index}`}><item.icon /></span><h2>{item.title}</h2><div className="automation-flow"><span><small>כאשר</small>{item.trigger}</span><i>←</i><span><small>אז</small>{item.action}</span></div><button className="entity-copy" onClick={() => copy(item.sensor, String(index))}><code>{item.sensor}</code>{copied === String(index) ? <Check /> : <Copy />}</button></Panel>)}</div>
     <Panel><div className="panel-heading"><div><span className="eyebrow">ישויות לפי אדם</span><h2>{users.data?.users?.length || 0} אנשים זמינים לאוטומציות</h2></div></div><div className="entity-table">{(users.data?.users || []).map((person) => <div key={person.slug}><span className="entity-avatar">{person.photo ? <img src={assetUrl(person.photo)} alt="" /> : person.name.slice(0, 2)}</span><span><b>{person.name}</b><small>מיקום אחרון, זמן, נוכחות, הופעות וציון ממוצע</small></span><code>sensor.faceid_{person.slug}_last_seen</code><button className="icon-button" onClick={() => copy(`sensor.faceid_${person.slug}_last_seen`, person.slug)}>{copied === person.slug ? <Check /> : <Copy />}</button></div>)}</div></Panel>
   </>;

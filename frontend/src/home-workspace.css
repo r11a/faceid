@@ -70,3 +70,5 @@
 }
 
 .desk-evidence-title :is(h2,span) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+.desk-event-row .home-event-count { margin-inline-start: auto; padding: 2px 7px; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; font-size: 11px; font-weight: 600; }

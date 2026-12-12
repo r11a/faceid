@@ -70,11 +70,11 @@ class AttemptCommitTests(unittest.TestCase):
                  'access1_attempt_insert', 'access1_pre_post']
         self.assertEqual([s for s in stages if s in order], order)
 
-    def test_other_audit_connections_keep_full_sync(self):
+    def test_history_connections_use_normal_wal_sync(self):
         with tempfile.TemporaryDirectory() as temp:
             store = AuditStore(Path(temp) / 'audit.db')
             with store._connection() as con:
-                self.assertEqual(con.execute('PRAGMA synchronous').fetchone()[0], 2)
+                self.assertEqual(con.execute('PRAGMA synchronous').fetchone()[0], 1)
 
 
 if __name__ == '__main__':

@@ -50,7 +50,13 @@ sharpness frontal pitch box_age_ms reopens connected_s generation_before generat
 retry_in_s lag_ms read_wait_ms instant_read_pct first_usable_ms minimum_pad_face_px
 detect_width detect_height event_count box_max_age_ms box_x1 box_y1 box_x2 box_y2'''.split())
 # Stream reader diagnostics: per resource sample, and per reopen record.
-READER_SAMPLE = ('state', 'generation', 'reopens', 'lag_ms', 'drift_ms', 'read_wait_ms', 'instant_read_pct')
+READER_SAMPLE = ('state', 'generation', 'reopens', 'lag_ms', 'drift_ms', 'read_wait_ms', 'instant_read_pct',
+                 'decoder', 'drift_ms_per_s', 'pool')
+READER_POOLS = (('frigate', ('frigate', 'live_frames')),
+                ('faceid_watcher', ('stream_observations', 'native', 'pool')))
+SCHEDULER_KINDS = {'recognition', 'wakeup', 'background', 'shadow'}
+SCHEDULER_NUMBERS = ('calls', 'skipped', 'wait_p50_ms', 'wait_p95_ms', 'compute_p50_ms', 'compute_p95_ms')
+NUMBERS.add('drift_ms_per_s')
 REOPEN_FIELDS = ('reason', 'connected_s', 'generation_before', 'retry_in_s', 'lag_ms',
                  'read_wait_ms', 'instant_read_pct')
 BOOLEANS = set('''trust accepted retained false_positive event_ended already_handled
@@ -58,7 +64,7 @@ old_handled source_changed enabled fast_recognition high_resolution profile_fall
 requested_trust saved_trust persisted_trust direct_rtsp_configured source_matches_request
 trust_matches_request matched_one_to_one passed required execution_confirmed
 door_open_confirmed usable live confirmed duplicate event_active source_boundary
-old_event_before_capture anchor_strong box_enabled'''.split())
+old_event_before_capture anchor_strong box_enabled new_visit'''.split())
 # High-rate stages fold into one record per reason with a repeat count.
 REPEATING = {'snapshot_skipped'}
 # Bounded per event and needed to reconstruct its timeline; evicted last.
@@ -69,11 +75,11 @@ LIFECYCLE = {'frigate_event_received', 'stream_trigger_received', 'association_a
              'stream_association_established', 'stream_qualifying_sample', 'liveness_result',
              'identity_result', 'stream_recognition_complete', 'recognition_complete',
              'stream_finished', 'stream_evidence_reset', 'stream_sample_rejected',
-             'stream_face_track_rebound'}
+             'stream_face_track_rebound', 'recognition_visit'}
 CATEGORIES = set('''source expected_source saved_source persisted_source requested_source
 dispatch_source evidence_source reason state result phase label event_type recognition_mode
 liveness_state profile_read_status configuration_read_status trust_policy source_boundary
-outcome liveness_mode timing_stage context active_backend association_rule'''.split())
+outcome liveness_mode timing_stage context active_backend association_rule occurrence'''.split())
 PROFILE_KEYS = {'observation_source', 'trust_local_video_network', 'enabled', 'recognition_mode',
                 'fast_recognition', 'high_resolution', 'direct_rtsp_configured', 'liveness_mode',
                 'min_face_px', 'night_min_face_px', 'burst_frames', 'recognition_interval_seconds',
@@ -115,6 +121,10 @@ def _safe_fields(fields):
             safe[key] = value
         elif key == 'native_device' and isinstance(value, str) and re.fullmatch(r'(CPU|GPU)(\.[0-9]+)?', value):
             safe[key] = value
+        elif key == 'native_precision' and value in ('f16', 'f32'):
+            safe[key] = value
+        elif key == 'detection_blocked_by' and _category(value) is not None:
+            safe[key] = value
         elif key == 'error':
             safe[key] = value if isinstance(value, str) and value in {'capture_failed', 'profile_read_failed', 'metrics_unavailable',
                 'preview_unavailable', 'engine_unavailable'} else 'capture_failed'
@@ -128,10 +138,39 @@ def _metric_dict(value):
     return {key: item for key, item in value.items() if key in allowed and _number(item)} if isinstance(value, dict) else {}
 
 
+def _blocker(value):
+    if value == 'yielded':
+        return True
+    if not isinstance(value, str):
+        return False
+    kind, separator, camera = value.partition('@')
+    return bool(separator and re.fullmatch(r'[a-z]{1,16}', kind) and (camera == '-' or _camera(camera)))
+
+
+def _scheduler_snapshot(scheduler):
+    result = {key: scheduler[key] for key in ('wakeup_max_wait_ms', 'shadow_max_wait_ms')
+              if _number(scheduler.get(key))}
+    result['cameras'] = {}
+    cameras = scheduler.get('cameras')
+    for camera, kinds in list(cameras.items())[:16] if isinstance(cameras, dict) else []:
+        if not (camera == '-' or _camera(camera)) or not isinstance(kinds, dict):
+            continue
+        rows = result['cameras'][camera] = {}
+        for kind in SCHEDULER_KINDS:
+            stats = kinds.get(kind)
+            if not isinstance(stats, dict):
+                continue
+            row = rows[kind] = {key: stats[key] for key in SCHEDULER_NUMBERS if _number(stats.get(key))}
+            blockers = stats.get('blocked_by_ms')
+            row['blocked_by_ms'] = {label: ms for label, ms in list(blockers.items())[:4]
+                                    if _blocker(label) and _number(ms)} if isinstance(blockers, dict) else {}
+    return result
+
+
 def _engine_snapshot(engine):
     raw = engine.health() if engine is not None and hasattr(engine, 'health') else {}
     result = {}
-    result.update(_safe_fields({key: raw.get(key) for key in ('active_backend', 'native_device')}))
+    result.update(_safe_fields({key: raw.get(key) for key in ('active_backend', 'native_device', 'native_precision')}))
     for key in ('backend', 'model_pack'):
         if _category(raw.get(key)) is not None:
             result[key] = raw[key]
@@ -146,13 +185,28 @@ def _engine_snapshot(engine):
     result['runtime'] = {key: value for key, value in (raw.get('runtime') or {}).items()
                          if key in ('insightface', 'onnxruntime', 'openvino') and isinstance(value, str)
                          and re.fullmatch(r'[0-9][0-9A-Za-z.+\-]{0,48}', value)}
-    models = raw.get('models') or {}
+    models = raw.get('models')
+    models = models if isinstance(models, dict) else {}
     result['models'] = {}
     for task in ('detection', 'recognition'):
         model = models.get(task)
         digest = model.get('sha256') if isinstance(model, dict) else None
         if isinstance(digest, str) and re.fullmatch(r'[a-f0-9]{64}', digest):
             result['models'][task] = {'sha256': digest}
+        filename = model.get('file') if isinstance(model, dict) else None
+        if isinstance(filename, str) and re.fullmatch(r'[\w\-][\w.\-]{0,63}\.onnx', filename):
+            result['models'].setdefault(task, {})['file'] = filename
+    scheduler = raw.get('scheduler')
+    if isinstance(scheduler, dict):
+        result['scheduler'] = _scheduler_snapshot(scheduler)
+    hardware = raw.get('hardware')
+    if isinstance(hardware, dict):
+        safe = result['hardware'] = {key: hardware[key] for key in ('cpu_budget', 'openvino_threads', 'effective_cpu_threads')
+                                     if type(hardware.get(key)) is int and _number(hardware[key])}
+        devices = hardware.get('openvino_devices')
+        safe['openvino_devices'] = [item for item in devices[:8] if isinstance(item, str)
+                                    and re.fullmatch(r'(CPU|GPU|NPU)(\.\d{1,2})?', item)] if isinstance(devices, list) else []
+        safe['fallback_reason'] = _category(hardware.get('fallback_reason'))
     for key in ('inference', 'embedding', 'stream_detection'):
         value = raw.get(key) or {}
         result[key] = _metric_dict(value)
@@ -441,7 +495,11 @@ class RecognitionCapture:
                     0.0, (container_cpu - previous_container[1]) / 10_000 / (now - previous_container[0])), 2)
             self.run['last_container_cpu'] = (now, container_cpu) if container_cpu is not None else None
             if reader is not None:
-                sample['reader'] = {key: reader.get(key) for key in READER_SAMPLE}
+                sample['reader'] = {
+                    key: value if (_number(value) if key not in ('state', 'decoder', 'pool') else
+                                   isinstance(value, str) and value in {'connecting', 'streaming', 'stale', 'unavailable', 'stopped',
+                                             'vaapi', 'ffmpeg_cpu', 'opencv_cpu', 'frigate', 'faceid_watcher'}) else None
+                    for key in READER_SAMPLE for value in (reader.get(key),)}
             reopen_records = self._reader_transitions_locked(reader)
             previous_throttle = self.run['last_throttle']
             for key in ('periods', 'throttled_periods', 'throttled_usec'):
@@ -462,19 +520,24 @@ class RecognitionCapture:
 
     def _reader_state(self):
         """The capture camera's stream reader report, or None when it has no reader."""
-        pool = getattr(getattr(self.processor, 'frigate', None), 'live_frames', None)
         with self.lock:
             camera = self.run['camera'] if self.run else None
-        if pool is None or camera is None:
+        if camera is None:
             return None
-        try:
-            with pool.lock:
-                reader = pool.readers.get(camera)
-            if reader is None:
-                return None
-            return {**reader.report(), 'reader_id': id(reader)}
-        except Exception:
-            return None
+        for name, path in READER_POOLS:
+            pool = self.processor
+            for attribute in path:
+                pool = getattr(pool, attribute, None)
+            if pool is None:
+                continue
+            try:
+                with pool.lock:
+                    reader = pool.readers.get(camera)
+                if reader is not None:
+                    return {**reader.report(), 'reader_id': id(reader), 'pool': name}
+            except Exception:
+                continue
+        return None
 
     def _reader_transitions_locked(self, reader):
         """Run-level records for reader reopens seen since the last sample (also between events)."""

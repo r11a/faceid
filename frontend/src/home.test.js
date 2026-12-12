@@ -21,3 +21,11 @@ describe("home activity", () => {
     expect(clipAfter(2, 3)).toBeNull();
   });
 });
+
+
+it("formats grouped visit counts and tolerates missing timestamps", async () => {
+  const { visitCount } = await import("./home.js");
+  expect(visitCount({ visit_count: 1 })).toBeNull();
+  expect(visitCount({ visit_count: 3 }).label).toBe("3 זיהויים");
+  expect(visitCount({ visit_count: 3, visit_first_ts: 1700000000 }).label).toContain("3 זיהויים מאז");
+});

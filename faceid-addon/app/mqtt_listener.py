@@ -160,7 +160,7 @@ class EventProcessor:
         for st in self.events.values():
             st["decision"].policy = self.policy
 
-    def _new_event_state(self, eid: str, cam: str, start_time=None, end_time=None, **extra):
+    def _new_event_state(self, eid: str, cam: str, start_time=None, end_time=None, *, record=True, **extra):
         st = {
             "camera": cam, "attempts": 0, "best_score": 0.0, "best_person": None,
             "best_unknown": None, "last_try": 0.0, "done": False,
@@ -172,25 +172,29 @@ class EventProcessor:
             "processing_lock": threading.Lock(),
         }
         st.update(extra)
-        if self.audit:
+        if self.audit and record:
             self.audit.start_event(eid, cam, st["start_time"])
         return st
 
     # ---------- MQTT ----------
 
     def start(self):
-        m = self.cfg["mqtt"]
-        c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=self.prefix)
-        if m.get("user"):
-            c.username_pw_set(m["user"], m.get("password", ""))
-        c.will_set(f"{self.prefix}/status", "offline", retain=True)
-        self.client = c
-        c.on_connect = self._guard_callback(self._on_connect)
-        c.on_message = self._guard_callback(self._on_message)
-        c.on_disconnect = self._guard_callback(self._on_disconnect)
-        c.on_subscribe = self._guard_callback(self._on_subscribe)
-        c.connect_async(m["host"], int(m.get("port", 1883)), keepalive=60)
-        c.loop_start()
+        m = self.cfg.get("mqtt") or {}
+        if str(m.get("host") or "").strip():
+            c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=self.prefix)
+            if m.get("user"):
+                c.username_pw_set(m["user"], m.get("password", ""))
+            c.will_set(f"{self.prefix}/status", "offline", retain=True)
+            self.client = c
+            c.on_connect = self._guard_callback(self._on_connect)
+            c.on_message = self._guard_callback(self._on_message)
+            c.on_disconnect = self._guard_callback(self._on_disconnect)
+            c.on_subscribe = self._guard_callback(self._on_subscribe)
+            c.connect_async(m["host"], int(m.get("port", 1883)), keepalive=60)
+            c.loop_start()
+        else:
+            self.client = None
+            log.info("MQTT is not configured; native recognition remains available")
         self._check_frigate()
         # 6.10.0: FaceID's own wake-up; it watches only cameras set to FaceID or shadow.
         self.stream_observations.native.start()
@@ -204,7 +208,7 @@ class EventProcessor:
             threading.Thread(
                 target=self._job_dispatcher, daemon=True, name="faceid-job-dispatcher"
             ).start()
-        if self.poll_interval > 0:
+        if self.poll_interval > 0 and str((self.cfg.get("frigate") or {}).get("url") or "").strip():
             threading.Thread(target=self._poller, daemon=True, name="faceid-poller").start()
 
     @staticmethod
@@ -307,12 +311,29 @@ class EventProcessor:
                     continue
                 self._deferred_jobs.pop(key, None)
 
+    def _others_at_door(self, eid, st):
+        """7.3.0 (door rule A): others seen at the door with this person, for messages.
+
+        Empty with one person, so single-person messages are unchanged. `recognized` lists
+        other events on the same camera already recognized when this message is built."""
+        count = int(st.get("others_at_door") or 0)
+        if not count:
+            return {}
+        recognized = sorted({
+            other.get("best_person") for key, other in list(self.events.items())
+            if key != eid and isinstance(other, dict) and other.get("camera") == st.get("camera")
+            and other.get("done") and other.get("best_person") and not other.get("ended")})
+        return {"others_at_door": {"count": count, "recognized": recognized}}
+
     def _check_frigate(self):
         """Beim Start einmal nachsehen, ob Frigate ueberhaupt antwortet.
 
         Ohne diese Zeile im Log ist "es erkennt nichts" kaum von "es kommt nichts an"
         zu unterscheiden."""
-        url = self.cfg["frigate"]["url"].rstrip("/")
+        url = str((self.cfg.get("frigate") or {}).get("url") or "").strip().rstrip("/")
+        if not url:
+            log.info("Frigate is not configured; direct-stream recognition remains available")
+            return
         try:
             r = self.frigate.request("GET", "/api/config", timeout=8)
             if r.status_code != 200:
@@ -329,7 +350,8 @@ class EventProcessor:
 
     def mqtt_health(self):
         """Broker connection state; this does not claim HA has registered entities."""
-        return {"connected": bool(self.client and self.client.is_connected())}
+        return {"connected": bool(self.client and self.client.is_connected()),
+                "configured": bool(str((self.cfg.get("mqtt") or {}).get("host") or "").strip())}
 
     def _on_disconnect(self, *args):
         record_mqtt(self, 'connection', 'disconnected')
@@ -1335,6 +1357,17 @@ class EventProcessor:
         access1 = getattr(self, "access1", None)
         if access1 is None:
             return None
+        # 7.3.1: one request per person per FaceID wake-up camera until the door area was empty.
+        native = getattr(getattr(self, "stream_observations", None), "native", None)
+        if st.get("native_event") and native is not None and not native.claim(st["camera"], decision.slug, eid):
+            st["same_person_at_door"] = True
+            log.info("event %s (%s): %s already has an Access1 request from this door; "
+                     "no second request until the door area is empty", eid, st["camera"], decision.person)
+            capture_emit(self, eid, st["camera"], "access1_skipped", source=source, reason="same_person_at_door")
+            if self.audit:
+                self.audit.observation(eid, st.get("attempts", 0), "same_person_at_door",
+                                       score=float(decision.score), source=source)
+            return None
         liveness = (st.get("stream_liveness") if source == STREAM_SOURCE else st.get("liveness")) or {}
         return access1.enqueue({
             "event_id": eid, "slug": decision.slug, "camera": st["camera"],
@@ -1682,12 +1715,14 @@ class EventProcessor:
         )
 
         if decision.status == "recognized":
-            occurrence = self.recognition_sessions.classify(
-                decision.person, st["camera"], st.get("start_time")
+            occurrence, visit_event_id = self.recognition_sessions.classify_visit(
+                decision.person, st["camera"], st.get("start_time"), eid,
+                new_visit=bool(st.get("continuous_sighting")),
             )
-            if st.get("continuous_sighting") and occurrence == "presence_update":
-                occurrence = "arrival"
             st["recognition_occurrence"] = occurrence
+            st["visit_event_id"] = visit_event_id
+            capture_emit(self, eid, st['camera'], 'recognition_visit', source=source,
+                         occurrence=occurrence, new_visit=visit_event_id == eid)
             actionable = occurrence != "presence_update"
             st["best_score"], st["best_person"] = decision.score, decision.person
             st["done"] = not needs_proof or bool(proof_ready)
@@ -1704,6 +1739,9 @@ class EventProcessor:
             self._flush_face_samples(eid, st)
             if self.audit:
                 self.audit.observation(eid, st["attempts"], decision.status, **observation)
+                if st.get("others_at_door"):
+                    self.audit.observation(eid, st["attempts"], "others_at_door",
+                                           score=float(st["others_at_door"]), source=source)
             if not st.get('stream_observation') or (proof_ready and guard and guard()):
                 self._record_guest_candidate(eid, st, proof_identity if stream else decision, st.get('stream_liveness') if stream else st.get('liveness'))
             if actionable and self.reid is not None and not st.get("continuous_sighting"):
@@ -1716,7 +1754,7 @@ class EventProcessor:
                     eid, "recognized", end_ts=st.get("end_time"),
                     person=decision.person, score=decision.score,
                     margin=decision.margin, confirmations=decision.confirmations,
-                    occurrence=occurrence,
+                    occurrence=occurrence, visit_event_id=st.get("visit_event_id"),
                     **({"recognition_ts": time.time()} if st.get("continuous_sighting") else {}),
                 )
             return
@@ -1976,6 +2014,9 @@ class EventProcessor:
         if st.get("post_processed"):
             return
         st["post_processed"] = True
+        walk_test = getattr(self, "setup_walk_test", None)
+        if walk_test is not None and hasattr(walk_test, "note_outcome"):
+            walk_test.note_outcome(eid, st.get("camera"), status, score)
         self._publish_notification(eid, st, status, person, score, margin=margin, confirmations=confirmations)
         self._flush_face_samples(eid, st)
         if (self.set_sub_label and status == "recognized" and person and not st.get("continuous_sighting")
@@ -2044,6 +2085,7 @@ class EventProcessor:
             "guest": st.get("guest"),
             "guest_access": st.get("guest_access"),
             "occurrence": occurrence,
+            **self._others_at_door(eid, st),
         }
         if actionable and self.client and st.get("body"):
             self.client.publish(
@@ -2119,7 +2161,8 @@ class EventProcessor:
                 phase="confirmed" if status == "recognized" else "final",
                 live=not bool(st.get("ended") or st.get("recovered") or st.get("polled")),
                 probable_person=None, probable_score=0.0, scenario_id=None, scenario=None,
-                body=st.get("body"), guest=st.get("guest"), guest_access=st.get("guest_access"))
+                body=st.get("body"), guest=st.get("guest"), guest_access=st.get("guest_access"),
+                **self._others_at_door(eid, st))
             st["notification_payload"] = payload
             st["notification_started"] = now
         st["notification_next_retry"] = now + .25
@@ -2161,6 +2204,7 @@ class EventProcessor:
             "decision": decision_status or (decision.status if decision else name),
             "liveness": st.get("liveness"),
             "occurrence": st.get("recognition_occurrence"),
+            **self._others_at_door(eid, st),
         }
         if decision is not None:
             payload.update({

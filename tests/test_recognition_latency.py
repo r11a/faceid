@@ -152,7 +152,7 @@ class RecognitionLatencyTests(unittest.TestCase):
     def test_presence_update_also_keeps_best_matching_evidence(self):
         p, state = self.processor()
         p.audit = SimpleNamespace(observation=Mock(), save_evidence=Mock(), finalize=Mock())
-        p.recognition_sessions = SimpleNamespace(classify=lambda *args: 'presence_update')
+        p.recognition_sessions = SimpleNamespace(classify_visit=lambda *args, **kwargs: ('presence_update', 'original-visit'))
         self.evidence_face(p, state, 1, .9)
         self.evidence_face(p, state, 2, .5)
         p.audit.save_evidence.assert_called_once()

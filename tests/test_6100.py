@@ -27,7 +27,11 @@ class Recorder:
     """Stands in for NativeSource: records what a Watcher emits."""
     def __init__(self):
         self.sent = []
+        self.released = []
         self.done = set()   # event ids the pipeline recognized
+
+    def release(self, camera):
+        self.released.append(camera)
 
     def clock(self):
         return 0.0
@@ -97,16 +101,16 @@ class WakeRuleTest(unittest.TestCase):
             w2.frame([face(900, 400, 930, 430)], SHAPE, t, t)   # 30 px < 40 px
         self.assertEqual((source.sent, source2.sent), ([], []))
 
-    def test_second_face_ends_at_once_and_a_new_sighting_follows(self):
+    def test_second_separate_face_keeps_original_sighting(self):
         w, source = watcher()
         w.frame(ONE, SHAPE, 0, 0); w.frame(ONE, SHAPE, .25, .25)
         first = source.sent[0]['id']
-        w.frame(ONE + [face(100, 100, 200, 220)], SHAPE, .5, .5)
-        self.assertEqual(source.sent[-1], {'kind': 'end', 'id': first, 'box': None, 'reason': 'second_face'})
-        self.assertEqual(w.state, 'two_faces')
-        w.frame(ONE, SHAPE, .75, 1.75); w.frame(ONE, SHAPE, 1.0, 2.0)
-        self.assertEqual(source.sent[-1]['kind'], 'new')
-        self.assertNotEqual(source.sent[-1]['id'], first)
+        second = face(100, 100, 200, 220)
+        w.frame(ONE + [second], SHAPE, .5, .5)
+        w.frame(ONE + [second], SHAPE, .75, .75)
+        self.assertEqual(w.state, 'faces')
+        self.assertEqual(len([s for s in source.sent if s['kind'] == 'new']), 2)
+        self.assertFalse(any(s['kind'] == 'end' and s['id'] == first for s in source.sent))
 
     def test_ends_after_two_seconds_of_frames_without_a_face(self):
         w, source = watcher()
@@ -208,7 +212,8 @@ class ProfilesTest(unittest.TestCase):
 
     def test_settings_default_to_frigate(self):
         self.assertEqual(native_settings({}), {'event_source': 'frigate', 'native_shadow': False, 'trigger_fps': 2.0,
-                                               'direct_camera': False, 'rewake_seconds': 0.0})   # 6.10.2: 2 checks per second idle
+                                               'direct_camera': False, 'rewake_seconds': 0.0,
+                                               'native_shadow_until': None, 'native_shadow_hours': None})   # 6.10.2: 2 checks per second idle
         self.assertEqual(native_settings({'event_source': 'x', 'trigger_fps': 0, 'native_shadow': 1})['event_source'], 'frigate')
     def test_back_to_frigate_leaves_the_file_as_before(self):
         self.profiles.update('front', min_face_px=40, role='entry', observation_source='frigate_restream')
@@ -398,8 +403,12 @@ class SetupApiTest(unittest.TestCase):
 
     def test_wakeup_choice(self):
         result = self.post('/api/setup/cameras/front/wakeup', {'native_shadow': True})
-        self.assertEqual(result.json(), {'camera': 'front', 'event_source': 'frigate', 'native_shadow': True,
-                                         'trigger_fps': 2.0, 'rewake_seconds': 0.0})
+        payload = result.json()
+        until = payload.pop('native_shadow_until')
+        self.assertGreater(until, time.time() + 3500)
+        self.assertLess(until, time.time() + 3700)
+        self.assertEqual(payload, {'camera': 'front', 'event_source': 'frigate', 'native_shadow': True,
+                                  'trigger_fps': 2.0, 'rewake_seconds': 0.0, 'native_shadow_hours': 1})
         self.assertEqual(self.post('/api/setup/cameras/front/wakeup', {'event_source': 'x'}).status_code, 400)
         self.assertEqual(self.post('/api/setup/cameras/none/wakeup', {'event_source': 'native'}).status_code, 404)
 

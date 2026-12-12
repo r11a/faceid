@@ -1,3 +1,26 @@
+FaceID 7.4.1 — complete reviewed functional integration
+
+LOCAL VALIDATION
+Full backend: 1,190 passed, zero skipped, 117.98 seconds.
+Frontend: 214 passed across 21 files; production Vite build passed.
+Addon mirrors: 79 app files and 35 static files match byte-for-byte.
+Versions, imports, AST syntax, inline JS, requirements and CHANGELOG passed.
+Actual pinned PAD model contract and synthetic inference passed.
+Independent security review: 206 focused tests passed, no remaining blockers.
+Independent product re-review: 29 tests passed, no remaining blockers.
+
+Coverage includes native crossings, singleton jumps, stale/generation changes,
+invalid detections, disconnection/scheduler gaps, claims and duplicate history,
+visit migrations/corrections/date bounds, camera ownership, optional services,
+setup proof invalidation and bounded drift. Three legacy test expectations were
+updated for timed shadow, configured health and classify_visit interfaces.
+
+No live-site deployment, real-person NUC timing/accuracy comparison or physical
+Access1 door test was performed. Those remain installation acceptance checks.
+See RELEASE-7.4.1-HE.md for scope and the audit NORMAL durability tradeoff.
+
+Previous release results follow.
+
 FaceID 7.4.0 — reviewed Claude 7.3.1 performance integration
 
 LOCAL VALIDATION

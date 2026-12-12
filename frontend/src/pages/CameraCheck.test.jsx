@@ -30,8 +30,9 @@ it('uses one camera journey and saves the selected purpose without changing acce
   await click('המשך לתמונה');
   expect(props.setup).toHaveBeenCalledWith('cameras/front%2Fdoor/probe', {});
   expect(api).not.toHaveBeenCalled();
+  await act(() => view.root.findByProps({'aria-label':'שמירת המלצת עיבוד'}).props.onChange({target:{checked:true}}));
   await click('התמונה נכונה — שמירה והמשך');
-  expect(JSON.parse(api.mock.calls[0][1].body)).toEqual({ role: 'observation' });
+  expect(props.setup).toHaveBeenCalledWith('cameras/front%2Fdoor/role', { role: 'observation' });
   expect(props.setup).toHaveBeenCalledWith('apply', { cameras: { 'front/door': { gpu_decode: true, decode_width: 1280, decode_step: 3 } } });
   expect(props.setup).toHaveBeenCalledWith('cameras/front%2Fdoor/validate', {});
   expect(text(view.root)).toContain('עבור מול המצלמה');
@@ -58,6 +59,7 @@ it('only displays results belonging to this camera after starting or resuming it
 });
 it('keeps the current step and gives a retry after saving fails', async () => {
   await mount(); await click('המשך לתמונה');
+  await act(() => view.root.findByProps({'aria-label':'שמירת המלצת עיבוד'}).props.onChange({target:{checked:true}}));
   props.setup.mockImplementation(path => path === 'apply' ? Promise.reject(new Error('connection lost')) : Promise.resolve({}));
   await click('התמונה נכונה — שמירה והמשך');
   expect(text(view.root)).toContain('connection lost');
@@ -123,4 +125,17 @@ it('cannot stop a replacement session on the same camera from an older check vie
   await click('חזרה למצלמות');
   expect(props.setup).not.toHaveBeenCalledWith('walk-test/stop', expect.anything());
   expect(props.onClose).toHaveBeenCalledOnce();
+});
+
+it('shows failed attempts without presenting them as recognition success', async () => {
+  props.walkTest.data = { active: true, camera: 'front/door', started_at: 100,
+    results: [{ event_id: 'failed', outcome: 'no_face', reason: 'face_too_small' }] };
+  await mount();
+  expect(text(view.root)).not.toContain('הבדיקה הצליחה');
+  expect(text(view.root)).toContain('face_too_small');
+});
+
+it('preserves decoder settings unless the recommendation is explicitly selected', async () => {
+  await mount(); await click('המשך לתמונה'); await click('התמונה נכונה — שמירה והמשך');
+  expect(props.setup).not.toHaveBeenCalledWith('apply', expect.anything());
 });

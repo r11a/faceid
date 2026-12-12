@@ -185,3 +185,9 @@ it("keeps an explicitly selected event in focus while a newer event arrives", as
   await act(() => renderer.update(<DashboardPage navigate={vi.fn()} />));
   expect(renderer.root.findByProps({ alt:"תמונת האירוע · North" }).props.src).toContain("/e1/image");
 });
+
+it("does not warn about an optional unconfigured MQTT connection", async () => {
+ useResource.mockReturnValue({data:{people:[],recent:[],cameras:[]},reload:vi.fn()});
+ await act(() => {renderer=create(<DashboardPage health={{data:{mqtt:{configured:false,connected:false}}}} />);});
+ expect(JSON.stringify(renderer.toJSON())).not.toContain("אין חיבור ל־MQTT");
+});

@@ -1,3 +1,14 @@
+## 7.4.1 — Complete reviewed package integration (testing)
+
+- Integrate the remaining implemented Claude 7.3.1 features while preserving bots, roles, archival recognition, event rearming and all live Access1 proof requirements. FP16 remains the default on supported GPUs.
+- Track up to three native-source people independently, require unique spatial association and reject overlapping evidence. Suppress repeat access requests until continuous trusted empty frames; missing, stale, malformed or interrupted frames cannot release claims.
+- Support standalone direct cameras without configured Frigate/MQTT. Add setup readiness, explicit incomplete-setup acknowledgement, diagnostic outcomes and expiring 1h/24h shadow mode. Camera configuration changes invalidate prior walk-test proof.
+- Group recognition history into visits with counts, preserve corrections and date filters, and move initial history I/O outside stream session locks. Use SQLite WAL synchronous=NORMAL for audit history: newest committed history can be lost after a power failure; Access1 authorization durability and proof checks remain unchanged.
+- Bound optional reader drift following to 25ms/s while preserving strict default. Include actual decoder, both reader pools, scheduler blocker and effective precision in sanitized diagnostics.
+- Refresh camera identity on known source ownership changes, requiring review of its Access1 mapping. Preserve first-upgrade identities and handle unavailable catalogues conservatively.
+- Fix package integration defects around singleton matching, crossing tracks, scheduler/disconnection gaps, invalid face boxes, deferred receipts, duplicate-access history and setup proof wiring.
+- Automated validation does not establish site recognition accuracy, GPU performance or physical Access1 operation. Install as a testing release and validate on the NUC.
+
 ## 7.4.0 — Reviewed performance integration
 
 - Selectively integrate Claude 7.3.1 performance work onto 7.0.2; preserve existing bots, roles, archival recognition, event rearming, native admission checks, and per-frame detection reuse.
