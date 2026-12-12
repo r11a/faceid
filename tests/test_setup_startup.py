@@ -75,6 +75,7 @@ class UpgradeParityTests(unittest.TestCase):
                 (root / "config.yaml").write_text(yaml.safe_dump(config))
 
                 def engine_factory(**settings):
+                    self.assertEqual(settings["gpu_precision"], "f16")
                     self.assertEqual(settings["cpu_threads"], options.get("cpu_threads"))
                     self.assertIs(settings["cpu_allow_spinning"], options.get("cpu_allow_spinning"))
                     return SimpleNamespace(faces=lambda image: [], active_backend="openvino_gpu",

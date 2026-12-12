@@ -421,7 +421,15 @@ class Access1Integration:
             # WAL + NORMAL: atomic and crash-safe, no disk flush before the POST.
             # Only a power cut at this instant could drop the row; nothing replays.
             con.execute('PRAGMA synchronous=NORMAL')
-            con.execute('BEGIN IMMEDIATE')
+            # 7.2.1: never wait for the write lock past the evidence window (capture 58 waited
+            # 12.7 s behind a slow disk); a stale request is refused anyway, so say why, now.
+            wait_ms=int(max(0.05,min(10.0,expires_at-time.time()))*1000)
+            con.execute(f'PRAGMA busy_timeout={wait_ms}')
+            try:con.execute('BEGIN IMMEDIATE')
+            except sqlite3.OperationalError as exc:
+                if 'locked' not in str(exc) and 'busy' not in str(exc):raise
+                self._timing(event,'access1_attempt_lock',insert_started)
+                return {'state':'blocked','reason':'database_busy'}
             self._timing(event,'access1_attempt_lock',insert_started)
             commit_started=time.perf_counter()
             try:con.execute('INSERT INTO access1_attempts VALUES(?,?,?,?,?,?)',

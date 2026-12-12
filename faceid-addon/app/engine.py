@@ -1,9 +1,11 @@
 """InsightFace-Wrapper: SCRFD-Detection + ArcFace-Embeddings (buffalo_l — dieselben Modelle wie Immich)."""
+import gc
+import itertools
 import threading
 import logging
 import time
-from contextlib import contextmanager
-from collections import deque
+from contextlib import contextmanager, nullcontext
+from collections import defaultdict, deque
 from copy import deepcopy
 from hashlib import file_digest
 from importlib.metadata import PackageNotFoundError, version
@@ -11,6 +13,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+from .resources import current_camera
 
 log = logging.getLogger("faceid.engine")
 
@@ -30,44 +34,244 @@ def _copy_detections(faces):
             for face in faces]
 
 
-class InferenceLock:
-    """Serialize the model while letting queued live frames precede clip work."""
+# 6.12.1: the order of the shared model queue. Recognition first (arrival order across
+# cameras), FaceID's own wake-up checks next, background work in live gaps, shadow last.
+RECOGNITION, WAKEUP, BACKGROUND, SHADOW = "recognition", "wakeup", "background", "shadow"
+_RANK = {RECOGNITION: 0, WAKEUP: 1, BACKGROUND: 2, SHADOW: 3}
+WAKEUP_MAX_WAIT = 0.3   # a wake-up check yields to recognition for at most this long (a target:
+                        # an inference that is already running is never interrupted)
+SHADOW_MAX_WAIT = 0.15  # a shadow measurement is skipped when the queue stays busy this long
+_clock = time.perf_counter   # waits, overlaps and the wake-up limit: fine-grained on every OS
+
+
+def _percentile(samples, q):
+    return round(float(np.percentile(samples, q)), 1) if samples else None
+
+
+class SchedulerStats:
+    """6.12.1: per camera and class, model calls, waiting and compute time, and what held the
+    engine while they waited. Diagnostics only; bounded in size."""
+    MAX_ROWS = 64
+    MAX_LABELS = 16
+
     def __init__(self):
+        self._lock = threading.Lock()
+        self._rows = {}
+
+    def _row(self, camera, kind):
+        row = self._rows.get((camera, kind))
+        if row is None and len(self._rows) < self.MAX_ROWS:
+            row = self._rows[(camera, kind)] = {"calls": 0, "skipped": 0, "wait": deque(maxlen=256),
+                                                "compute": deque(maxlen=256), "blocked": defaultdict(float)}
+        return row
+
+    def record(self, camera, kind, wait_ms, compute_ms, blocked):
+        with self._lock:
+            row = self._row(camera, kind)
+            if row is None:
+                return
+            row["calls"] += 1
+            row["wait"].append(wait_ms)
+            row["compute"].append(compute_ms)
+            for label, ms in blocked.items():
+                if label in row["blocked"] or len(row["blocked"]) < self.MAX_LABELS:
+                    row["blocked"][label] += ms
+
+    def skip(self, camera, kind):
+        with self._lock:
+            row = self._row(camera, kind)
+            if row is not None:
+                row["skipped"] += 1
+
+    def report(self):
+        with self._lock:
+            rows = {key: (row["calls"], row["skipped"], list(row["wait"]), list(row["compute"]),
+                          dict(row["blocked"])) for key, row in self._rows.items()}
+        result = {}
+        for (camera, kind), (calls, skipped, wait, compute, blocked) in sorted(rows.items()):
+            result.setdefault(camera, {})[kind] = {
+                "calls": calls, "skipped": skipped,
+                "wait_p50_ms": _percentile(wait, 50), "wait_p95_ms": _percentile(wait, 95),
+                "compute_p50_ms": _percentile(compute, 50), "compute_p95_ms": _percentile(compute, 95),
+                "blocked_by_ms": {label: round(ms, 1) for label, ms in
+                                  sorted(blocked.items(), key=lambda item: -item[1])[:4]}}
+        return result
+
+
+class _NamedEntry:
+    """`with lock("detect"):` names the call in the scheduler statistics."""
+    __slots__ = ("lock", "call")
+
+    def __init__(self, lock, call):
+        self.lock, self.call = lock, call
+
+    def __enter__(self):
+        self.lock._acquire(self.call)
+        return self.lock
+
+    def __exit__(self, *args):
+        self.lock._release()
+
+
+class InferenceLock:
+    """Serialize the models: queued live frames precede clip work (unchanged), and since
+    6.12.1 recognition precedes FaceID's own wake-up checks, which never yield longer than
+    WAKEUP_MAX_WAIT; shadow measurements come last and are skipped when the queue is busy."""
+    def __init__(self, *, wakeup_max_wait=WAKEUP_MAX_WAIT):
         self._condition = threading.Condition()
         self._busy = False
-        self._live_waiters = 0
+        self._live_waiters = 0          # recognition and wake-up waiters (keep background out)
         self._live_reservations = 0
         self._busy_live = False
         self._last_live_activity = time.monotonic()
         self._local = threading.local()
+        self._wakeup_max_wait = wakeup_max_wait
+        self._tickets = itertools.count()
+        self._queue = {}                # ticket -> waiter
+        self._holder = None
+        self.stats = SchedulerStats()
+
+    def __call__(self, call):
+        return _NamedEntry(self, call)
 
     def __enter__(self):
-        background = getattr(self._local, "background", False)
-        with self._condition:
-            if not background:
-                self._live_waiters += 1
-                self._last_live_activity = time.monotonic()
-                self._condition.notify_all()
-            try:
-                deadline = getattr(self._local, "deadline", None) if background else None
-                timeout = max(0, deadline-time.monotonic()) if deadline is not None else None
-                admitted = self._condition.wait_for(lambda: not self._busy and (not background or (self._live_waiters == 0 and self._live_reservations == 0)), timeout=timeout)
-                if not admitted:
-                    raise TimeoutError("background_inference_busy")
-                self._busy = True
-                self._busy_live = not background
-            finally:
-                if not background:
-                    self._live_waiters -= 1
+        self._acquire(None)
         return self
 
     def __exit__(self, *args):
+        self._release()
+
+    def _kind(self):
+        kind = getattr(self._local, "kind", None)
+        if kind is not None:
+            return kind
+        return BACKGROUND if getattr(self._local, "background", False) else RECOGNITION
+
+    def _next(self, now):
+        """The waiter that may take the engine now (None: nobody yet)."""
+        if self._busy or not self._queue:
+            return None
+        best = None
+        for ticket, waiter in self._queue.items():
+            rank = _RANK[waiter["kind"]]
+            if waiter["kind"] == WAKEUP and now - waiter["arrived"] >= self._wakeup_max_wait:
+                rank = -1               # its limit is reached: next in line
+            if best is None or (rank, ticket) < best:
+                best = (rank, ticket)
+        rank, ticket = best
+        kind = self._queue[ticket]["kind"]
+        if kind == WAKEUP and rank >= 0 and self._live_reservations:
+            return None                 # a recognition sample is between its model calls
+        if kind in (BACKGROUND, SHADOW) and (self._live_waiters or self._live_reservations):
+            return None
+        return ticket
+
+    def _acquire(self, call):
+        kind = self._kind()
+        live = kind in (RECOGNITION, WAKEUP)
+        label = getattr(self._local, "operation", None) or ((call or "model") if kind == RECOGNITION else kind)
+        camera = current_camera() or "-"
+        deadline = getattr(self._local, "deadline", None) if kind in (BACKGROUND, SHADOW) else None
         with self._condition:
+            arrived = _clock()
+            ticket = next(self._tickets)
+            waiter = self._queue[ticket] = {"kind": kind, "arrived": arrived, "blocked": {}}
+            if live:
+                self._live_waiters += 1
+                self._last_live_activity = time.monotonic()
+                self._condition.notify_all()
+            admitted = False
+            try:
+                while True:
+                    now = _clock()
+                    timeout = None
+                    if kind == WAKEUP and now < arrived + self._wakeup_max_wait:
+                        timeout = arrived + self._wakeup_max_wait - now
+                    if deadline is not None:   # set with time.monotonic() by its context manager
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            if kind == SHADOW:
+                                self.stats.skip(camera, SHADOW)
+                            raise TimeoutError("background_inference_busy" if kind == BACKGROUND
+                                               else "shadow_inference_busy")
+                        timeout = left if timeout is None else min(timeout, left)
+                    if self._next(now) == ticket:
+                        break
+                    self._condition.wait(timeout)
+                admitted = True
+                self._busy = True
+                self._busy_live = live
+                waited = (now - arrived) * 1000
+                blocked = dict(waiter["blocked"])
+                gap = waited - sum(blocked.values())
+                if gap >= 1:            # the engine was free but this call yielded its turn
+                    blocked["yielded"] = gap
+                self._holder = {"label": f"{label}@{camera}", "camera": camera, "kind": kind,
+                                "started": now, "waited": waited, "blocked": blocked}
+                self._local.holder = self._holder
+            finally:
+                self._queue.pop(ticket, None)
+                if live:
+                    self._live_waiters -= 1
+                if not admitted:
+                    self._condition.notify_all()
+        return self
+
+    def _release(self):
+        with self._condition:
+            holder, now = self._holder, _clock()
+            if holder is not None:
+                for waiter in self._queue.values():
+                    overlap = now - max(waiter["arrived"], holder["started"])
+                    if overlap > 0:
+                        waiter["blocked"][holder["label"]] = waiter["blocked"].get(holder["label"], 0.0) + overlap * 1000
             if self._busy_live:
                 self._last_live_activity = time.monotonic()
             self._busy_live = False
             self._busy = False
+            self._holder = None
             self._condition.notify_all()
+        if holder is not None:
+            self.stats.record(holder["camera"], holder["kind"], holder["waited"],
+                              (now - holder["started"]) * 1000, holder["blocked"])
+
+    def top_blocker(self):
+        """What held the engine longest while this thread's current call waited ('none' if nothing)."""
+        holder = getattr(self._local, "holder", None)
+        if not holder or not holder["blocked"]:
+            return "none"
+        label = max(holder["blocked"].items(), key=lambda item: item[1])[0]
+        return label.split("@", 1)[0]
+
+    @contextmanager
+    def _work_as(self, kind, deadline=None):
+        previous = getattr(self._local, "kind", None), getattr(self._local, "deadline", None)
+        self._local.kind, self._local.deadline = kind, deadline
+        try:
+            yield
+        finally:
+            self._local.kind, self._local.deadline = previous
+
+    def wakeup_work(self, *, shadow=False):
+        """6.12.1: FaceID's own wake-up checks, after recognition; shadow measurements last."""
+        if shadow:
+            return self._work_as(SHADOW, time.monotonic() + SHADOW_MAX_WAIT)
+        return self._work_as(WAKEUP)
+
+    @contextmanager
+    def operation(self, name):
+        """Name this thread's model calls in the statistics (e.g. 'anchor')."""
+        previous = getattr(self._local, "operation", None)
+        self._local.operation = name
+        try:
+            yield
+        finally:
+            self._local.operation = previous
+
+    def report(self):
+        return {"wakeup_max_wait_ms": round(self._wakeup_max_wait * 1000),
+                "shadow_max_wait_ms": round(SHADOW_MAX_WAIT * 1000),
+                "cameras": self.stats.report()}
 
     @contextmanager
     def live_work(self):
@@ -106,7 +310,7 @@ class InferenceLock:
 class FaceEngine:
     supports_embedding_timing = True
     def __init__(self, det_size: int = 640, providers=None, backend: str = "auto",
-                 cpu_threads: int | None = None, cpu_allow_spinning: bool | None = None, native_cache_dir=None):
+                 cpu_threads: int | None = None, cpu_allow_spinning: bool | None = None, native_cache_dir=None, gpu_precision: str = "f16"):
         from insightface.app import FaceAnalysis
         import onnxruntime as ort
 
@@ -125,6 +329,10 @@ class FaceEngine:
         providers = providers or self.providers_for_backend("cpu" if native_devices else backend, available)
         self.backend_generation = 0
         self.native_device = None
+        self.native_precision = None
+        if gpu_precision not in ("f16", "f32"):
+            raise ValueError("gpu_precision must be f16 or f32")
+        self.gpu_precision = gpu_precision
         self.backend = backend
         self.providers = providers
         self.available_providers = available
@@ -145,6 +353,7 @@ class FaceEngine:
                 options.add_session_config_entry("session.intra_op.allow_spinning", "1" if cpu_allow_spinning else "0")
                 options.add_session_config_entry("session.inter_op.allow_spinning", "1" if cpu_allow_spinning else "0")
                 session_kwargs["sess_options"] = options
+            self._onnx_reload = (list(selected), dict(session_kwargs))
             analysis = FaceAnalysis(name="buffalo_l", providers=selected,
                                     allowed_modules=["detection", "recognition"], addons=[], **session_kwargs)
             analysis.prepare(ctx_id=0, det_size=(det_size, det_size))
@@ -192,6 +401,7 @@ class FaceEngine:
         }
         # onnxruntime-Sessions sind nicht garantiert threadsafe bei parallelem run()
         self._lock = InferenceLock()
+        self._liveness_lock = threading.Lock()
         self._metrics_lock = threading.Lock()
         self._inference_ms = deque(maxlen=256)
         self._inference_calls = 0
@@ -216,25 +426,29 @@ class FaceEngine:
                 self._native_detector_static_shapes = detector.static_shape_sessions
             self._native_cache_dir = native_cache_dir or "/data/model-cache/openvino"
             self._select_native(native_devices)
+            if self.native_device is not None:
+                self._release_onnx_copies()
         if self.native_device is None:
             self._prepare_embedding()
         self.startup_seconds = time.perf_counter() - started
         log.info("Recognition backend requested=%s active=%s providers=%s fallback=%s startup=%.2fs",
                  backend, self.active_backend, self.providers, self.fallback_reason, self.startup_seconds)
 
-    def _select_native(self, devices):
+    def _select_native(self, devices, *, precision=None):
         from .native_openvino import PROVIDER, prepare_sessions
 
         for device in devices:
             try:
                 sessions, setup_ms, warm_ms = prepare_sessions(
                     self.app.models, device, self.det_size, self._native_cache_dir,
-                    cpu_threads=self.cpu_threads)
+                    cpu_threads=self.cpu_threads, precision=precision or self.gpu_precision)
             except Exception as error:
                 self.fallback_reason = f"openvino_{device.split('.')[0].lower()}_setup_failed"
                 log.warning("Native OpenVINO %s startup failed (%s)", device, type(error).__name__)
                 continue
             self.native_device = sessions["detection"].device
+            self._native_requested = device
+            self.native_precision = getattr(sessions["detection"], "precision", "f32")
             self.providers = [PROVIDER]
             if hasattr(self, "_native_detector_static_shapes"):
                 # SCRFD would otherwise derive an ORT session for the input
@@ -245,33 +459,101 @@ class FaceEngine:
                 self.models[task]["providers"] = [PROVIDER]
                 session.on_failure = self._native_failed
             self.embedding_warmup = {"state": "ready", "elapsed_ms": warm_ms}
-            log.info("Native OpenVINO selected device=%s setup_ms=%s warmup_ms=%s",
-                     self.native_device, setup_ms, warm_ms)
+            log.info("Native OpenVINO selected device=%s precision=%s setup_ms=%s warmup_ms=%s",
+                     self.native_device, self.native_precision, setup_ms, warm_ms)
             return
         log.warning("Using ONNX Runtime CPU after native OpenVINO setup failed")
+
+    def _release_onnx_copies(self):
+        # 6.12.0: OpenVINO runs and passed its warm-up. The ONNX Runtime copies
+        # (316 MB on an N100 in GPU mode) are loaded again only if OpenVINO fails.
+        self._native_originals = None
+        gc.collect()
+
+    def _restore_onnx_copies(self):
+        if self._native_originals is None:
+            import onnxruntime as ort
+            providers, kwargs = self._onnx_reload
+            self._native_originals = {
+                task: ort.InferenceSession(str(model.model_file), providers=providers, **kwargs)
+                for task, model in self.app.models.items()}
+        for task, session in self._native_originals.items():
+            self.app.models[task].session = session
+            self.models[task]["providers"] = session.get_providers()
+
+    @contextmanager
+    def liveness_work(self, detector=None):
+        """6.12.1: where a liveness call runs.
+
+        Beside the shared model queue only while the face models run on a GPU and the
+        liveness session itself runs on the CPU (checked from its providers); liveness calls
+        then still run one at a time. Otherwise it shares the queue, as before. Decided per
+        call, so a fallback to the CPU puts liveness back in the queue."""
+        try:
+            providers = detector.providers() if hasattr(detector, "providers") else None
+        except Exception:
+            providers = None
+        parallel = str(self.native_device or "").startswith("GPU") and providers == ["CPUExecutionProvider"]
+        # Every PAD call takes the same mutex, including calls straddling a backend
+        # change. When needed, take the scheduler first to keep one lock order.
+        with nullcontext() if parallel else self._lock("liveness"):
+            with self._liveness_lock:
+                yield
+
+    def wakeup_work(self, *, shadow=False):
+        """6.12.1: FaceID's own wake-up checks (after recognition) and shadow measurements (last)."""
+        return self._lock.wakeup_work(shadow=shadow)
+
+    def operation(self, name):
+        """Name this thread's model calls in the scheduler statistics (e.g. 'anchor')."""
+        return self._lock.operation(name)
 
     def _native_failed(self):
         # Called under the inference scheduler. Never retry the failed call.
         failed_device = self.native_device
         if failed_device is None:
             return
+        requested_device = getattr(self, "_native_requested", None) or failed_device
+        failed_precision = getattr(self, "native_precision", None)
+        for model in self.app.models.values():
+            model.session.on_failure = None
         self.backend_generation += 1
         self.native_device = None
+        self.native_precision = None
         self.providers = ["CPUExecutionProvider"]
-        if hasattr(self, "_native_detector_static_shapes"):
-            self.app.models["detection"].static_shape_sessions = self._native_detector_static_shapes
-        for task, session in self._native_originals.items():
-            self.app.models[task].session.on_failure = None
-            self.app.models[task].session = session
-            self.models[task]["providers"] = session.get_providers()
-        log.error("OpenVINO device=%s failed; invalidated recognition evidence", failed_device)
-        self.embedding_warmup = {"state": "not_run_after_fallback", "elapsed_ms": None}
-        if failed_device.startswith("GPU") and self._native_cpu_devices:
-            self._select_native(self._native_cpu_devices)
-        self.fallback_reason = f"openvino_{failed_device.split('.')[0].lower()}_runtime_failed"
+        log.error("OpenVINO device=%s precision=%s failed; invalidated recognition evidence",
+                  failed_device, failed_precision)
+        if failed_device:
+            self.fallback_reason = f"openvino_{failed_device.split('.')[0].lower()}_runtime_failed"
+        if failed_device and failed_device.startswith("GPU"):
+            if failed_precision == "f16":
+                # 6.12.0: the GPU in f32 (the 6.11.0 setting) before the CPU. 7.1.1: the same GPU.
+                self._select_native((requested_device,), precision="f32")
+            if self.native_device is None and self._native_cpu_devices:
+                self._select_native(self._native_cpu_devices)
+        if self.native_device is None:
+            if hasattr(self, "_native_detector_static_shapes"):
+                self.app.models["detection"].static_shape_sessions = self._native_detector_static_shapes
+            try:
+                self._restore_onnx_copies()
+            except Exception:
+                # Reload can fail transiently (for example during memory pressure).
+                # Keep the original failing adapter retryable; never replay this call.
+                self.native_device = failed_device
+                self.native_precision = failed_precision
+                self.providers = ["OpenVINONative"]
+                if hasattr(self, "_native_detector_static_shapes"):
+                    self.app.models["detection"].static_shape_sessions = False
+                for model in self.app.models.values():
+                    model.session.on_failure = self._native_failed
+                self.fallback_reason = "onnx_runtime_reload_failed"
+                self.backend_generation += 1
+                raise
+        else:
+            self._release_onnx_copies()
         self.backend_generation += 1
-        log.info("Recognition fallback device=%s generation=%s",
-                 self.native_device or "ONNX Runtime CPU", self.backend_generation)
+        log.info("Recognition fallback device=%s precision=%s generation=%s",
+                 self.native_device or "ONNX Runtime CPU", self.native_precision, self.backend_generation)
 
     def _prepare_embedding(self):
         """One CPU inference before event processing; never creates face evidence."""
@@ -288,7 +570,7 @@ class FaceEngine:
         started = time.perf_counter()
         state = "ready"
         try:
-            with self._lock:
+            with self._lock("warmup"):
                 # Same installed model/preprocessing. This local synthetic array
                 # is not attached to any event, gallery, identity or liveness state.
                 output = np.asarray(model.get_feat(np.zeros((size[1], size[0], 3), dtype=np.uint8)))
@@ -351,6 +633,7 @@ class FaceEngine:
                          "openvino_devices": list(self.openvino_devices), "fallback_reason": self.fallback_reason,
                          "requested_backend": self.backend, "active_backend": self.active_backend},
             "native_device": self.native_device,
+            "native_precision": self.native_precision,
             "backend_generation": self.backend_generation,
             "cpu_tuning": {"threads": self.cpu_threads, "allow_spinning": self.cpu_allow_spinning,
                            "applied": self.cpu_tuning_applied},
@@ -365,6 +648,7 @@ class FaceEngine:
             "inference": inference,
             "embedding": self._embedding_health(),
             "stream_detection": self._detection_health(),
+            "scheduler": self._lock.report(),
         }
 
     def _detection_health(self):
@@ -415,7 +699,7 @@ class FaceEngine:
         accepting/submitting results. Rejection never masquerades as no face.
         """
         queued = time.perf_counter()
-        with self._lock:
+        with self._lock("detect"):
             scheduled = time.perf_counter()
             record = reader.frame_record()
             with self._metrics_lock:
@@ -484,7 +768,7 @@ class FaceEngine:
         if getattr(face, "embedding", None) is not None:
             return face
         queued = time.perf_counter()
-        with self._lock:
+        with self._lock("embed"):
             started = time.perf_counter()
             wait = started - queued
             if timings is not None:
@@ -511,7 +795,7 @@ class FaceEngine:
         return face
 
     def faces(self, bgr: np.ndarray, *, recognize: bool = True):
-        with self._lock:
+        with self._lock("faces"):
             # Measure inference only; waiting for another caller is excluded.
             started = time.perf_counter()
             failed = False

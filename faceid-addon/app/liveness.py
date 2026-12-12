@@ -65,6 +65,12 @@ class LivenessDetector:
             )
             return self._session
 
+    def providers(self):
+        """6.12.1: the providers the loaded liveness session actually runs on (None before it loads)."""
+        with self._lock:
+            session = self._session
+        return list(session.get_providers()) if session is not None else None
+
     def prepare(self):
         """Load once before MQTT starts; errors still fail closed in analyze()."""
         if not self.enabled:

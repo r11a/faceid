@@ -1,3 +1,5 @@
+7.4.0: selective Claude 7.3.1 integration. See repository docs/CLAUDE-7.3.1-REVIEW.md. f16 is the requested default on capable GPUs; fallback/override f32. Existing security and product features retained. No live-site changes.
+
 # 6.9.4 Claude test build (on top of 6.9.3) - per-section Settings save reverted
 
 User request: remove the 6.9.3 "שמירת הסעיף" buttons and bring back the previous Settings page.

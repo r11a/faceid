@@ -38,6 +38,7 @@ export function Access1Page() {
     method:'POST',headers:{'Content-Type':'application/json','X-Access1-Pairing':'1'},
     body:JSON.stringify(body)});
   const reasons={
+    database_busy: tr("Database busy; no entry request was sent", "מסד הנתונים עמוס; לא נשלחה בקשת כניסה"),
     evidence_not_live:tr('Recognition used a snapshot or recorded clip; no live access request sent.','הזיהוי השתמש בתמונה או בקליפ מוקלט; לא נשלחה בקשת גישה חיה.'),
     event_already_ended:tr('The Frigate event ended before submission.','אירוע Frigate הסתיים לפני השליחה.'),
     evidence_expired_or_missing:tr('Frame timestamp is missing, in the future, or at least 10 seconds old.','זמן התמונה חסר, בעתיד, או ישן ב־10 שניות לפחות.'),

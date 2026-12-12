@@ -819,3 +819,7 @@ def register(app, processor, engine, data_dir: Path):
         return FileResponse(path, media_type="application/x-ndjson", filename=path.name)
 
     return monitor, native
+
+def current_camera():
+    """6.12.1: the camera tag of the running work (None outside a tagged worker)."""
+    return _CAMERA.get()

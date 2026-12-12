@@ -174,7 +174,7 @@ def addon_config():
 def test_short_options_page_preserves_defaults_except_connection_and_automatic_cpu_tuning():
     old = json.loads((ROOT / "tests/fixtures/addon-options-6.9.2.json").read_text())
     config = addon_config()
-    assert set(config["schema"]) == set(old)
+    assert set(config["schema"]) == set(old) | {"openvino_gpu_precision"}
     assert len(config["options"]) == 10
     assert all(key in old for key in config["options"])
     previous, current = run_sh_config(old), run_sh_config(config["options"])
@@ -210,3 +210,9 @@ def test_optional_options_are_grouped_and_named():
     order = list(config["schema"])
     assert order.index("frigate_url") < order.index("mqtt_password") < order.index("backend")
     assert names["frigate_url"]["name"].startswith("Connection · ")
+
+
+def test_optional_gpu_precision_is_explicit_and_preserves_existing_default():
+    assert run_sh_config({})["openvino_gpu_precision"] is None
+    assert run_sh_config({"openvino_gpu_precision": "f16"})["openvino_gpu_precision"] == "f16"
+    assert addon_config()["schema"]["openvino_gpu_precision"] == "list(f32|f16)?"

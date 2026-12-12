@@ -99,6 +99,7 @@ def main():
         backend=str(cfg["faceid"].get("backend", "auto")),
         cpu_threads=cfg["faceid"].get("cpu_threads"),
         cpu_allow_spinning=cfg["faceid"].get("cpu_allow_spinning"),
+        gpu_precision=cfg["faceid"].get("openvino_gpu_precision") or "f16",
         native_cache_dir=Path.home() / "openvino-cache",
     )
     gallery = Gallery(data_dir,

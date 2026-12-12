@@ -79,6 +79,7 @@ faceid:
   timing_diagnostics: $(cfg_json '.timing_diagnostics // false')
   cpu_threads: $(cfg_json '.cpu_threads')
   cpu_allow_spinning: $(cfg_json '.cpu_allow_spinning')
+  openvino_gpu_precision: $(cfg_json '.openvino_gpu_precision')
   stream_warm_seconds: $(cfg_json '.stream_warm_seconds // 0')
   stream_decode_threads: $(cfg_json '.stream_decode_threads // 2')
   stream_gpu_decode: $(cfg_json 'if .stream_gpu_decode == null then true else .stream_gpu_decode end')
