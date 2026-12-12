@@ -1,3 +1,32 @@
+FaceID 7.4.0 — reviewed Claude 7.3.1 performance integration
+
+LOCAL VALIDATION
+Full backend suite: 1,125 passed, zero skipped, 112.83 seconds (Python 3.14.3).
+After the user requested f16 as default: focused engine/startup/configuration
+suite 78 passed, one optional real-model test skipped in that focused invocation;
+the real-model test was enabled in the full suite above. Final CI rechecks the
+complete committed build with the f16 default.
+Frontend: 207 passed across 21 files; production Vite build passed.
+Byte-for-byte mirrors: 79 app files and 35 static files; version 7.4.0,
+imports, syntax, inline JavaScript, requirements and CHANGELOG checked.
+Real pinned PAD model contract and synthetic inference passed locally.
+
+NEW REGRESSION COVERAGE
+20 tests cover scheduler ordering, bounded wake-up yielding, shadow expiry,
+expired free-engine work, native precision selection, nonfinite outputs,
+release/reload of ORT sessions, same-GPU f32 retry, failed reload recovery,
+GPU-to-CPU PAD serialization and Access1 database lock expiry with no POST.
+Deadline/PAD-transition/reload defects were reproduced before fixes.
+Existing cached-frame admission, security and product tests remain in the suite.
+Independent code review found no remaining blockers after fixes.
+
+LIMITS
+No NUC deployment, live camera walk test, GPU f16 accuracy benchmark or door
+operation was performed. N100 performance results in the supplied package are
+external evidence, not a new local measurement or a promise of NUC speedup.
+CPU-only model comparisons cannot prove Intel GPU f16 numerical parity.
+See docs/CLAUDE-7.3.1-REVIEW.md for adopted and deliberately excluded scope.
+
 FaceID 6.9.4 Claude test build verification (offline, Windows, Python 3.10, pinned requirements, OpenVINO 2025.4.1)
 
 - Backend suite: 847 passed, 2 skipped (optional cached-model tests); unchanged from 6.9.3 (no backend change).

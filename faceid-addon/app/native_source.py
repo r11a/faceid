@@ -178,7 +178,9 @@ class Watcher:
 
         queued = time.perf_counter()
         live_work = getattr(engine, 'live_work', None)
-        with resource_camera_tag(self.camera), live_work() if live_work else nullcontext():
+        wakeup_work = getattr(engine, "wakeup_work", None)
+        scheduled = wakeup_work(shadow=self.shadow) if wakeup_work else live_work() if live_work else nullcontext()
+        with resource_camera_tag(self.camera), scheduled:
             detect_record = getattr(engine, 'detect_frame_record', None)
             if detect_record is not None:
                 record, faces = detect_record(self.reader, admit=admit)
@@ -242,7 +244,13 @@ class Watcher:
                 # Only a readiness check; the scheduler selects the frame after waiting.
                 record, faces, backend_generation = None, (), None
                 if key is not None and key != self.last_frame:
-                    record, faces, backend_generation = self._detect(engine)
+                    try:
+                        record, faces, backend_generation = self._detect(engine)
+                    except TimeoutError:
+                        if not self.shadow:
+                            raise
+                        self.stop_event.wait(max(0.0, 1.0 / self.rate() - (clock() - began)))
+                        continue
                 with self.dispatch_lock:
                     if not self.stop_event.is_set():
                         self._dispatch_detection(record, faces, backend_generation, engine, clock())

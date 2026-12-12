@@ -1,3 +1,15 @@
+## 7.4.0 — Reviewed performance integration
+
+- Selectively integrate Claude 7.3.1 performance work onto 7.0.2; preserve existing bots, roles, archival recognition, event rearming, native admission checks, and per-frame detection reuse.
+- Schedule recognition before native wake-up work, with bounded wake-up yielding, FIFO ordering within classes, and expiring low-priority shadow work. Expose bounded per-camera scheduler timing in engine health.
+- Release redundant ONNX Runtime model sessions after native OpenVINO warmup; reload the same CPU-tuned sessions only on fallback. Invalidate old evidence/callbacks and keep failed reloads retryable.
+- Default GPU precision is f16 on FP16-capable hardware, as requested. GPUs without FP16 stay in f32; runtime failure retries the same GPU in f32 before CPU fallback. Set `openvino_gpu_precision: f32` to override. Site accuracy/latency still require validation.
+- Reject non-finite OpenVINO outputs during normal inference, not only warmup.
+- Allow CPU liveness beside native GPU inference while retaining one PAD mutex across GPU/CPU transitions. Existing liveness thresholds, frame counts and Access1 proof requirements remain unchanged.
+- Bound Access1 SQLite write-lock waiting by evidence validity and report `database_busy` without sending a request. Keep existing final evidence revalidation and database durability.
+- Correct scheduler deadline admission and cross-backend PAD concurrency issues found during integration review.
+- This is a testing release. Package multiperson/absence claims, optional Frigate/MQTT startup, visit grouping and alternate UI/setup are not imported. See `docs/CLAUDE-7.3.1-REVIEW.md` for rationale and scope.
+
 ## 7.0.2 — 2026-12-10 (testing)
 
 - Preserve native Frigate detect-frame pixels in live snapshot requests instead of inheriting the configured display-image height. No upscaling and no camera source changes.

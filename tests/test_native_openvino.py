@@ -126,7 +126,8 @@ class AutoBackendTests(unittest.TestCase):
         self.assertEqual([c.args[1] for c in compiler.call_args_list], ["GPU.0", "CPU"])
         self.assertEqual(engine.active_backend, "openvino_cpu")
         self.assertEqual(engine.health()["hardware"]["fallback_reason"], "openvino_gpu_setup_failed")
-        engine.app.models["detection"].session.on_failure()
+        with patch("onnxruntime.InferenceSession", side_effect=lambda *a, **kw: SimpleNamespace(get_providers=lambda: kw["providers"])):
+            engine.app.models["detection"].session.on_failure()
         self.assertEqual(engine.active_backend, "cpu")
         self.assertEqual(engine.health()["hardware"]["fallback_reason"], "openvino_cpu_runtime_failed")
         self.assertGreater(engine.backend_generation, 0)

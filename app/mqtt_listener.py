@@ -1400,7 +1400,8 @@ class EventProcessor:
         previous_slug = getattr(st.get('final_decision'), 'slug', '')
         guest_proof_pending = stream and str(previous_slug).startswith('guest:')
         if liveness_service is not None and (liveness_mode != "off" or stream_access or guest_proof_pending):
-            scheduled = self.engine.model_work() if hasattr(self.engine, "model_work") else nullcontext()
+            scheduled = (self.engine.liveness_work(liveness_service) if hasattr(self.engine, "liveness_work")
+                         else self.engine.model_work() if hasattr(self.engine, "model_work") else nullcontext())
             with timing_stage(self, eid, "liveness_with_queue"):
                 with scheduled:
                     with timing_stage(self, eid, "liveness_inference"):
