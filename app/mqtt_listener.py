@@ -629,6 +629,9 @@ class EventProcessor:
         with self._timing_lock:
             self._timings.setdefault(stage, deque(maxlen=128)).append(max(0.0, seconds) * 1000)
 
+    _native_stages = ("native_live_to_recognition", "native_detection_to_recognition",
+                      "native_quality_to_recognition")
+
     def _record_recognition_timing(self, eid, st, source, live_capture):
         # Stream sessions reuse this clock field at session creation, including
         # native wake-ups where there is no MQTT message.
@@ -639,31 +642,48 @@ class EventProcessor:
         if st.get("native_event"):
             if not live_capture or source != STREAM_SOURCE or not math.isfinite(elapsed) or elapsed < 0:
                 return
-            stage = "native_live_to_recognition"
+            detection = quality = None
+            if st.get("direct_local") and st.get("local_only"):
+                lead = st.get("detection_lead", 0.0)
+                offset = st.get("quality_frame_offset")
+                if math.isfinite(lead) and lead >= 0:
+                    detection = elapsed + lead
+                if offset is not None and 0 <= offset <= elapsed:
+                    quality = elapsed - offset
+            # Keep the three clocks aligned over the same 128 confirmations.
+            row = (elapsed, detection, quality)
+            timings = zip(self._native_stages, row)
             camera = st["camera"]
             with self._timing_lock:
-                self._native_live_timings.setdefault(camera, deque(maxlen=128)).append(elapsed * 1000)
+                self._native_live_timings.setdefault(camera, deque(maxlen=128)).append(row)
                 self._native_live_timings.move_to_end(camera)
                 if len(self._native_live_timings) > MAX_NATIVE_CAMERAS:
                     self._native_live_timings.popitem(last=False)
         else:
             stage = "mqtt_to_recognition"
             self.record_timing(stage, elapsed)
-        capture_emit(self, eid, st['camera'], stage, source=source, duration_ms=elapsed * 1000)
-        if getattr(self, "timing_diagnostics", False) is True:
-            log.info("timing event=%s stage=%s elapsed_ms=%.1f", eid, stage, elapsed * 1000)
+            timings = [(stage, elapsed)]
+        for stage, duration in timings:
+            if duration is None:
+                continue
+            capture_emit(self, eid, st['camera'], stage, source=source, duration_ms=duration * 1000)
+            if getattr(self, "timing_diagnostics", False) is True:
+                log.info("timing event=%s stage=%s elapsed_ms=%.1f", eid, stage, duration * 1000)
 
     def performance(self):
         def summarize(samples):
             return {name: {"samples": len(values), "p50_ms": round(median(values), 2),
                            "p95_ms": round(values[math.ceil(len(values)*.95)-1], 2)}
-                    for name, values in samples.items()}
+                    for name, values in samples.items() if values}
 
         with self._timing_lock:
             samples = {name: sorted(values) for name, values in self._timings.items() if values}
-            native = {camera: sorted(values) for camera, values in self._native_live_timings.items()}
+            native = {camera: list(values) for camera, values in self._native_live_timings.items()}
         report = summarize(samples)
-        report["native_live_to_recognition"] = summarize(native)
+        for index, stage in enumerate(self._native_stages):
+            report[stage] = summarize({
+                camera: sorted(row[index] * 1000 for row in rows if row[index] is not None)
+                for camera, rows in native.items()})
         return {**report, "live_queue": self.queue.qsize(), "clip_queue": self.clip_queue.qsize(),
                 "camera_sampling": self.continuous.report()}
 

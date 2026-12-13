@@ -29,6 +29,16 @@ describe("actual health contract", () => {
     const html = renderToStaticMarkup(<HealthPage />);
     for (const value of ["Axis", "725 ms", "1290 ms", "FP16"]) expect(html).toContain(value);
   });
+  it("distinguishes local approach time and partial or missing quality coverage", () => {
+    const row = { samples: 5, p50_ms: 1800, p95_ms: 2110 };
+    const cameras = { Axis: row, Face: row };
+    resources({health:{performance:{native_live_to_recognition:cameras,
+      native_detection_to_recognition:cameras, native_quality_to_recognition:{
+        Axis: { samples: 4, p50_ms: 441, p95_ms: 527 }
+      }}}, "system-report":{}});
+    const html = renderToStaticMarkup(<HealthPage />);
+    for (const value of ["Axis · מגילוי ראשון", "1800 ms", "441 ms", "527 ms", "4 מתוך 5", "0 מתוך 5", "—"]) expect(html).toContain(value);
+  });
   it("shows local GPU wait separately from model compute", () => {
     resources({health:{performance:{native_model_wait:{samples:6,p50_ms:17,p95_ms:51},
       native_model_compute:{samples:6,p50_ms:144,p95_ms:207}}}, "system-report":{}});

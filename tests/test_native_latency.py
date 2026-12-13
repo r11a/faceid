@@ -1,5 +1,12 @@
 """Native latency begins at local session creation and ends at confirmation."""
+import time
 import unittest
+from dataclasses import replace
+from unittest.mock import Mock
+
+from app.native_source import CONFIRM_FPS
+from app.quality import FaceQuality
+from app.subject_association import local_frame_grade
 
 from app.mqtt_listener import STREAM_SOURCE
 import test_6100 as native
@@ -9,6 +16,94 @@ class NativeLatencyTests(unittest.TestCase):
     _base = native.NativePipelineTest
     setUp, face, frame = _base.setUp, _base.face, _base.frame
     use_native, native_sighting = _base.use_native, _base.native_sighting
+
+    _local_watcher, _deliver_local = _base._local_watcher, _base._deliver_local
+    good = FaceQuality(.81, 80, .92, .7, .8, .6, .8, True, .02)
+
+    def test_quality_grade_uses_geometry_and_image_only(self):
+        self.assertEqual(local_frame_grade(replace(self.good, face_px=64)), 'ready')
+        self.assertEqual(local_frame_grade(replace(self.good, face_px=63)), 'distant')
+        for bad in (dict(score=.59), dict(sharpness=.1), dict(frontal=.3), dict(pitch=.4), dict(usable=False)):
+            self.assertEqual(local_frame_grade(replace(self.good, **bad)), 'weak')
+        for missing in (None, float('nan')):
+            self.assertIsNone(local_frame_grade(replace(self.good, pitch=missing)))
+
+    def test_local_clocks_keep_same_window_and_never_make_up_a_quality_time(self):
+        state = dict(native_event=True, camera='front', local_only=True, direct_local=True,
+                     mqtt_received_monotonic=2, confirmed_monotonic=4, detection_lead=1.5)
+        for offset in (1.2, None, -1, 2.1, float('nan')):
+            self.p._record_recognition_timing('visit', dict(state, quality_frame_offset=offset), STREAM_SOURCE, True)
+        report = self.p.performance()
+        self.assertEqual(report['native_detection_to_recognition']['front'],
+                         dict(samples=5, p50_ms=3500, p95_ms=3500))
+        self.assertEqual(report['native_quality_to_recognition']['front'],
+                         dict(samples=1, p50_ms=800, p95_ms=800))
+        for _ in range(124):
+            self.p._record_recognition_timing('visit', state, STREAM_SOURCE, True)
+        self.assertEqual(self.p.performance()['native_quality_to_recognition'], {})
+
+    def test_approach_clock_does_not_supply_identity_evidence(self):
+        w = self._local_watcher()
+        w.min_face_px = 40
+        now = time.monotonic() - .4
+        w.frame([self.face(1, bbox=[12, 10, 44, 75])], (100, 640, 3), now, time.time()-.4, arrived=now)
+        self.assertFalse(w.people)
+        self._deliver_local(w, 2, 12)
+        self.assertFalse(self.p.performance()['native_live_to_recognition'])
+        self._deliver_local(w, 3, 12)
+        report = self.p.performance()
+        self.assertGreaterEqual(report['native_detection_to_recognition']['front']['p50_ms']
+                                - report['native_live_to_recognition']['front']['p50_ms'], 399)
+        self.assertEqual(report['native_quality_to_recognition'], {})
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_ambiguous_approach_discards_clock(self):
+        w = self._local_watcher()
+        now = time.monotonic() - .4
+        small = self.face(1, bbox=[12, 10, 34, 75])
+        w.frame([small], (100, 640, 3), now, time.time()-.4)
+        self.assertIsNotNone(w._approach)
+        w.frame([small, self.face(2, bbox=[92, 10, 114, 75])], (100, 640, 3), now+.2, time.time()-.2)
+        self.assertIsNone(w._approach)
+
+    def test_fast_growth_keeps_acquisition_at_burst_rate(self):
+        w = self._local_watcher()
+        self.engine.native_device = 'GPU.0'
+        self.reader.gpu_decoding = True
+        self.gallery.match_candidates.return_value = []
+        for i, size in enumerate((39, 52), 1):
+            self.m._quality = lambda *args: replace(self.good, face_px=size)
+            self._deliver_local(w, i, 12)
+            self.assertEqual(w.rate(), CONFIRM_FPS)
+        self.assertFalse(self.p.performance()['native_live_to_recognition'])
+
+    def test_late_quality_renews_gpu_burst_without_single_sample_confirmation(self):
+        w = self._local_watcher()
+        self.engine.native_device = 'GPU.0'
+        self.engine.prefer_local_embedding = Mock()
+        self.reader.gpu_decoding = True
+        self.m._quality = lambda *args: replace(self.good, face_px=45)
+        self.gallery.match_candidates.return_value = [('alice', 'Alice', .32), ('other', 'Other', .1)]
+        self._deliver_local(w, 1, 12)
+        self.assertEqual(w.rate(), CONFIRM_FPS)
+        self._deliver_local(w, 2, 12)
+        self.assertEqual(w.rate(), w.fps)
+        self.engine.prefer_local_embedding.assert_not_called()
+        self._deliver_local(w, 3, 12)
+        self.m._quality = lambda *args: self.good
+        self._deliver_local(w, 4, 12)
+        self.assertEqual(w.rate(), CONFIRM_FPS)
+        self.assertFalse(self.p.performance()['native_live_to_recognition'])
+        self.gallery.match_candidates.return_value = [('alice', 'Alice', .92), ('other', 'Other', .1)]
+        self._deliver_local(w, 5, 12)
+        self.assertFalse(self.p.performance()['native_live_to_recognition'])
+        self._deliver_local(w, 6, 12)
+        self.engine.prefer_local_embedding.assert_called_once()
+        report = self.p.performance()
+        self.assertEqual(report['native_quality_to_recognition']['front']['samples'], 1)
+        self.assertLess(report['native_quality_to_recognition']['front']['p50_ms'],
+                        report['native_detection_to_recognition']['front']['p50_ms'])
+        self.assertTrue(self.integration._queue.empty())
 
     def test_confirmation_without_mqtt_preserves_access_submission(self):
         self.use_native()

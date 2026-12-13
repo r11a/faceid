@@ -156,6 +156,18 @@ class SchedulerTest(unittest.TestCase):
         lock._queue[1]['deferred'] = True
         self.assertEqual(lock._next(10.7), 1)
 
+    def test_first_quality_preference_stays_in_local_turn(self):
+        lock = InferenceLock()
+        lock.prefer_local_embedding()
+        self.assertFalse(getattr(lock._local, 'pending', False))
+        with lock.local_gpu_work():
+            lock.prefer_local_embedding()
+            self.assertTrue(lock._local.pending)
+            with lock('embed'):
+                pass
+        with lock.local_gpu_work():
+            self.assertFalse(lock._local.pending)
+
     def test_routine_scan_cannot_reserve_embed_over_pending_vote(self):
         lock = InferenceLock()
         with lock.local_gpu_work():
