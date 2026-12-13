@@ -426,7 +426,8 @@ class NativeSource:
 
     def __init__(self, observations, processor, *, pool=None, clock=time.monotonic, wall=time.time):
         self.observations, self.processor = observations, processor
-        self.pool = pool if pool is not None else live_frames.LiveFramePool(max_readers=4, capture_factory=native_capture)
+        self.pool = pool if pool is not None else live_frames.LiveFramePool(
+            max_readers=4, capture_factory=native_capture, max_observations=MAX_CAMERAS)
         self.clock, self.wall = clock, wall
         self.lock = threading.RLock()
         self.sync_lock = threading.Lock()

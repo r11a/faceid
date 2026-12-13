@@ -357,3 +357,20 @@ def test_idle_wait_respects_explicit_ceiling_and_stops_on_motion():
     w.stop_event.wait.reset_mock()
     w._wait_next(2, lambda:2.1)
     assert w.stop_event.wait.call_args.args[0] == pytest.approx(.9)
+
+
+def test_native_pool_admits_three_simultaneous_observations(monkeypatch):
+    from app.live_frames import LiveFramePool
+
+    monkeypatch.setattr(LiveFrameReader, "start", lambda self: None)
+    for pool, limit in [(NativeSource(Mock(), Mock()).pool, 3), (LiveFramePool(), 2)]:
+        cameras = ("axis", "bell", "lobby", "yard")
+        try:
+            readers = [pool.acquire_observation(name, URL + name) for name in cameras[:limit]]
+            assert all(isinstance(reader, LiveFrameReader) for reader in readers)
+            assert pool.acquire_observation(cameras[limit], URL + cameras[limit]) is None
+            assert pool.readers == dict(zip(cameras[:limit], readers))
+            pool.release_observation("axis")
+            assert pool.acquire_observation(cameras[limit], URL + cameras[limit]) is not None
+        finally:
+            pool.close()
