@@ -272,10 +272,19 @@ class StreamObservations:
                          event_source=sight['source']);return
         # Pair clocks before history I/O so its duration consumes the lease.
         wall_started=time.time();start=time.monotonic()
+        arrival = sight.get('local_arrival')
+        direct_local = (profile.get('liveness_mode') == 'local_only' and sight['source'] == event_sources.NATIVE
+                        and type(arrival) in (int, float) and 0 <= start - arrival <= 1)
+        # Only the exact native trigger frame may start an isolated trial.
+        # Include its detector time in latency, never backdate an access session.
+        trigger_age = start - arrival if direct_local else 0.0
+        if direct_local:
+            start = arrival
+            wall_started -= trigger_age
         st=self.processor._new_event_state(eid,camera,start_time=sight['start_time'],record=False,
             local_only=profile.get("liveness_mode") == "local_only",
             stream_observation=True, clip_analyzed=not archive_end, event_source=sight['source'],
-            mqtt_received_monotonic=time.perf_counter())
+            mqtt_received_monotonic=time.perf_counter()-trigger_age)
         if archive_end:
             st['end_time']=sight.get('end_time') or time.time()
             st['ended']=True
@@ -297,7 +306,7 @@ class StreamObservations:
             if sight['source']==event_sources.NATIVE:st['native_event']=True   # no Frigate event behind it
             st['stream_required']=max(3,self.processor.min_confirmations,
                                       getattr(getattr(self.processor,'liveness',None),'required_frames',3))
-            session={'eid':eid,'camera':camera,'source':sight['source'],'profile':profile,'revision':revision,'started':start,
+            session={'eid':eid,'camera':camera,'direct_local':direct_local,'source':sight['source'],'profile':profile,'revision':revision,'started':start,
                      'wall_started':wall_started,'deadline':start+30,'state':'observing','reason':'trigger_received',
                      'timeline':deque(maxlen=128),'st':st,'reader':None,'generation':None,'sequence':None,
                      'anchor':None,'anchor_attempts':0,'track':None,'hashes':set(),'token':uuid4().hex}
@@ -402,7 +411,7 @@ class StreamObservations:
             active_tokens={s['token'] for s in self.sessions.values()}
             self.anchor_pending={key:f for key,f in self.anchor_pending.items()
                                  if key in active_tokens or not f.done()}
-            for camera in sorted({s['camera'] for s in self.sessions.values()},
+            for camera in sorted({s['camera'] for s in self.sessions.values() if not s.get('direct_local')},
                                  key=lambda c:self.next_start.get(c,0)):
                 if camera in self.pending or time.monotonic()<self.next_start.get(camera,0):continue
                 self.pending.add(camera);self.next_start[camera]=time.monotonic()+.25
@@ -598,7 +607,7 @@ class StreamObservations:
                 # A step that processed a frame chains straight into the next one
                 # while the event needs evidence; idle steps wait for the tick.
                 again = (self.counters['frames_admitted'] > admitted
-                         and any(s['camera'] == camera and not s['st'].get('done')
+                         and any(s['camera'] == camera and not s.get('direct_local') and not s['st'].get('done')
                                  and (self.online or s.get('source') == event_sources.NATIVE)
                                  for s in self.sessions.values()))
                 if again:
@@ -641,8 +650,16 @@ class StreamObservations:
         with live_work() if live_work else nullcontext():
             self._step_model(camera)
 
-    def _step_model(self, camera):
-        with self.lock:sessions=[s for s in self.sessions.values() if s['camera']==camera]
+    def local_frame(self, camera, reader, record, faces):
+        """The serialized native watcher owns sampling for local trials."""
+        live_work = getattr(self.processor.engine, 'live_work', None)
+        with live_work() if live_work else nullcontext():
+            self._step_model(camera, detected=(reader, record, faces))
+
+    def _step_model(self, camera, detected=None):
+        with self.lock:
+            sessions=[s for s in self.sessions.values() if s['camera']==camera
+                      and bool(s.get('direct_local')) == (detected is not None)]
         if not sessions or all(s['st'].get('done') for s in sessions):return
         for s in sessions:
             if s['reader'] is None and time.monotonic() >= s.get('reader_retry_at', float('inf')) and not self.valid(s):
@@ -707,7 +724,15 @@ class StreamObservations:
                 return False
             return admitted
 
-        if hasattr(self.processor.engine,'detect_frame_record'):
+        if detected is not None:
+            origin, record, found = detected
+            age = time.monotonic() - record['arrived']
+            if origin is not reader or record['generation'] != reader.generation or not 0 <= age <= 1:
+                return
+            record = dict(record, processing_age_ms=age*1000)
+            if not admit(record):
+                return
+        elif hasattr(self.processor.engine,'detect_frame_record'):
             record,found=self.processor.engine.detect_frame_record(reader,admit=admit)
         else:
             record=reader.frame_record();found=None

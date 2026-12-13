@@ -298,6 +298,34 @@ class NativePipelineTest(unittest.TestCase):
         self.profiles.set_wakeup('front', event_source='native')
         self.m.native.reader = Mock(return_value=self.reader)
 
+    def test_local_walker_uses_trigger_and_next_distinct_frame_without_redetection(self):
+        self.profiles.update('front', min_face_px=24, role='entry', observation_source='frigate_restream',
+                             trust_local_video_network=True, liveness_mode='local_only')
+        self.use_native()
+        w = Watcher(self.m.native, 'front', URL, self.profiles.get('front'))
+        w.reader = self.reader
+        self.engine.detect_faces = Mock(side_effect=AssertionError('duplicate detector'))
+        def dispatch(n, x, pixels):
+            now = time.monotonic()
+            self.reader.record = dict(sequence=n, generation=1, arrived=now, pts_ms=1000+n*250,
+                                      image=np.full((100, 260, 3), pixels, np.uint8))
+            w._dispatch_detection(self.reader.record, [self.face(n, bbox=[x, 10, x+45, 80])], 0, self.engine, now)
+        dispatch(1, 5, 1)
+        st = self.m.sessions[w.active]['st']
+        self.assertEqual(st['attempts'], 1)
+        self.assertFalse(st['done'])
+        dispatch(2, 5, 1)
+        self.assertEqual(st['attempts'], 1)
+        dispatch(3, 78, 3)
+        self.assertFalse(st['done'])  # duplicate reset consensus
+        dispatch(4, 152, 4)
+        self.assertEqual(len(self.m.sessions), 1)
+        self.assertEqual(st['best_person'], 'Alice')
+        self.engine.detect_faces.assert_not_called()
+        self.p.liveness.analyze.assert_not_called()
+        self.p._publish_recognition.assert_not_called()
+        self.assertTrue(self.integration._queue.empty())
+
     def test_local_only_confirms_identity_without_liveness_or_external_actions(self):
         self.profiles.update('front', min_face_px=24, role='entry', observation_source='frigate_restream',
                              trust_local_video_network=True, liveness_mode='local_only')

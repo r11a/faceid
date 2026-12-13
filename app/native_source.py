@@ -27,6 +27,7 @@ from contextlib import nullcontext
 import numpy as np
 
 from . import event_sources, live_frames
+from .face_tracks import FaceTracker
 from .camera_profiles import MAX_NATIVE_CAMERAS, TRIGGER_FPS
 from .resources import camera_tag as resource_camera_tag
 from .vaapi_source import VaapiCapture
@@ -156,6 +157,9 @@ class Watcher:
         either way are `crossed`; faces in no pair are `new`. A lone pair still needs plausible spatial motion."""
         boxes = [_bbox(face) for face in door]
         near = [[_near(person.bbox, box) for box in boxes] for person in self.people]
+        if self.local_only and not self.shadow and len(self.people) == len(boxes) == 1:
+            # Use the tracker's motion model only for a solitary local trial.
+            near[0][0] = FaceTracker._plausible_motion(np.asarray(self.people[0].bbox), np.asarray(boxes[0]))
         per_face = [sum(row[j] for row in near) for j in range(len(door))]
         pairs, crossed = [], []
         for i, person in enumerate(self.people):
@@ -197,7 +201,7 @@ class Watcher:
             box = self._box(face, shape, frame_time)
             if person.event is None and person.streak >= WAKE_FRAMES and now >= self.quiet_until:
                 self._start(person, box, frame_time, now, image)
-            elif person.event is not None and now - person.last_update >= UPDATE_SECONDS:
+            elif person.event is not None and (self.local_only or now - person.last_update >= UPDATE_SECONDS):
                 person.last_update = now
                 self.source.emit(self, 'update', box=box, event_id=person.event)
         for person in [p for p in self.people if id(p) not in seen and p not in crossed]:
@@ -329,6 +333,9 @@ class Watcher:
         self.last_backend_generation = current_backend
         self.frame(faces, record['image'].shape, now, self.source.wall() - (now - record['arrived']),
                    record['image'], record['arrived'])
+        if self.local_only and not self.shadow and self.active is not None:
+            with resource_camera_tag(self.camera):
+                self.source.observations.local_frame(self.camera, self.reader, record, faces)
 
     def run(self):
         clock = self.source.clock
@@ -412,7 +419,7 @@ class Watcher:
         """Keep the configured ceiling for acquisition and confirmation, slow down when clear."""
         fps = self._ceiling()
         empty_since, arrived = self.empty_since, self.last_frame_at
-        if self.active is not None and not self.shadow:
+        if self.active is not None and not self.shadow and not self.local_only:
             fps = min(fps, EVENT_FPS)
         elif empty_since is not None and arrived is not None and arrived - empty_since >= HOLD_SECONDS:
             fps = min(fps, IDLE_FPS)
@@ -599,4 +606,6 @@ class NativeSource:
             kind=kind, start_time=start_time, ended=kind == 'end', box=box, image=image)
         if reason:
             sight['reason'] = reason
+        if watcher.local_only and not watcher.shadow and kind == 'new':
+            sight['local_arrival'] = watcher.last_frame_at
         self.observations.sighting(sight)
