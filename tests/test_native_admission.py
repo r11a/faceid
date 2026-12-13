@@ -374,3 +374,58 @@ def test_native_pool_admits_three_simultaneous_observations(monkeypatch):
             assert pool.acquire_observation(cameras[limit], URL + cameras[limit]) is not None
         finally:
             pool.close()
+
+
+def test_gpu_confirmation_is_bounded_and_stops_on_loss_or_decision():
+    w, src = watcher(trigger_fps=2, liveness_mode='local_only')
+    engine = SimpleNamespace(native_device="GPU.0")
+    src.processor = SimpleNamespace(engine=engine)
+    src.clock = lambda: 10.1
+    w.reader = SimpleNamespace(gpu_decoding=True)
+    assert w.rate() == 2
+    w.frame(ONE, SHAPE, 10, 100)
+    assert w.rate() == 6
+    src.done.add(w.active)
+    assert w.rate() == 2
+    src.done.clear()
+    engine.native_device = "CPU"
+    assert w.rate() == 2
+    engine.native_device = "GPU.0"
+    w.reader.gpu_decoding = False
+    assert w.rate() == 2
+    w.reader.gpu_decoding = True
+    src.clock = lambda: 11.6
+    assert w.rate() == 2
+    w.frame([], SHAPE, 11, 101)
+    assert w.rate() == 2
+
+
+def test_confirmation_does_not_repeat_on_a_frozen_or_missing_frame():
+    w, src = watcher(trigger_fps=2, liveness_mode='local_only')
+    src.processor = SimpleNamespace(engine=SimpleNamespace(native_device='GPU'))
+    src.clock = lambda: 1.1
+    w.reader = SimpleNamespace(gpu_decoding=True)
+    w.frame(ONE, SHAPE, 1, 100)
+    assert w.rate() == 6
+    w.no_frame(1.1)
+    assert w.rate() == 2
+    w.frame(ONE, SHAPE, 1.2, 100.2)
+    w.frame(ONE, SHAPE, 1.4, 100.4)
+    w.frame(ONE, SHAPE, 1.6, 100.6)
+    assert w.rate() == 2
+    w.end('stream_unavailable')
+    assert w.rate() == 2
+
+
+def test_reader_readiness_does_not_evaluate_scene_before_scheduler(monkeypatch):
+    reader = LiveFrameReader(URL)
+    _set_watcher_frame(reader, generation=3, sequence=4)
+    reader.decoded.pop('_structured')
+    inspect = Mock(return_value={'detail':'low_detail'})
+    monkeypatch.setattr('app.live_frames.frame_detail', inspect)
+    assert reader.frame_key() == (3, 4)
+    inspect.assert_not_called()
+    assert reader.frame_record() is None
+    inspect.assert_called_once()
+    reader.generation += 1
+    assert reader.frame_key() is None

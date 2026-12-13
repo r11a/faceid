@@ -1,3 +1,10 @@
+## 7.5.4 — Faster local GPU confirmation (testing)
+
+- When a native local-only camera uses GPU decoding and GPU inference, sample up to three follow-up frames at 6 Hz within 1.25 seconds of opening a track. The burst stops on decision or loss of the face. Acquisition, CPU fallback and normal access policies keep their existing rates.
+- Give pending confirmation a short lead on the shared engine. Older work regains priority and overdue wake-ups retain their fairness limit. A handoff of at most 30 ms lets a detected face reach embedding before idle scans. Model calls remain serialized.
+- Check reader readiness without analyzing the scene twice. Resolve the profile and its revision from a single fresh read. Show model wait and compute time per usable local frame separately from end-to-end recognition in Health.
+- Keep the existing model, precision, quality, replay, multi-person association and identity thresholds. Local-only results stay isolated from entry and MQTT.
+
 ## 7.5.3 — Same-frame local recognition (testing)
 
 - In local-only native trials, pass the original trigger frame and its detections to the existing identity pipeline. The watcher owns sampling and refreshes the face box on each detection. This avoids a second detector pass against a later image.

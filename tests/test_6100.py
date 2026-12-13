@@ -298,6 +298,28 @@ class NativePipelineTest(unittest.TestCase):
         self.profiles.set_wakeup('front', event_source='native')
         self.m.native.reader = Mock(return_value=self.reader)
 
+    def test_direct_frame_records_wait_and_compute_once_for_two_faces(self):
+        self.profiles.update('front', min_face_px=24, role='entry', observation_source='frigate_restream',
+                             trust_local_video_network=True, liveness_mode='local_only')
+        self.use_native()
+        w = Watcher(self.m.native, 'front', URL, self.profiles.get('front'))
+        w.reader = self.reader
+        self.engine.supports_embedding_timing = True
+        def embed(image, face, timings):
+            timings.update(embedding_compute=.02, embedding_scheduler_wait=.003)
+        self.engine.embed_face = embed
+        now = time.monotonic()
+        self.reader.record = dict(sequence=1, generation=1, arrived=now, pts_ms=1000,
+                                  detection_compute_ms=70., detection_scheduler_wait_ms=5.,
+                                  image=np.full((100, 260, 3), 2, np.uint8))
+        faces = [self.face(1, bbox=[5,10,50,80]), self.face(1,bbox=[158,10,203,80],other=True)]
+        w._dispatch_detection(self.reader.record, faces, 0, self.engine, now)
+        report = self.p.performance()
+        self.assertEqual(report['native_model_compute'], dict(samples=1,p50_ms=110,p95_ms=110))
+        self.assertEqual(report['native_model_wait'], dict(samples=1,p50_ms=11,p95_ms=11))
+        self.assertEqual(report['native_live_to_recognition'], {})
+        self.assertTrue(self.integration._queue.empty())
+
     def test_local_walker_uses_trigger_and_next_distinct_frame_without_redetection(self):
         self.profiles.update('front', min_face_px=24, role='entry', observation_source='frigate_restream',
                              trust_local_video_network=True, liveness_mode='local_only')

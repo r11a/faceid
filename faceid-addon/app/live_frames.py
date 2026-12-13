@@ -276,6 +276,13 @@ class LiveFrameReader:
                 return None
             return self.latest
 
+    def frame_key(self):
+        """Cheap readiness probe. Full validation stays after scheduler admission."""
+        with self.lock:
+            if self.decoded is None or not self._record_is_current(self.decoded):
+                return None
+            return self.decoded['generation'], self.decoded['sequence']
+
     def frame_record(self):
         """Internal bounded BGR evidence, never a capture-time claim."""
         with self.lock:

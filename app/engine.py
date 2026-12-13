@@ -37,7 +37,10 @@ def _copy_detections(faces):
 # 6.12.1: the order of the shared model queue. Recognition first (arrival order across
 # cameras), FaceID's own wake-up checks next, background work in live gaps, shadow last.
 RECOGNITION, WAKEUP, BACKGROUND, SHADOW = "recognition", "wakeup", "background", "shadow"
-_RANK = {RECOGNITION: 0, WAKEUP: 1, BACKGROUND: 2, SHADOW: 3}
+CONFIRMATION = "confirmation"
+CONFIRMATION_LEAD = 0.18  # queued recognition joins the same FIFO after this wait
+EMBED_HANDOFF = 0.03      # bounded grace for a detected face to reach embedding
+_RANK = {CONFIRMATION: -1, RECOGNITION: 0, WAKEUP: 1, BACKGROUND: 2, SHADOW: 3}
 WAKEUP_MAX_WAIT = 0.3   # a wake-up check yields to recognition for at most this long (a target:
                         # an inference that is already running is never interrupted)
 SHADOW_MAX_WAIT = 0.15  # a shadow measurement is skipped when the queue stays busy this long
@@ -126,6 +129,7 @@ class InferenceLock:
         self._last_live_activity = time.monotonic()
         self._local = threading.local()
         self._wakeup_max_wait = wakeup_max_wait
+        self._handoff = None
         self._tickets = itertools.count()
         self._queue = {}                # ticket -> waiter
         self._holder = None
@@ -154,12 +158,17 @@ class InferenceLock:
         best = None
         for ticket, waiter in self._queue.items():
             rank = _RANK[waiter["kind"]]
-            if waiter["kind"] == WAKEUP and now - waiter["arrived"] >= self._wakeup_max_wait:
-                rank = -1               # its limit is reached: next in line
+            age = now - waiter["arrived"]
+            if waiter["kind"] == WAKEUP and age >= self._wakeup_max_wait:
+                rank = -2               # preserve the wake-up fairness bound
+            elif waiter["kind"] == RECOGNITION and age >= CONFIRMATION_LEAD:
+                rank = _RANK[CONFIRMATION]
             if best is None or (rank, ticket) < best:
                 best = (rank, ticket)
         rank, ticket = best
         kind = self._queue[ticket]["kind"]
+        if self._handoff and now < self._handoff[1] and kind in (WAKEUP, BACKGROUND, SHADOW) and rank >= 0:
+            return None
         if kind == WAKEUP and rank >= 0 and self._live_reservations:
             return None                 # a recognition sample is between its model calls
         if kind in (BACKGROUND, SHADOW) and (self._live_waiters or self._live_reservations):
@@ -168,8 +177,8 @@ class InferenceLock:
 
     def _acquire(self, call):
         kind = self._kind()
-        live = kind in (RECOGNITION, WAKEUP)
-        label = getattr(self._local, "operation", None) or ((call or "model") if kind == RECOGNITION else kind)
+        live = kind in (RECOGNITION, CONFIRMATION, WAKEUP)
+        label = getattr(self._local, "operation", None) or ((call or "model") if kind in (RECOGNITION, CONFIRMATION) else kind)
         camera = current_camera() or "-"
         deadline = getattr(self._local, "deadline", None) if kind in (BACKGROUND, SHADOW) else None
         with self._condition:
@@ -187,6 +196,9 @@ class InferenceLock:
                     timeout = None
                     if kind == WAKEUP and now < arrived + self._wakeup_max_wait:
                         timeout = arrived + self._wakeup_max_wait - now
+                    if self._handoff and self._handoff[1] > now:
+                        left = self._handoff[1] - now
+                        timeout = left if timeout is None else min(timeout, left)
                     if deadline is not None:   # set with time.monotonic() by its context manager
                         left = deadline - time.monotonic()
                         if left <= 0:
@@ -199,6 +211,7 @@ class InferenceLock:
                         break
                     self._condition.wait(timeout)
                 admitted = True
+                self._handoff = None
                 self._busy = True
                 self._busy_live = live
                 waited = (now - arrived) * 1000
@@ -225,6 +238,8 @@ class InferenceLock:
                     overlap = now - max(waiter["arrived"], holder["started"])
                     if overlap > 0:
                         waiter["blocked"][holder["label"]] = waiter["blocked"].get(holder["label"], 0.0) + overlap * 1000
+            if holder and holder.get('handoff'):
+                self._handoff = (holder['handoff'], now + EMBED_HANDOFF)
             if self._busy_live:
                 self._last_live_activity = time.monotonic()
             self._busy_live = False
@@ -234,6 +249,27 @@ class InferenceLock:
         if holder is not None:
             self.stats.record(holder["camera"], holder["kind"], holder["waited"],
                               (now - holder["started"]) * 1000, holder["blocked"])
+
+    @contextmanager
+    def local_gpu_work(self):
+        """Prefer a pending identity sample, never hold the mutex over tracking or I/O."""
+        token = object()
+        self._local.trial = token
+        try:
+            with self._work_as(CONFIRMATION):
+                yield
+        finally:
+            self._local.trial = None
+            with self._condition:
+                if self._handoff and self._handoff[0] is token:
+                    self._handoff = None
+                    self._condition.notify_all()
+
+    def expect_embedding(self):
+        # Only called by the detector while it owns the engine.
+        token = getattr(self._local, 'trial', None)
+        if token is not None:
+            self._local.holder['handoff'] = token
 
     def top_blocker(self):
         """What held the engine longest while this thread's current call waited ('none' if nothing)."""
@@ -687,6 +723,9 @@ class FaceEngine:
     def live_activity(self):
         return self._lock.live_activity()
 
+    def local_gpu_work(self):
+        return self._lock.local_gpu_work()
+
     def model_work(self):
         # Liveness shares the same scheduler as detection/embedding.
         return self._lock
@@ -749,6 +788,8 @@ class FaceEngine:
                     self._detection_compute_ms.append(compute_ms)
             if remember is not None:
                 remember(reader, record, backend, _copy_detections(found))
+            if found:
+                self._lock.expect_embedding()
             return record, found
 
     def detect_faces(self, bgr: np.ndarray):

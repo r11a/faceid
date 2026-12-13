@@ -48,6 +48,11 @@ MAX_CAMERAS = MAX_NATIVE_CAMERAS
 SYNC_SECONDS = 5.0
 MAX_PEOPLE = 3
 NEAR_WIDTHS = 1.0
+# Trigger FPS still governs acquisition. Only an unresolved local identity
+# may take up to three additional checks on the GPU, at most 1.25 s per track.
+CONFIRM_FPS = 6.0
+CONFIRM_WINDOW = 1.25
+CONFIRM_CHECKS = 3
 
 
 def native_capture(url, decode):
@@ -88,10 +93,11 @@ def _near(previous, current):
 
 class _Person:
     """7.3.0: one door face followed from check to check; `event` is its sighting id."""
-    __slots__ = ('bbox', 'streak', 'last_face', 'last_update', 'event')
+    __slots__ = ('bbox', 'streak', 'last_face', 'last_update', 'event', 'opened', 'checks')
 
     def __init__(self, bbox, now):
         self.bbox, self.streak, self.last_face, self.last_update, self.event = bbox, 0, now, 0.0, None
+        self.opened, self.checks = now, 0
 
 
 class Watcher:
@@ -112,6 +118,7 @@ class Watcher:
         self.people = []
         self.empty_since = None
         self.skipped = 0
+        self.missing_frame = False
         self.last_frame = None      # (generation, sequence)
         self.last_backend_generation = None
         self.last_frame_at = None
@@ -187,6 +194,7 @@ class Watcher:
         if self.last_frame_at is not None and not 0 <= arrival - self.last_frame_at <= ABSENCE_MAX_GAP:
             # A fresh frame after a scheduler stall cannot confirm a prior face or absence.
             self.end('stream_unavailable', now)
+        self.missing_frame = False
         self.last_frame_at = arrival
         door = self._door_faces(faces, shape)
         pairs, crossed, new = self._match(door)
@@ -198,6 +206,8 @@ class Watcher:
             seen.add(id(person))
             person.bbox, person.last_face = _bbox(face), now
             person.streak += 1
+            if person.event is not None:
+                person.checks += 1
             box = self._box(face, shape, frame_time)
             if person.event is None and person.streak >= WAKE_FRAMES and now >= self.quiet_until:
                 self._start(person, box, frame_time, now, image)
@@ -234,6 +244,7 @@ class Watcher:
     def no_frame(self, now):
         """No new frame this turn: after STALE_SECONDS the stream counts as unavailable."""
         self.empty_since = None
+        self.missing_frame = True
         reference = self.last_frame_at if self.last_frame_at is not None else self.started_at
         if reference is None:
             self.started_at = reference = now
@@ -243,6 +254,7 @@ class Watcher:
 
     def _start(self, person, box, frame_time, now, image=None):
         self.wakes += 1
+        person.opened = now
         self.last_wake = frame_time
         person.last_update = now
         event_id = base = f'native-{_slug(self.camera)}-{int(frame_time * 1000)}'
@@ -278,7 +290,21 @@ class Watcher:
 
     # ---- loop ----
 
-    def _detect(self, engine):
+    def _gpu_trial(self):
+        if not self.local_only or self.shadow or not getattr(self.reader, 'gpu_decoding', False):
+            return False
+        processor = getattr(self.source, 'processor', None)
+        return str(getattr(getattr(processor, 'engine', None), 'native_device', '')).startswith('GPU')
+
+    def _confirming(self):
+        if self.missing_frame or self.state not in ('face', 'faces') or not self._gpu_trial():
+            return False
+        now = self.source.clock()
+        return any(p.event and p.streak and p.checks < CONFIRM_CHECKS
+                   and 0 <= now - p.opened <= CONFIRM_WINDOW and not self.source.recognized(p.event)
+                   for p in self.people)
+
+    def _detect(self, engine, *, confirming=False):
         backend_generation = None
 
         def admit(record):
@@ -290,7 +316,11 @@ class Watcher:
         queued = time.perf_counter()
         live_work = getattr(engine, 'live_work', None)
         wakeup_work = getattr(engine, "wakeup_work", None)
-        scheduled = wakeup_work(shadow=self.shadow) if wakeup_work else live_work() if live_work else nullcontext()
+        # Only a follow-up uses the outer confirmation priority for detection.
+        if confirming:
+            scheduled = nullcontext()
+        else:
+            scheduled = wakeup_work(shadow=self.shadow) if wakeup_work else live_work() if live_work else nullcontext()
         with resource_camera_tag(self.camera), scheduled:
             detect_record = getattr(engine, 'detect_frame_record', None)
             if detect_record is not None:
@@ -353,23 +383,28 @@ class Watcher:
                         self.state = 'capacity'
                         self.stop_event.wait(SYNC_SECONDS)
                         continue
-                record = self.reader.frame_record()
-                key = (record['generation'], record['sequence']) if record else None
+                if hasattr(type(self.reader), 'frame_key'):
+                    key = self.reader.frame_key()
+                else:
+                    record = self.reader.frame_record()
+                    key = (record['generation'], record['sequence']) if record else None
                 # Only a readiness check; the scheduler selects the frame after waiting.
                 record, faces, backend_generation = None, (), None
-                if key is not None and key != self.last_frame:
-                    try:
-                        record, faces, backend_generation = self._detect(engine)
-                    except TimeoutError:
-                        if not self.shadow:
-                            raise
-                        self.skipped += 1
-                        self.empty_since = None
-                        self.stop_event.wait(max(0.0, 1.0 / self.rate() - (clock() - began)))
-                        continue
-                with self.dispatch_lock:
-                    if not self.stop_event.is_set():
-                        self._dispatch_detection(record, faces, backend_generation, engine, clock())
+                trial = getattr(engine, 'local_gpu_work', None) if self._gpu_trial() else None
+                with trial() if trial else nullcontext():
+                    if key is not None and key != self.last_frame:
+                        try:
+                            record, faces, backend_generation = self._detect(engine, confirming=bool(trial and self._confirming()))
+                        except TimeoutError:
+                            if not self.shadow:
+                                raise
+                            self.skipped += 1
+                            self.empty_since = None
+                            self.stop_event.wait(max(0.0, 1.0 / self.rate() - (clock() - began)))
+                            continue
+                    with self.dispatch_lock:
+                        if not self.stop_event.is_set():
+                            self._dispatch_detection(record, faces, backend_generation, engine, clock())
             except Exception:
                 log.exception('Native trigger on %s failed; retrying', self.camera)
                 self.state = 'error'
@@ -416,8 +451,10 @@ class Watcher:
         return self.fps if getattr(self.reader, "gpu_decoding", False) else min(self.fps, CPU_FPS)
 
     def rate(self):
-        """Keep the configured ceiling for acquisition and confirmation, slow down when clear."""
+        """Use the trigger rate for acquisition and a brief GPU burst for local confirmation."""
         fps = self._ceiling()
+        if self._confirming():
+            return max(fps, CONFIRM_FPS)
         empty_since, arrived = self.empty_since, self.last_frame_at
         if self.active is not None and not self.shadow and not self.local_only:
             fps = min(fps, EVENT_FPS)

@@ -954,18 +954,36 @@ class StreamObservations:
 
     def _associate(self, camera, sessions, fresh, reader, record, usable, *, early=False, found_count=None, covered=()):
         image = record['image']
-        capture = (getattr(self.processor.engine, 'supports_embedding_timing', False) is True
-                   and capture_active(self.processor, camera))
+        timed = getattr(self.processor.engine, 'supports_embedding_timing', False) is True
+        capture = timed and capture_active(self.processor, camera)
+        measure = timed and any(s.get('direct_local') for s in fresh)
+        embed_wait = embed_compute = 0.0
         for face, _ in usable:
-            if not capture:
+            if not (capture or measure):
                 self.processor.engine.embed_face(image, face)
                 continue
             timings = {}
             self.processor.engine.embed_face(image, face, timings=timings)
-            for name in ('embedding_compute', 'embedding_scheduler_wait'):
-                if name in timings:
-                    for session in fresh:
-                        capture_emit(self.processor, session['eid'], camera, name, duration_ms=timings[name]*1000)
+            embed_wait += timings.get('embedding_scheduler_wait', 0)
+            embed_compute += timings.get('embedding_compute', 0)
+            if capture:
+                for name in ('embedding_compute', 'embedding_scheduler_wait'):
+                    if name in timings:
+                        for session in fresh:
+                            capture_emit(self.processor, session['eid'], camera, name, duration_ms=timings[name]*1000)
+        # One sample per frame, even when several events share it. The detector
+        # can queue before the reader selects the frame, so these are workload
+        # statistics, not components to add to arrival-to-decision latency.
+        if measure and 'detection_compute_ms' in record:
+            detect_wait = record.get('detection_scheduler_wait_ms', 0)
+            detect_compute = record['detection_compute_ms']
+            self.processor.record_timing('native_model_wait', detect_wait / 1000 + embed_wait)
+            self.processor.record_timing('native_model_compute', detect_compute / 1000 + embed_compute)
+            if getattr(self.processor, 'timing_diagnostics', False) is True:
+                _LOGGER.info('Local timing camera=%s sequence=%s faces=%d detect_wait_ms=%.1f detect_ms=%.1f '
+                             'embed_wait_ms=%.1f embed_ms=%.1f frame_age_ms=%.1f',
+                             camera, record['sequence'], len(usable), detect_wait, detect_compute,
+                             embed_wait*1000, embed_compute*1000, (time.monotonic()-record['arrived'])*1000)
         with self.lock:
             sessions=[s for s in sessions if self.valid(s) is None]
             if early and (not sessions or not sessions[0]['early_allowed']):

@@ -141,7 +141,7 @@ function CameraRow({ camera, max, reload }) {
       <div><dt>הגדרות פענוח</dt><dd>{decode.gpu_decode ? "GPU" : "מעבד"} · {decode.decode_width || "רוחב מקורי"} · כל {decode.decode_step} ({decode.source === "camera" ? "מצלמה" : "כללי"})</dd></div>
       <div><dt>פנים מינימום</dt><dd>{c.min_face_px ?? "—"} / לילה {c.night_min_face_px ?? "—"} px</dd></div>
       <div><dt>מצב זיהוי</dt><dd>{MODES[c.recognition_mode] || c.recognition_mode || "—"}{c.fast_recognition ? " · מהיר" : ""}</dd></div>
-      <div><dt>חיוּת</dt><dd>{c.liveness_mode || "—"}</dd></div>
+      <div><dt>חיוּת</dt><dd>{c.liveness_mode === "local_only" ? "כבויה · זיהוי מקומי בלבד" : c.liveness_mode || "—"}</dd></div>
       <div><dt>בשימוש</dt><dd>{consumers.length ? consumers.join(", ") : "—"}</dd></div>
     </dl>
     <KeepOpenSwitch camera={camera.camera} config={c} reload={reload} />
