@@ -374,12 +374,16 @@ class NativePipelineTest(unittest.TestCase):
         self.p._publish_recognition.assert_not_called()
         return w, [self.m.sessions[p.event]['st'] for p in w.people]
 
-    def _approach(self, old, new, duration, *, replace=False, interrupt=False):
+    def _approach(self, old, new, duration, *, replace=False, interrupt=False, small=False):
         import cv2
         from app.live_frames import LiveFrameReader
 
         w = self._local_watcher()
         self.engine.native_device = 'GPU.0'
+        if small:
+            original = self.m._quality
+            self.m._quality = lambda image, face, **kw: (original(image, face, **kw)
+                if face.bbox[2]-face.bbox[0] >= new else SimpleNamespace(usable=False, face_px=old))
         start = time.monotonic()
         texture = np.random.default_rng(11).integers(0, 256, (12, 10, 3), dtype=np.uint8)
         path = []
@@ -417,7 +421,7 @@ class NativePipelineTest(unittest.TestCase):
                     patch('time.time', return_value=1700000000+t):
                 w._dispatch_detection(self.reader.record, [face], 0, self.engine, now)
                 if i == 0:
-                    self.assertTrue(w._pending(w.people[0]))
+                    self.assertEqual(w._pending(w.people[0]), not small)
                     w.people[0].priority_used = True
                 if i == 8:
                     self.assertFalse(any(s['st']['done'] for s in self.m.sessions.values()))
@@ -425,6 +429,14 @@ class NativePipelineTest(unittest.TestCase):
         self.assertTrue(self.integration._queue.empty())
         self.p._publish_recognition.assert_not_called()
         return w
+
+    def test_small_unusable_face_can_start_clock_without_starting_identity(self):
+        w = self._approach(42, 59, .8742, small=True)
+        self.assertEqual(w.wakes, 1)
+        state = self.m.sessions[w.active]['st']
+        self.assertEqual(state['attempts'], 2)
+        self.assertEqual(state['final_decision'].confirmations, 2)
+        self.assertEqual(self.p.performance()['native_detection_to_recognition']['front']['p50_ms'], 1274.2)
 
     def test_growing_walker_keeps_visit_clock_but_needs_two_new_frames(self):
         w = self._approach(43, 64, .7797)

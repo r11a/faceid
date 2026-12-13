@@ -20,6 +20,89 @@ class NativeLatencyTests(unittest.TestCase):
     _local_watcher, _deliver_local = _base._local_watcher, _base._deliver_local
     good = FaceQuality(.81, 80, .92, .7, .8, .6, .8, True, .02)
 
+    def test_night_lighting_requires_isolated_clear_face_and_day_floor(self):
+        import numpy as np
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app.quality import measure_face_quality
+        from app.subject_association import usable_faces
+
+        profile = dict(event_source='native', liveness_mode='local_only', min_face_px=48, night_min_face_px=84)
+        image = np.random.default_rng(762).integers(32, 225, (144,144,3), dtype=np.uint8)
+        face = SimpleNamespace(bbox=[8,8,61,73], det_score=.94,
+                               kps=[[20,24],[48,24],[34,39],[23,54],[45,54]])
+        def accepted(img=image, p=profile, local=True, faces=None, hour=21):
+            with patch('app.subject_association.measure_face_quality', measure_face_quality):
+                return usable_faces(img, [face] if faces is None else faces, p, min_face_px=24,
+                                    min_quality=.35, hour=hour, local_lighting=local)
+        self.assertEqual(len(accepted()), 1)
+        self.assertTrue(accepted()[0][1].usable)
+        self.assertFalse(accepted(local=False))
+        self.assertFalse(accepted(p=dict(profile, liveness_mode='required')))
+        self.assertFalse(accepted(p=dict(profile, event_source='frigate')))
+        self.assertFalse(accepted(faces=[face,face]))
+        self.assertFalse(accepted(image//5))
+        self.assertFalse(accepted(255-image//5))
+        self.assertFalse(accepted(np.full_like(image,120)))
+        self.assertFalse(accepted(p=dict(profile,min_face_px=54)))
+        face.det_score = .58
+        self.assertFalse(accepted())
+        face.det_score = .94
+        face.kps = None
+        self.assertFalse(accepted())
+        self.assertEqual(len(accepted(hour=18)),1)
+        face.bbox = [8,8,96,99]
+        self.assertEqual(len(accepted()),1)
+
+    def test_illuminated_night_visit_still_needs_two_independent_matches(self):
+        import numpy as np
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app.quality import measure_face_quality
+
+        self.profiles.update('front', min_face_px=48, night_min_face_px=84, role='entry',
+                             observation_source='frigate_restream', trust_local_video_network=True,
+                             liveness_mode='local_only')
+        self.use_native()
+        w = native.Watcher(self.m.native, 'front', native.URL, self.profiles.get('front'))
+        w.reader = self.reader
+        images = [np.random.default_rng(i).integers(20,235,(130,240,3),dtype=np.uint8) for i in (1,2)]
+        for n in (1,2):
+            now = time.monotonic()
+            self.reader.record = dict(generation=1,sequence=n,arrived=now,pts_ms=n*150,image=images[n-1])
+            face = self.face(n, bbox=[8,8,61,73])
+            face.kps = [[20,24],[48,24],[34,39],[23,54],[45,54]]
+            with patch('app.subject_association.measure_face_quality', measure_face_quality), \
+                    patch('app.subject_association.time.localtime', return_value=SimpleNamespace(tm_hour=21)):
+                w._dispatch_detection(self.reader.record, [face], 0, self.engine, now)
+            state = self.m.sessions[w.active]['st']
+            self.assertEqual(state['attempts'], n)
+            self.assertEqual(state['done'], n == 2)
+        self.assertEqual(state['final_decision'].confirmations, 2)
+        self.assertTrue(self.integration._queue.empty())
+        self.p._publish_recognition.assert_not_called()
+
+    def test_expired_held_followup_cannot_supply_a_second_vote(self):
+        import numpy as np
+        from unittest.mock import patch
+
+        w = self._local_watcher()
+        self._deliver_local(w, 1, 12)
+        now = time.monotonic()
+        self.reader.record = dict(sequence=2, generation=1, arrived=now, pts_ms=1500,
+                                  image=np.full((100,640,3), 2, np.uint8), buffered_followup=True)
+        clock = [now]
+        def slow_embed(image, face):
+            clock[0] += 1.1
+            return face
+        self.engine.embed_face = slow_embed
+        with patch('time.monotonic', side_effect=lambda:clock[0]):
+            w._dispatch_detection(self.reader.record, [self.face(2,bbox=[12,10,57,80])], 0, self.engine, now)
+        state = self.m.sessions[w.active]['st']
+        self.assertFalse(state['done'])
+        self.assertFalse(state['decision'].observations)
+        self.assertTrue(self.integration._queue.empty())
+
     def test_quality_grade_uses_geometry_and_image_only(self):
         self.assertEqual(local_frame_grade(replace(self.good, face_px=64)), 'ready')
         self.assertEqual(local_frame_grade(replace(self.good, face_px=63)), 'distant')

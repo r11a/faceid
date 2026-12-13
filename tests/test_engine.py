@@ -249,6 +249,31 @@ class EnginePackageContractTests(unittest.TestCase):
         path[6] = (path[6][0], np.zeros_like(path[6][1]))
         self.assertNotEqual(_continuous_motion(path, start, end, frame.shape), 'continuous')
 
+    def test_small_turning_approach_can_keep_clock_but_not_cross_a_gap(self):
+        import insightface
+        from app.native_source import _growing_approach
+
+        patch = cv2.imread(str(Path(insightface.__file__).parent / 'data/images/t1.jpg'))[252:433,450:590]
+        for first, final, duration in ((35,55,.75), (42,59,.8742), (44,58,.807),
+                                       (55,85,1.09), (84,137,.75)):
+            path, boxes = [], []
+            for i in range(8):
+                f = i/7
+                frame = np.full((1080,1920,3), 80, np.uint8)
+                scale = ((1-f)*first+f*final)/107
+                x, y = 330+round(230*f), 260+round(f*65+5*np.sin(f*np.pi*2))
+                rotated = cv2.warpAffine(patch,cv2.getRotationMatrix2D((70,90),18*f,1.),
+                                         (140,181),borderMode=cv2.BORDER_REFLECT)
+                crop = cv2.resize(rotated,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+                frame[y:y+crop.shape[0],x:x+crop.shape[1]] = crop
+                boxes.append((x+16*scale,y+16*scale,x+123*scale,y+163*scale))
+                path.append((f*duration,LiveFrameReader._motion_preview(frame)))
+            args = boxes[0], boxes[-1], frame.shape
+            self.assertTrue(_growing_approach(path,*args), (first,final))
+            self.assertFalse(_growing_approach(path[:2]+path[6:],*args))
+            path[4] = (path[4][0], np.zeros_like(path[4][1]))
+            self.assertFalse(_growing_approach(path,*args))
+
     def test_approach_motion_uses_decoded_previews_and_rejects_discontinuities(self):
         import insightface
         from app.native_source import _growing_approach

@@ -4,6 +4,7 @@ An event crop supplies only an identity anchor, never liveness or freshness
 evidence. Gallery identity scores are deliberately absent from this module.
 """
 import time
+from dataclasses import replace
 
 import numpy as np
 
@@ -21,12 +22,19 @@ def _diagnostics(diagnostics, **fields):
 
 
 def usable_faces(image, faces, profile, *, min_face_px, min_quality,
-                 apply_roi=True, hour=None, diagnostics=None):
+                 apply_roi=True, hour=None, diagnostics=None, local_lighting=False):
     """Return (face, quality) pairs using the existing camera quality policy."""
     profile = profile or {}
     hour = time.localtime().tm_hour if hour is None else hour
     minimum = profile.get('night_min_face_px' if hour >= 19 or hour < 6
                           else 'min_face_px', min_face_px)
+    # Only an isolated native trial can use an illuminated night face.
+    # All other consumers (including anchors and access) keep their policy.
+    lit_floor = max(32, profile.get('min_face_px', min_face_px))
+    adaptive = (local_lighting and profile.get('event_source') == 'native'
+                and profile.get('liveness_mode') == 'local_only' and not profile.get('native_shadow')
+                and len(faces) == 1 and minimum > lit_floor)
+    lit = False
     height, width = image.shape[:2]
     result = []
     candidate_count = roi_rejected_count = quality_rejected_count = 0
@@ -45,6 +53,15 @@ def usable_faces(image, faces, profile, *, min_face_px, min_quality,
         quality = measure_face_quality(image, face, min_face_px=minimum,
                                        min_quality=min_quality, diagnostics=gates)
         largest_face_px = max(largest_face_px, getattr(quality, 'face_px', 0))
+        if (adaptive and gates.get('size_rejected') and quality.face_px >= lit_floor
+                and not gates.get('score_rejected') and not gates.get('detection_rejected')
+                and quality.illumination >= .5 and quality.contrast >= .25
+                and quality.detection >= .70 and quality.sharpness >= .35
+                and quality.score >= max(.65, min_quality)
+                and anchor_grade(_anchor_details(quality), min_face_px=lit_floor)[0]):
+            # Keep the conservative night score. Only the size gate changes.
+            quality = replace(quality, usable=True)
+            lit = True
         if quality.usable:
             result.append((face, quality))
         else:
@@ -56,7 +73,10 @@ def usable_faces(image, faces, profile, *, min_face_px, min_quality,
                  roi_rejected_count=roi_rejected_count, quality_rejected_count=quality_rejected_count,
                  size_rejected_count=size_rejected_count, detection_rejected_count=detection_rejected_count,
                  score_rejected_count=score_rejected_count, largest_face_px=largest_face_px,
-                 minimum_face_px=minimum, minimum_quality=min_quality, image_width=width, image_height=height)
+                 minimum_face_px=lit_floor if lit else minimum, minimum_quality=min_quality,
+                 image_width=width, image_height=height)
+    if local_lighting:
+        _diagnostics(diagnostics, lit_night=lit)
     return result
 
 

@@ -1,3 +1,11 @@
+## 7.6.2 - Night recognition and approach continuity (testing)
+
+- Local-only native recognition can evaluate a single well-lit, sharp face below the night size limit. It must meet strict image quality and pose checks and the larger of 32 px and the camera's daytime minimum. Resources shows the conditional floor. Other sources, shadow mode and entry decisions keep their previous rules.
+- A local camera awaiting a second match can retain one fresh frame during GPU contention. It must follow the previous frame in the same stream. An expired frame falls back to the latest image at scheduling, and a retained frame that expires during processing cannot confirm a match.
+- A continuous approach can keep its original start time through a low-quality sample or a gradual turn. That recovery discards earlier identity evidence and requires a new match sequence. Time gaps, conflicting motion and ambiguous subjects remain separate.
+- GPU scheduling favors real follow-ups and urgent pending work while keeping overdue scans and fairness limits. Optional timing diagnostics show frame size, the active night rule, retained frames and reasons for track splits.
+- No changes to identity thresholds, required confirmations, site configuration, liveness settings or access outputs.
+
 ## 7.6.1 - Approach continuity and GPU scheduling (testing)
 
 - A lone approaching face on a local-only GPU camera can keep one visit when the original motion check rejects a scale change. Small, time-aligned preview crops must show a continuous, unambiguous path. A gap or uncertain path still starts a separate sighting.
