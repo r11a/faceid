@@ -1,4 +1,4 @@
-# FaceID 7.5.5
+# FaceID 7.5.6
 
 Testing release with four daily areas: Home, Activity, People and Cameras.
 Open a camera's **Setup and check** action for one guided recognition check.

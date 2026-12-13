@@ -32,6 +32,18 @@ class EngineTests(unittest.TestCase):
         }):
             return FaceEngine(backend='cpu')
 
+    def test_local_gpu_pair_uses_one_turn_and_tracks_two_independent_calls(self):
+        engine = self.make_engine()
+        faces = [SimpleNamespace(embedding=None) for _ in range(2)]
+        engine.app.models['recognition'].get = lambda img, f: setattr(f, 'embedding', np.ones(3))
+        with engine.local_gpu_work():
+            result = engine.embed_local_pair(None, faces)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[1]['embedding_scheduler_wait'], 0)
+        self.assertEqual(engine._lock.report()['cameras']['-']['confirmation']['calls'], 1)
+        self.assertEqual(engine._embedding_calls, 2)
+        self.assertFalse(engine._lock.live_activity()['active'])
+
     def test_diagnostics_report_actual_session_provider_and_model(self):
         with tempfile.TemporaryDirectory() as directory:
             model_file = Path(directory) / "w600k_r50.onnx"

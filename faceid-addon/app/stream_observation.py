@@ -201,8 +201,24 @@ class StreamObservations:
     def sighting(self, sight):
         # Serialize source delivery without holding the sampling/session lock
         # across history I/O. In particular, an end cannot overtake its start.
+        queued = time.perf_counter() if sight.get('local_arrival') is not None else None
         with self.event_start_lock:
+            if queued is not None:
+                self._history_timing(sight['id'], 'native_start_lock', queued)
             return self._sighting(sight)
+
+    def _history_timing(self, eid, stage, started):
+        elapsed = time.perf_counter() - started
+        self.processor.record_timing(stage, elapsed)
+        if getattr(self.processor, 'timing_diagnostics', False) is True:
+            _LOGGER.info('Local history event=%s stage=%s elapsed_ms=%.1f', eid, stage, elapsed*1000)
+
+    def _was_finalized(self, sight, eid):
+        start = time.perf_counter()
+        result = self.processor.audit.was_finalized(eid)
+        if sight.get('local_arrival') is not None:
+            self._history_timing(eid, 'native_history_lookup', start)
+        return result is True
 
     def _sighting(self, sight):
         """S3 entry point: one normalized trigger record from any event source."""
@@ -259,7 +275,7 @@ class StreamObservations:
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason=reason)
             return
         if sight['label']!='person' or (not rearm and (eid in self.seen or eid in self.processor._handled
-                or (self.processor.audit and self.processor.audit.was_finalized(eid) is True))):
+                or (self.processor.audit and self._was_finalized(sight, eid)))):
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',
                          reason='not_person_event' if sight['label']!='person' else 'already_handled');return
         if not self.processor.camera_enabled(camera):
@@ -275,6 +291,10 @@ class StreamObservations:
         arrival = sight.get('local_arrival')
         direct_local = (profile.get('liveness_mode') == 'local_only' and sight['source'] == event_sources.NATIVE
                         and type(arrival) in (int, float) and 0 <= start - arrival <= 1)
+        if arrival is not None and not direct_local and sight['source'] == event_sources.NATIVE:
+            # A delayed local start must never enter the periodic sample path.
+            capture_emit(self.processor, eid, camera, 'stream_route', result='skipped', reason='stale_local_trigger')
+            return
         # Only the exact native trigger frame may start an isolated trial.
         # Include its detector time in latency, never backdate an access session.
         trigger_age = start - arrival if direct_local else 0.0
@@ -294,6 +314,8 @@ class StreamObservations:
             for key in ('best_unknown','best_person','best_score','final_decision','recognition_occurrence',
                         'notification_complete','announced','walk_test_only','visit_event_id','long_event_noted'):
                 if key in old:st[key]=old[key]
+        if direct_local:
+            st['direct_local'] = True
         self._record_start(eid,camera,st)
         with self.lock:
             if eid in self.sessions or (not rearm and eid in self.seen):
@@ -362,7 +384,20 @@ class StreamObservations:
     def _record_start(self, eid, camera, st):
         """The event's history row, written outside the session lock (7.2.1)."""
         audit=getattr(self.processor,'audit',None)
-        if audit:audit.start_event(eid,camera,st['start_time'])
+        if not audit:
+            return
+        if not st.get('direct_local'):
+            audit.start_event(eid,camera,st['start_time'])
+            return
+        # Start, previews, samples and final evidence use the same bounded FIFO.
+        # Only local-only sessions can defer their insert. Replay checks stay synchronous.
+        queued, event_time = time.perf_counter(), st['start_time']
+        def insert():
+            self._history_timing(eid, 'native_history_queue', queued)
+            started = time.perf_counter()
+            audit.start_event(eid, camera, event_time)
+            self._history_timing(eid, 'native_history_start', started)
+        self.processor._audit_later(insert)
 
     def _save_picture(self, eid, image):
         """S4: a native event's picture from its wake-up frame; recognition evidence replaces it later."""
@@ -958,12 +993,20 @@ class StreamObservations:
         capture = timed and capture_active(self.processor, camera)
         measure = timed and any(s.get('direct_local') for s in fresh)
         embed_wait = embed_compute = 0.0
-        for face, _ in usable:
+        pair = getattr(self.processor.engine, 'embed_local_pair', None)
+        paired = None
+        if (measure and len(usable) == 2 and pair and getattr(reader, 'gpu_decoding', False)
+                and str(getattr(self.processor.engine, 'native_device', '')).startswith('GPU')):
+            paired = pair(image, [face for face, _ in usable])
+        for index, (face, _) in enumerate(usable):
             if not (capture or measure):
                 self.processor.engine.embed_face(image, face)
                 continue
-            timings = {}
-            self.processor.engine.embed_face(image, face, timings=timings)
+            if paired is None:
+                timings = {}
+                self.processor.engine.embed_face(image, face, timings=timings)
+            else:
+                timings = paired[index]
             embed_wait += timings.get('embedding_scheduler_wait', 0)
             embed_compute += timings.get('embedding_compute', 0)
             if capture:
@@ -1091,6 +1134,8 @@ class StreamObservations:
                 if others>st.get('others_at_door',0):
                     st['others_at_door']=others;self.note(s,'others_at_door',str(others))
                 st.setdefault('stream_deadline',record['arrived']+10)
+                if s.get('direct_local'):
+                    st['local_sample_at'] = record['arrived']
                 st['walk_sample_at'] = s['wall_started'] + (record['arrived'] - s['started'])
                 st['stream_proof']={'session':s['token'],'generation':record['generation'],'track':track,
                                     'box_epoch':box_epoch if rule == 'frigate_box' and s.get('source') != event_sources.NATIVE else old_proof.get('box_epoch')}

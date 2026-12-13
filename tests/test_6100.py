@@ -306,6 +306,117 @@ class NativePipelineTest(unittest.TestCase):
         self.profiles.set_wakeup('front', event_source='native')
         self.m.native.reader = Mock(return_value=self.reader)
 
+    def _local_watcher(self):
+        self.profiles.update('front', min_face_px=24, role='entry', observation_source='frigate_restream',
+                             trust_local_video_network=True, liveness_mode='local_only')
+        self.use_native()
+        w = Watcher(self.m.native, 'front', URL, self.profiles.get('front'))
+        w.reader = self.reader
+        return w
+
+    def _deliver_local(self, w, n, x):
+        now = time.monotonic()
+        self.reader.record = dict(sequence=n, generation=1, arrived=now, pts_ms=1000+n*250,
+                                  image=np.full((100, 640, 3), n, np.uint8))
+        w._dispatch_detection(self.reader.record, [self.face(n, bbox=[x, 10, x+45, 80])], 0, self.engine, now)
+
+    def test_local_overlapping_confirmations_are_one_visit_and_one_timing(self):
+        from app.audit import AuditStore
+        w = self._local_watcher()
+        self.p.audit = AuditStore(self.root/'local.db')
+        for n,x in enumerate((5, 6, 405, 406), 1):
+            self._deliver_local(w,n,x)
+        states = [self.m.sessions[p.event]['st'] for p in w.people]
+        self.assertEqual([s['best_person'] for s in states], ['Alice','Alice'])
+        self.assertEqual(states[1]['recognition_occurrence'], 'presence_update')
+        self.assertEqual(states[1]['visit_event_id'], w.people[0].event)
+        self.assertEqual(self.p.performance()['native_live_to_recognition']['front']['samples'], 1)
+        self.assertEqual(len(self.p.audit.recent()), 1)
+        self.assertEqual(len(self.p.audit.recent(include_presence_updates=True)), 2)
+        self.p.dispatcher = Mock()
+        self.p._publish_person_state = Mock()
+        w.end('face_left')
+        self.p._finalize_events(time.time()+60)
+        self.p.dispatcher.dispatch.assert_not_called()
+        self.p._publish_person_state.assert_not_called()
+        self.assertEqual(len(self.p.audit.recent()), 1)
+        self.assertEqual(self.p.audit.recent()[0]['visit_count'], 2)
+        self.assertFalse(self.m.native.claims)
+        self.assertTrue(self.integration._queue.empty())
+        self.p._publish_recognition.assert_not_called()
+
+    def test_local_two_people_share_gpu_turn_but_keep_separate_identities(self):
+        w = self._local_watcher()
+        self.engine.native_device = 'GPU.0'
+        self.reader.gpu_decoding = True
+        self.engine.supports_embedding_timing = True
+        self.engine.embed_local_pair = Mock(return_value=[
+            dict(embedding_compute=.1, embedding_scheduler_wait=.2),
+            dict(embedding_compute=.1, embedding_scheduler_wait=0)])
+        self.engine.embed_face = Mock(side_effect=AssertionError('unexpected single call'))
+        self.gallery.match_candidates.side_effect = lambda emb,limit: (
+            [('a','Alice',.9),('b','Bob',.1)] if emb[0]>emb[1] else [('b','Bob',.9),('a','Alice',.1)])
+        for n in (1,2):
+            now = time.monotonic()
+            self.reader.record = dict(sequence=n, generation=1, arrived=now, pts_ms=1000+n*250,
+                                      image=np.full((100, 300, 3), n, np.uint8), detection_compute_ms=200)
+            faces = [self.face(n, bbox=[5,10,50,80]), self.face(n,bbox=[158,10,203,80],other=True)]
+            w._dispatch_detection(self.reader.record, faces, 0, self.engine, now)
+        self.assertEqual(self.engine.embed_local_pair.call_count, 2)
+        self.assertEqual([s['st']['best_person'] for s in self.m.sessions.values()], ['Alice','Bob'])
+        self.assertEqual(self.p.performance()['native_model_wait']['p50_ms'], 200)
+        self.assertEqual(self.p.performance()['native_model_compute']['p50_ms'], 400)
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_local_visits_reset_on_absence_and_do_not_link_cameras_or_people(self):
+        native = self.m.native
+        self.assertEqual(native.local_visit('a','alice','id1',1), 'id1')
+        self.assertEqual(native.local_visit('b','alice','id2',1), 'id2')
+        self.assertEqual(native.local_visit('a','bob','id3',1), 'id3')
+        self.assertEqual(native.local_visit('a','alice','id4',3), 'id1')
+        native.release('a')
+        self.assertEqual(native.local_visit('a','alice','id5',4), 'id5')
+        self.assertEqual(native.local_visit('a','alice','id6',10), 'id6')
+
+    def test_local_late_start_retries_on_fresh_frame_without_reusing_stale_evidence(self):
+        w = self._local_watcher()
+        self.assertIsNone(self.native_sighting(local_arrival=time.monotonic()-2))
+        w.last_frame_at = time.monotonic()
+        self.m.native.emit(w, 'update', event_id='native-front-1',
+                           box={'box':[0,0,90,90], 'space':'stream', 'frame_time':time.time()})
+        current = self.m.sessions['native-front-1']
+        self.assertTrue(current['direct_local'])
+        self.assertEqual(current['st']['attempts'],0)
+        self.assertFalse(current['st']['done'])
+
+    def test_local_history_writer_does_not_stall_recognition(self):
+        import threading
+        from app.audit import AuditStore
+        w = self._local_watcher()
+        self.p.audit = AuditStore(self.root/'async.db')
+        self.p.audit_async = True
+        original = self.p.audit.start_event
+        entered, release = threading.Event(), threading.Event()
+        def slow(*args):
+            entered.set()
+            release.wait(2)
+            original(*args)
+        self.p.audit.start_event = slow
+        try:
+            start = time.monotonic()
+            self._deliver_local(w,1,10)
+            self.assertTrue(entered.wait(1))
+            self._deliver_local(w,2,11)
+            self.assertTrue(self.m.sessions[w.active]['st']['done'])
+            self.assertLess(time.monotonic()-start, 1)
+        finally:
+            release.set()
+            self.p._audit_flush()
+            self.p._audit_writer().shutdown(wait=True)
+        self.assertTrue(self.p.audit.was_finalized(w.active))
+        for key in ('native_history_start','native_history_queue','native_history_lookup','native_start_lock'):
+            self.assertEqual(self.p.performance()[key]['samples'],1)
+
     def test_direct_frame_records_wait_and_compute_once_for_two_faces(self):
         self.profiles.update('front', min_face_px=24, role='entry', observation_source='frigate_restream',
                              trust_local_video_network=True, liveness_mode='local_only')
