@@ -470,7 +470,11 @@ class StreamObservations:
 
     def reset(self, session, reason):
         session.pop('early_candidate', None)
+        session.pop('vote_reference', None)
         st=session['st']
+        if st.get('direct_local') and st['decision'].observations and getattr(self.processor,'timing_diagnostics',False) is True:
+            _LOGGER.info('Local reset camera=%s event=%s reason=%s observations=%d',
+                         session['camera'],session['eid'],reason,len(st['decision'].observations))
         st['liveness_history']=[];st['liveness']=None;st['liveness_subject']=None
         st['liveness_keys']=set();st['decision']=DecisionAccumulator(self.processor.policy)
         st['stream_live_history']=[];st['stream_liveness']=None
@@ -845,10 +849,10 @@ class StreamObservations:
             min_face_px=self.processor.min_face_px,min_quality=self.processor.min_face_quality,diagnostics=diagnostics,
             local_lighting=detected is not None and len(sessions) == 1 and sessions[0]['direct_local'])
         if trace_local and found:
-            _LOGGER.info('Local input camera=%s sequence=%s minimum_px=%s largest_px=%s lit_night=%s buffered=%s',
+            _LOGGER.info('Local input camera=%s sequence=%s minimum_px=%s largest_px=%s lit_night=%s buffered=%s night_gate=%s',
                          camera, record['sequence'], diagnostics.get('minimum_face_px'),
                          diagnostics.get('largest_face_px'), diagnostics.get('lit_night', False),
-                         record.get('buffered_followup', False))
+                         record.get('buffered_followup', False), diagnostics.get('night_gate', 'standard'))
         for s in fresh:
             capture_emit(self.processor,s['eid'],camera,'association_candidates',**(diagnostics or {}))
         if not usable or len(usable)>4:
@@ -863,7 +867,19 @@ class StreamObservations:
                     _, expired = tracker.update([], record['arrived'])
                     self._retire_sightings(camera, expired)
             for s in fresh:capture_preview(self.processor,s['eid'],camera,image,'input')
-            for s in fresh:self.reset(s,'no_usable_face' if not usable else 'overcrowded_frame')
+            for s in fresh:
+                st=s['st']
+                # A hint to sample again, never evidence. No retry after an
+                # empty scene, competing subjects, or on non-local sources.
+                if (not usable and len(found) == len(sessions) == 1 and s.get('direct_local')
+                        and record.get('local_predecessor') is not None and 'retry_at' not in st
+                        and st['decision'].observations
+                        and st['decision'].observations[-1]['status'] == 'recognized_candidate'
+                        and self._inside_box(camera, s.get('frigate_box'), record, found[0])):
+                    st['retry_at'] = record['arrived']
+                    if trace_local:
+                        _LOGGER.info('Local retry camera=%s sequence=%s reason=unusable_followup',camera,record['sequence'])
+                self.reset(s,'no_usable_face' if not usable else 'overcrowded_frame')
             return
         covered={id(found[i]) for i in overlapping_indices(found)}
         if len(sessions) == 1 and sessions[0]['anchor'] is None:
@@ -1126,7 +1142,22 @@ class StreamObservations:
             motion_event = record.get('motion_event') if len(usable) == found_count == 1 else None
             motion_track = next((s['track'] for s in fresh if s.get('direct_local')
                                  and s['eid'] == motion_event and not s['st'].get('done')), None)
-            tracks,expired=tracker.update([f for f,_ in usable], record['arrived'], motion_track=motion_track)
+            # The watcher marks a predecessor only for contiguous, distinct
+            # local GPU frames. Consume the reference once, even on a miss.
+            single = local and len(sessions) == len(fresh) == len(usable) == found_count == 1
+            vote = None
+            for s in fresh:
+                previous_vote = s.pop('vote_reference', None)
+                if (single and previous_vote and previous_vote[0] == record.get('local_predecessor')
+                        and previous_vote[1] == s['track'] and not motion_event
+                        and usable[0][1].score >= .65):
+                    vote = previous_vote[1:]
+            trace = {} if single and getattr(self.processor,'timing_diagnostics',False) is True else None
+            tracks,expired=tracker.update([f for f,_ in usable], record['arrived'], motion_track=motion_track,
+                                          vote=vote, diagnostics=trace)
+            if trace and trace.get('reason') != 'matched':
+                _LOGGER.info('Local association camera=%s sequence=%s reason=%s similarity=%s vote_similarity=%s',
+                             camera, record['sequence'], trace['reason'], trace.get('similarity'), trace.get('vote_similarity'))
             self._retire_sightings(camera, expired)
         ambiguous_tracks=set()
         for i,(key,face) in enumerate(tracks):
@@ -1259,13 +1290,27 @@ class StreamObservations:
                                      s['eid'], record['sequence'], frame_delay*1000, elapsed*1000)
                 st['attempts']+=1;st['last_try']=time.time()
                 previous_samples = st.get('stream_samples', 0)
+                previous_count = len(st['decision'].observations) if s.get('direct_local') else 0
                 with self.lock:s['in_sample']=True
                 try:
                     self.processor._process_face(s['eid'],st,image,face,quality=qualities[id(face)],source=SOURCE)
                     if self.valid(s) is not None:
                         continue
-                    admitted = st.get('stream_samples', 0) > previous_samples
-                    self.note(s,'qualifying_sample' if admitted else 'sample_rejected',st.get('stream_reason'))
+                    if s.get('direct_local'):
+                        observations = st['decision'].observations
+                        outcome = (observations[-1]['status'] if len(observations) > previous_count else 'not_counted')
+                        self.note(s,'identity_sample',outcome)
+                        # Only the first actual vote after an unconfirmed
+                        # approach. Never promote an already used reference.
+                        if (single and 'focus_px' in record and not st.get('done')
+                                and outcome == 'recognized_candidate' and previous_count > 0
+                                and qualities[id(face)].score >= .65
+                                and all(o['status'] in ('ambiguous','unknown') for o in observations[:-1])):
+                            reference = np.asarray(face.normed_embedding, dtype=float)
+                            s['vote_reference'] = (record['sequence'],track,reference / np.linalg.norm(reference))
+                    else:
+                        admitted = st.get('stream_samples', 0) > previous_samples
+                        self.note(s,'qualifying_sample' if admitted else 'sample_rejected',st.get('stream_reason'))
                     if st.get('done'):
                         s['state']='recognized' if st.get('best_person') else 'finished'
                         self.note(s,'recognition_complete')

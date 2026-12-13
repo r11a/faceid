@@ -169,9 +169,21 @@ def _growing_approach(path, old, new, shape, *, diagnostics=None):
         return reject('size')
     growth = end_size / size
     delta = b.mean(axis=0) - a.mean(axis=0)
-    if (not 1.1 <= growth[0] <= 1.65 or not 1 <= growth[1] <= 1.65
-            or abs(growth[0] - growth[1]) > .25):
-        return reject('ratio')
+    # A large but gradual approach is still eligible for the clock only.
+    # Require two independently checked legs, each within the original limits.
+    def plausible(ratio):
+        return (1.1 <= ratio[0] <= 1.65 and 1 <= ratio[1] <= 1.65
+                and abs(ratio[0] - ratio[1]) <= .25)
+
+    split = not plausible(growth)
+    middle = len(path) // 2
+    if split:
+        if len(path) < 7 or np.any(growth > 2) or path[-1][0] <= path[0][0]:
+            return reject('ratio')
+        fraction = (path[middle][0] - path[0][0]) / (path[-1][0] - path[0][0])
+        first = 1 + (growth - 1) * fraction
+        if not plausible(first) or not plausible(growth / first):
+            return reject('ratio')
     distance = np.linalg.norm(delta / size)
     if distance > 8:
         return reject('jump')
@@ -198,11 +210,10 @@ def _growing_approach(path, old, new, shape, *, diagnostics=None):
         previous = tick
     fixed = (80, 77, 112, 115)
     result = _continuous_motion(normalized, fixed, fixed, (192, 192))
-    if result == 'appearance' and len(normalized) >= 7:
+    if (result == 'appearance' or (split and result == 'continuous')) and len(normalized) >= 7:
         # A gradual turn can change the endpoint crop despite a complete
         # path. Require two complete overlapping checks around the midpoint.
         # This route can keep time only and always starts identity over.
-        middle = len(normalized) // 2
         for segment in (normalized[:middle+1], normalized[middle:]):
             result = _continuous_motion(segment, fixed, fixed, (192, 192))
             if result != 'continuous':
@@ -533,13 +544,21 @@ class Watcher:
             return []
         return [p for p in self.people if not p.priority_used and self._pending(p)]
 
+    def _retry_due(self):
+        if (self.missing_frame or not self._single_frame or len(self.people) != 1
+                or self.last_frame_at is None or not self._gpu_trial()):
+            return False
+        state = self._event_state(self.people[0])
+        return (not state.get('done') and state.get('retry_at') == self.last_frame_at
+                and 0 <= self.source.clock() - self.last_frame_at <= .5)
+
     def _confirming(self, candidates=None):
         if self.missing_frame or self.state not in ('face', 'faces') or not self._gpu_trial():
             return False
         now = self.source.clock()
         if candidates is None:
             candidates = self._priority_candidates()
-        if candidates:
+        if candidates or self._retry_due():
             return True
         for person in self.people:
             if not person.event or not person.streak or self.source.recognized(person.event):
@@ -628,6 +647,16 @@ class Watcher:
                 or (current_record is not None and not current_record(record))):
             self.no_frame(now)
             return
+        # Only two consecutive, current observations of one visible walker
+        # may use a short-lived reference. Any miss or change breaks the link.
+        predecessor = None
+        if (self._gpu_trial() and self._single_frame and len(self.people) == len(faces) == 1
+                and not self.missing_frame and self.last_frame and self.last_frame_at is not None
+                and self._vote_shape == record['image'].shape[:2]
+                and record['generation'] == self.last_frame[0] and record['sequence'] > self.last_frame[1]
+                and self.last_pts is not None and math.isfinite(record['pts_ms'])
+                and record['pts_ms'] > self.last_pts and 0 < record['arrived'] - self.last_frame_at <= .70):
+            predecessor = self.last_frame[1]
         self.last_frame = (record['generation'], record['sequence'])
         self.last_pts = record.get('pts_ms')
         self.last_backend_generation = current_backend
@@ -643,11 +672,16 @@ class Watcher:
                 self._vote_sizes.clear()
                 self._vote_shape = shape
             if self._gpu_trial():
-                record = dict(record, focus_px=self._focus_px())
+                record = dict(record, focus_px=self._focus_px(),
+                              local_predecessor=predecessor if self._single_frame and len(self.people) == 1 else None)
             with resource_camera_tag(self.camera):
                 self.source.observations.local_frame(self.camera, self.reader, record, faces)
             if self._gpu_trial() and len(self.people) == 1 and self._single_frame:
                 st = self._event_state(self.people[0])
+                if st.get('retry_at') == record['arrived']:
+                    # One replacement burst, with priority only if the new
+                    # image earns a fresh vote after the reset.
+                    self.people[0].priority_used = False
                 px = st.get('first_candidate_px')
                 if (st.get('done') and st.get('recognition_occurrence') == 'arrival'
                         and st.get('local_sample_at') == record['arrived'] and px and px > 0
@@ -747,10 +781,11 @@ class Watcher:
         self._motion_wake = False
         rate = self.rate()
         ceiling = self._ceiling()
-        # Only a real pending vote may take the next distinct frame early.
+        # An isolated failed follow-up gets one quick replacement as well.
         # Probe metadata without copying or decoding; normal admission still
         # checks generation, freshness, sequence, PTS and the pixel digest.
-        if self.last_frame is not None and self._priority_candidates() and hasattr(type(self.reader), 'frame_key'):
+        if (self.last_frame is not None and hasattr(type(self.reader), 'frame_key')
+                and (self._priority_candidates() or self._retry_due())):
             deadline = began + 1.0 / rate
             for _ in range(12):
                 left = deadline - clock()

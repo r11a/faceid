@@ -20,6 +20,35 @@ class FaceTrackerTests(unittest.TestCase):
         self.assertEqual(len(set(ids)), 10)
         self.assertTrue(all(re.fullmatch(r'faceid-[0-9a-f]{32}', value) for value in ids))
 
+    def test_vote_anchor_cannot_override_competition_missing_subject_or_bad_motion(self):
+        for case in ('competing', 'absent', 'moved', 'missing', 'duplicate', 'ambiguous', 'time'):
+            tracker = FaceTracker()
+            initial = [face()]
+            if case=='competing':
+                initial.append(face((.6,.8,0), x=5))
+            if case=='ambiguous':
+                initial.append(face((.6,0,.8), x=5))
+            first, _ = tracker.update(initial,0)
+            key=first[0][0]
+            if case=='absent':
+                tracker.update([], .1)
+            current=face((.58,.815,0), x=500 if case=='moved' else 3)
+            subjects = [current,face((.59,.81,0))] if case=='duplicate' else [current]
+            updated,_=tracker.update(subjects, 1. if case=='time' else .3,
+                                     vote=('unknown' if case=='missing' else key,np.array([.8,.6,0.])))
+            self.assertNotIn(key, [k for k,_ in updated], case)
+
+    def test_tracking_diagnostics_distinguish_motion_similarity_and_competition(self):
+        for expected, old, new in [('motion',[face()], face(x=400)),
+                                   ('similarity',[face()],face((0.,1.,0.))),
+                                   ('margin',[face((.8,.6,0)),face((.8,-.6,0))],face())]:
+            track = FaceTracker()
+            track.update(old,0)
+            d={}
+            track.update([new],.25,diagnostics=d)
+            self.assertEqual(d['reason'],expected)
+            self.assertNotIn('embedding',d)
+
     def test_detection_order_and_crossing_do_not_swap_people(self):
         tracker = FaceTracker()
         first, _ = tracker.update([face(x=0), face((0, 1, 0), x=180)], 0)

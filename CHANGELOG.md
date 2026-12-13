@@ -1,3 +1,11 @@
+## 7.6.3 - Local recognition continuity and bounded retry (testing)
+
+- A camera with a single local GPU subject can request one quick replacement after a rejected follow-up. The rejected frame clears previous votes. The retry must earn its own match and confirmation on different frames.
+- For an uninterrupted local approach, the first matching image after an uncertain initial view can serve as a one-turn tracking reference for the next clear frame. It requires strong direct similarity, plausible motion and no competing track. It never changes the original prototype or combines different tracks.
+- A fast change of scale can preserve the start time only when both parts of a continuous motion path pass independently. This recovery restarts identity collection.
+- Timing logs distinguish night image rejection reasons, track association outcomes, evidence resets and retries. Local session timelines distinguish identity observations from liveness checks.
+- No changes to gallery thresholds, required confirmations, entry decisions, camera trust or liveness settings.
+
 ## 7.6.2 - Night recognition and approach continuity (testing)
 
 - Local-only native recognition can evaluate a single well-lit, sharp face below the night size limit. It must meet strict image quality and pose checks and the larger of 32 px and the camera's daytime minimum. Resources shows the conditional floor. Other sources, shadow mode and entry decisions keep their previous rules.
