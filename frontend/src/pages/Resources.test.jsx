@@ -74,6 +74,16 @@ describe("resources", () => {
       headers: { "Content-Type": "application/json", "X-FaceID-Setup": "1" }, body: JSON.stringify({ enabled: true }) });
   });
 
+  it("explains the lighting override only on isolated native streams", async () => {
+    const camera = view.cameras[1];
+    resources.resources = resource({ ...view, cameras: ["local_only","required"].map(mode => ({
+      ...camera, camera:mode, config:{...camera.config,event_source:"native",liveness_mode:mode,
+        min_face_px:48,night_min_face_px:84}
+    })) });
+    await act(() => { renderer = create(<ResourcesPage />); });
+    expect(text(renderer.root).split("לפי תאורת הפנים")).toHaveLength(2);
+  });
+
   it("page shows a loading state instead of crashing while hidden", async () => {
     resources.resources = { data: null, loading: false, error: null, reload: vi.fn() };
     await act(() => { renderer = create(<ResourcesPage />); });

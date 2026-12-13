@@ -147,6 +147,47 @@ def _set_watcher_frame(reader, *, generation, sequence):
                           'image': np.full((108, 192, 3), sequence, dtype=np.uint8)}
 
 
+@pytest.mark.parametrize('invalid,expected', [(None, 8), ('aged', 13), ('generation', 13),
+                                               ('pts', 13), ('multiple', 13)])
+def test_pending_local_only_holds_one_fresh_image_through_gpu_wait(monkeypatch, invalid, expected):
+    from concurrent.futures import ThreadPoolExecutor
+    w, source = watcher(liveness_mode='local_only')
+    source.clock = time.monotonic
+    engine = test_engine.EngineTests().make_engine()
+    engine.native_device = 'GPU.0'
+    source.processor = SimpleNamespace(engine=engine, events={})
+    w.reader = LiveFrameReader(URL)
+    monkeypatch.setattr(LiveFrameReader, "gpu_decoding", True)
+    now = time.monotonic()
+    w.frame(ONE, SHAPE, now-.25, 100)
+    w.last_frame, w.last_pts = (1,7), 700
+    state = dict(direct_local=True, local_only=True, local_sample_at=w.last_frame_at,
+                 decision=SimpleNamespace(observations=[{'status':'recognized_candidate'}]))
+    source.processor.events[w.active] = state
+    if invalid == 'multiple':
+        w._single_frame = False
+    _set_watcher_frame(w.reader, generation=1, sequence=8)
+    if invalid == 'pts':
+        w.reader.decoded['pts_ms'] = 700
+    if invalid == 'aged':
+        w.reader.decoded['arrived'] -= .65
+        w.last_frame_at -= .65
+        state['local_sample_at'] = w.last_frame_at
+    monkeypatch.setattr(engine, '_detect_faces', lambda image: [int(image[0,0,0])])
+    def detect():
+        with engine.local_gpu_work(pending=True):
+            return w._detect(engine, confirming=True)
+    with ThreadPoolExecutor(1) as pool:
+        with engine.model_work():
+            result = pool.submit(detect)
+            with engine._lock._condition:
+                assert engine._lock._condition.wait_for(lambda:engine._lock._live_waiters == 1,timeout=2)
+            _set_watcher_frame(w.reader, generation=2 if invalid == 'generation' else 1, sequence=13)
+        record, faces, _ = result.result(timeout=2)
+    assert faces == [expected]
+    assert bool(record.get('buffered_followup')) == (expected == 8)
+
+
 def test_native_reads_the_latest_frame_after_real_inference_wait(monkeypatch):
     w, source = watcher()
     source.clock, source.wall = time.monotonic, time.time

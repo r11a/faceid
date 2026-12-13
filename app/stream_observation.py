@@ -441,6 +441,8 @@ class StreamObservations:
         if self.valid(session) is not None:return False
         reader=session['reader'];proof=session['st'].get('stream_proof')
         if proof and (reader is None or reader.generation!=proof.get('generation')):return False
+        if proof and 'buffered_at' in proof and not 0 <= time.monotonic()-proof['buffered_at'] <= 1:
+            return False
         if proof and proof.get('box_epoch') is not None and proof['box_epoch'] != session.get('box_epoch', 0):
             return False
         return reader is not None and reader.frame_record() is not None
@@ -840,7 +842,13 @@ class StreamObservations:
         trace_local = detected is not None and getattr(self.processor, 'timing_diagnostics', False) is True
         diagnostics={} if trace_local or capture_active(self.processor,camera) else None
         usable=usable_faces(image,found,sessions[0]['profile'],
-            min_face_px=self.processor.min_face_px,min_quality=self.processor.min_face_quality,diagnostics=diagnostics)
+            min_face_px=self.processor.min_face_px,min_quality=self.processor.min_face_quality,diagnostics=diagnostics,
+            local_lighting=detected is not None and len(sessions) == 1 and sessions[0]['direct_local'])
+        if trace_local and found:
+            _LOGGER.info('Local input camera=%s sequence=%s minimum_px=%s largest_px=%s lit_night=%s buffered=%s',
+                         camera, record['sequence'], diagnostics.get('minimum_face_px'),
+                         diagnostics.get('largest_face_px'), diagnostics.get('lit_night', False),
+                         record.get('buffered_followup', False))
         for s in fresh:
             capture_emit(self.processor,s['eid'],camera,'association_candidates',**(diagnostics or {}))
         if not usable or len(usable)>4:
@@ -1234,6 +1242,11 @@ class StreamObservations:
                 st['walk_sample_at'] = s['wall_started'] + (record['arrived'] - s['started'])
                 st['stream_proof']={'session':s['token'],'generation':record['generation'],'track':track,
                                     'box_epoch':box_epoch if rule == 'frigate_box' and s.get('source') != event_sources.NATIVE else old_proof.get('box_epoch')}
+                if record.get('buffered_followup') and s.get('direct_local'):
+                    st['stream_proof']['buffered_at'] = record['arrived']
+                    if not self.processing_valid(s):
+                        self.reset(s, 'expired_followup')
+                        continue
                 if rule == 'anchor' and s['source'] == event_sources.FRIGATE:
                     st['archive_live_reference'] = s['anchor'].copy()
                 if s.get('direct_local') and not st['attempts']:

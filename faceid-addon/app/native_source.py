@@ -150,7 +150,7 @@ def _continuous_motion(path, old, new, shape):
     return 'continuous'
 
 
-def _growing_approach(path, old, new, shape):
+def _growing_approach(path, old, new, shape, *, diagnostics=None):
     """Check motion on a common scale, for the visit clock only.
 
     Never feed these crops to recognition. Even a similar-looking replacement
@@ -160,13 +160,21 @@ def _growing_approach(path, old, new, shape):
     scale = np.array([w / shape[1], h / shape[0]])
     a, b = (np.asarray(box).reshape(2, 2) * scale for box in (old, new))
     size, end_size = a[1] - a[0], b[1] - b[0]
-    if np.any(size < 12) or np.any(end_size > 128):
+    def reject(reason):
+        if diagnostics is not None:
+            diagnostics['reason'] = reason
         return False
+
+    if np.any(size < 10) or np.any(end_size > 128):
+        return reject('size')
     growth = end_size / size
     delta = b.mean(axis=0) - a.mean(axis=0)
     if (not 1.1 <= growth[0] <= 1.65 or not 1 <= growth[1] <= 1.65
-            or abs(growth[0] - growth[1]) > .25 or np.linalg.norm(delta / size) > 8):
-        return False
+            or abs(growth[0] - growth[1]) > .25):
+        return reject('ratio')
+    distance = np.linalg.norm(delta / size)
+    if distance > 8:
+        return reject('jump')
 
     # Interpolate the expected crop by time, not frame number. Verify the
     # texture and competing matches at each step using the ordinary path test.
@@ -178,18 +186,28 @@ def _growing_approach(path, old, new, shape):
         dt = tick - previous
         if (image.shape != (h, w) or not duration > 0 or not start <= tick <= start+duration
                 or (normalized and not 0 < dt <= .27)
-                or np.linalg.norm(delta / size) * dt / duration > 1.5):
-            return False
+                or distance * dt / duration > 1.5):
+            return reject('gap')
         box = a + (b-a) * ((tick-start) / duration)
         if np.any(box[0] < 1) or np.any(box[1] >= (w-1, h-1)):
-            return False
+            return reject('edge')
         x, y = box.mean(axis=0)
         sx, sy = (32, 38) / (box[1]-box[0])
         matrix = np.float32([[sx, 0, 96-sx*x], [0, sy, 96-sy*y]])
         normalized.append((tick, cv2.warpAffine(image, matrix, (192, 192))))
         previous = tick
     fixed = (80, 77, 112, 115)
-    return _continuous_motion(normalized, fixed, fixed, (192, 192)) == 'continuous'
+    result = _continuous_motion(normalized, fixed, fixed, (192, 192))
+    if result == 'appearance' and len(normalized) >= 7:
+        # A gradual turn can change the endpoint crop despite a complete
+        # path. Require two complete overlapping checks around the midpoint.
+        # This route can keep time only and always starts identity over.
+        middle = len(normalized) // 2
+        for segment in (normalized[:middle+1], normalized[middle:]):
+            result = _continuous_motion(segment, fixed, fixed, (192, 192))
+            if result != 'continuous':
+                return reject('turn_' + result)
+    return result == 'continuous' or reject(result)
 
 
 class _Person:
@@ -227,6 +245,7 @@ class Watcher:
         self.skipped = 0
         self.missing_frame = False
         self.last_frame = None      # (generation, sequence)
+        self.last_pts = None
         self.last_backend_generation = None
         self.last_frame_at = None
         self.started_at = None
@@ -322,12 +341,12 @@ class Watcher:
                     and state.get('local_sample_at') == self.last_frame_at)
 
     def _motion(self, person, face, shape, previous, arrival):
-        # A distant walker may have a valid embedding before a qualifying
-        # gallery match. Require a fresh associated sample on this same track.
+        # A lone approach can start below the quality floor. Never carry
+        # identity across such a gap, even if the motion is continuous.
         state = self._event_state(person)
         if (not self._gpu_trial() or not self._single_frame or not person.streak
                 or self.missing_frame or state.get('done') or not state.get('direct_local')
-                or not state.get('local_only') or state.get('local_sample_at') != previous):
+                or not state.get('local_only') or self._vote_shape != shape[:2]):
             return 'ineligible'
         if previous is None or not .35 <= arrival - previous <= ABSENCE_MAX_GAP:
             return 'interval'
@@ -339,8 +358,13 @@ class Watcher:
             return 'missing_path'
         box = _bbox(face)
         result = _continuous_motion(path, person.bbox, box, shape)
-        if result == 'scale' and _growing_approach(path, person.bbox, box, shape):
+        if result == 'continuous' and state.get('local_sample_at') != previous:
             return 'approach_restart'
+        if result == 'scale':
+            details = {}
+            if _growing_approach(path, person.bbox, box, shape, diagnostics=details):
+                return 'approach_restart'
+            return 'scale_' + details['reason']
         return result
 
     def frame(self, faces, shape, now, frame_time, image=None, arrived=None):
@@ -545,6 +569,18 @@ class Watcher:
             return (not self.stop_event.is_set()
                     and (record['generation'], record['sequence']) != self.last_frame)
 
+        # Hold one reference for a real, single local vote only. Keep draining
+        # the decoder. Ordinary scans still select the latest image after waiting.
+        preferred = None
+        if (confirming and self.last_frame and self.last_pts is not None and self._single_frame
+                and len(self.people) == 1 and self._priority_candidates()
+                and hasattr(type(self.reader), 'record_is_current')):
+            candidate = self.reader.frame_record()
+            if (candidate and candidate['generation'] == self.last_frame[0]
+                    and candidate['sequence'] > self.last_frame[1]
+                    and 0 < candidate['arrived'] - self.last_frame_at <= .70
+                    and math.isfinite(candidate['pts_ms']) and candidate['pts_ms'] > self.last_pts):
+                preferred = candidate
         queued = time.perf_counter()
         live_work = getattr(engine, 'live_work', None)
         wakeup_work = getattr(engine, "wakeup_work", None)
@@ -556,7 +592,8 @@ class Watcher:
         with resource_camera_tag(self.camera), scheduled:
             detect_record = getattr(engine, 'detect_frame_record', None)
             if detect_record is not None:
-                record, faces = detect_record(self.reader, admit=admit)
+                selection = {'preferred': preferred} if preferred is not None else {}
+                record, faces = detect_record(self.reader, admit=admit, **selection)
             else:
                 record = self.reader.frame_record()
                 faces = []
@@ -592,6 +629,7 @@ class Watcher:
             self.no_frame(now)
             return
         self.last_frame = (record['generation'], record['sequence'])
+        self.last_pts = record.get('pts_ms')
         self.last_backend_generation = current_backend
         motion_event = self.frame(faces, record['image'].shape, now, self.source.wall() - (now - record['arrived']),
                                   record['image'], record['arrived'])

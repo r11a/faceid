@@ -162,6 +162,23 @@ class SchedulerTest(unittest.TestCase):
         lock._queue[3] = dict(kind='recognition', arrived=10.15)
         self.assertEqual(lock._next(10.2), 3)
 
+    def test_pending_deadlines_order_fresh_votes_without_bypassing_deferred_scan(self):
+        lock = InferenceLock()
+        lock._queue = {1: dict(kind='confirmation', arrived=10., pending=True, urgent_at=10.9),
+                       2: dict(kind='confirmation', arrived=10.1, pending=True, urgent_at=10.5),
+                       3: dict(kind='confirmation', arrived=10.2, pending=True, speculative=True)}
+        self.assertEqual(lock._next(10.3), 2)
+        lock._queue[4] = dict(kind='wakeup', arrived=10., deferred=True)
+        self.assertEqual(lock._next(10.35), 4)
+
+    def test_deferred_real_vote_precedes_deferred_speculation_only(self):
+        lock = InferenceLock()
+        lock._queue = {1: dict(kind='confirmation', arrived=10., pending=True, speculative=True, deferred=True),
+                       2: dict(kind='confirmation', arrived=10.1, pending=True, deferred=True)}
+        self.assertEqual(lock._next(10.2), 2)
+        lock._queue[2]['deferred'] = False
+        self.assertEqual(lock._next(10.2), 1)
+
     def test_continuity_deadline_can_precede_a_scan_only_once(self):
         lock = InferenceLock()
         lock._queue = {1: dict(kind='wakeup', arrived=10.),

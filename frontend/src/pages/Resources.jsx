@@ -139,7 +139,9 @@ function CameraRow({ camera, max, reload }) {
       <div><dt>Restream</dt><dd dir="ltr">{c.restream || "—"}{c.restream_chosen ? " ✓" : ""}</dd></div>
       <div><dt>פענוח פעיל</dt><dd>{{ gpu: "GPU", cpu: "מעבד", mixed: "GPU ומעבד" }[camera.decoder] || "—"}</dd></div>
       <div><dt>הגדרות פענוח</dt><dd>{decode.gpu_decode ? "GPU" : "מעבד"} · {decode.decode_width || "רוחב מקורי"} · כל {decode.decode_step} ({decode.source === "camera" ? "מצלמה" : "כללי"})</dd></div>
-      <div><dt>פנים מינימום</dt><dd>{c.min_face_px ?? "—"} / לילה {c.night_min_face_px ?? "—"} px</dd></div>
+      <div><dt>פנים מינימום</dt><dd>{c.min_face_px ?? "—"} / לילה {c.night_min_face_px ?? "—"} px
+        {c.event_source === "native" && c.liveness_mode === "local_only" && !c.native_shadow &&
+          c.night_min_face_px > Math.max(32, c.min_face_px) && <small> · לפי תאורת הפנים, עד מינימום {Math.max(32, c.min_face_px)} px בתמונה חדה</small>}</dd></div>
       <div><dt>מצב זיהוי</dt><dd>{MODES[c.recognition_mode] || c.recognition_mode || "—"}{c.fast_recognition ? " · מהיר" : ""}</dd></div>
       <div><dt>חיוּת</dt><dd>{c.liveness_mode === "local_only" ? "כבויה · זיהוי מקומי בלבד" : c.liveness_mode || "—"}</dd></div>
       <div><dt>בשימוש</dt><dd>{consumers.length ? consumers.join(", ") : "—"}</dd></div>

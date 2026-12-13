@@ -171,9 +171,14 @@ class InferenceLock:
             # after continuity deadlines. Never chain past a deferred waiter.
             pending = [t for t, w in self._queue.items() if w.get('pending')]
             if pending:
-                # Actual identity follow-ups precede speculative image-quality
-                # hints. Within either class keep FIFO and the same deferral cap.
-                return min(pending, key=lambda t: (self._queue[t].get('speculative', False), t))
+                # Closest continuity deadline first among real votes. An
+                # embedding already in progress needs no second detector.
+                def due(t):
+                    w = self._queue[t]
+                    deadline = w.get('urgent_at')
+                    return (w.get('speculative', False), w.get('pair') is None,
+                            deadline if deadline is not None else float('inf'), t)
+                return min(pending, key=due)
         best = None
         for ticket, waiter in self._queue.items():
             rank = _RANK[waiter["kind"]]
@@ -188,6 +193,12 @@ class InferenceLock:
             if best is None or (rank, not motion, ticket) < best:
                 best = (rank, not motion, ticket)
         rank, _, ticket = best
+        # Give the deferred slot to an actual deferred vote first. No new
+        # request may jump the queue and overdue scans keep their priority.
+        selected = self._queue[ticket]
+        if selected.get('deferred') and selected.get('speculative'):
+            ticket = next((t for t, w in self._queue.items() if w.get('deferred')
+                           and w.get('pending') and not w.get('speculative')), ticket)
         kind = self._queue[ticket]["kind"]
         if kind == WAKEUP and rank >= 0 and self._live_reservations:
             return None                 # a recognition sample is between its model calls
@@ -800,7 +811,7 @@ class FaceEngine:
         # Liveness shares the same scheduler as detection/embedding.
         return self._lock
 
-    def detect_frame_record(self, reader, *, admit=None):
+    def detect_frame_record(self, reader, *, admit=None, preferred=None):
         """Admit latest distinct input after scheduling, before costly detection.
 
         Local arrival age applies when processing starts, not after inference.
@@ -810,7 +821,13 @@ class FaceEngine:
         queued = time.perf_counter()
         with self._lock("detect"):
             scheduled = time.perf_counter()
-            record = reader.frame_record()
+            if (preferred is not None and self._lock._kind() == CONFIRMATION
+                    and getattr(self._lock._local, 'pending', False)
+                    and 0 <= time.monotonic() - preferred['arrived'] <= .50
+                    and reader.record_is_current(preferred)):
+                record = dict(preferred, buffered_followup=True)
+            else:
+                record = reader.frame_record()
             with self._metrics_lock:
                 self._stream_frame_requests += 1
             started = time.monotonic()
