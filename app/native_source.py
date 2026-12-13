@@ -24,6 +24,8 @@ import threading
 import time
 from contextlib import nullcontext
 
+import numpy as np
+
 from . import event_sources, live_frames
 from .camera_profiles import MAX_NATIVE_CAMERAS, TRIGGER_FPS
 from .resources import camera_tag as resource_camera_tag
@@ -38,6 +40,7 @@ ABSENCE_MAX_GAP = 1.5  # allow scheduling jitter at the one-Hz active rate
 UPDATE_SECONDS = 0.5   # box refresh while the face stays
 BOX_WIDEN = 0.5        # face box grows by half its size on each side
 CPU_FPS = 2.0          # checks per second at most without a GPU (S4.2)
+IDLE_FPS = 1.0         # only after continuous trusted absence
 EVENT_FPS = 1.0        # while an event is open the pipeline does the face work; the trigger
                        # only watches for a second face or the face leaving (S4.2)
 MAX_CAMERAS = MAX_NATIVE_CAMERAS
@@ -103,6 +106,7 @@ class Watcher:
         self.reader = None
         self.stop_event = threading.Event()
         self.thread = None
+        self._idle_view = None
         self.people = []
         self.empty_since = None
         self.skipped = 0
@@ -176,7 +180,8 @@ class Watcher:
             return
         arrival = now if arrived is None else arrived
         if self.last_frame_at is not None and not 0 <= arrival - self.last_frame_at <= ABSENCE_MAX_GAP:
-            self.empty_since = None
+            # A fresh frame after a scheduler stall cannot confirm a prior face or absence.
+            self.end('stream_unavailable', now)
         self.last_frame_at = arrival
         door = self._door_faces(faces, shape)
         pairs, crossed, new = self._match(door)
@@ -215,6 +220,7 @@ class Watcher:
             self.empty_since = now
         elif now - self.empty_since >= HOLD_SECONDS:
             self.source.release(self.camera)
+            self._idle_view = self._preview(image) if image is not None else None
 
     def no_frame(self, now):
         """No new frame this turn: after STALE_SECONDS the stream counts as unavailable."""
@@ -359,13 +365,52 @@ class Watcher:
                     if not self.stop_event.is_set():
                         self.end('trigger_error')
                 self.stop_event.wait(1.0)
-            self.stop_event.wait(max(0.0, 1.0 / self.rate() - (clock() - began)))
+            self._wait_next(began, clock)
+
+    @staticmethod
+    def _preview(image):
+        # Sparse green samples, copied so an idle camera never pins a full HD frame.
+        h, w = image.shape[:2]
+        return image[::max(1, h // 72), ::max(1, w // 128), 1].astype(np.int16)
+
+    def _motion_hint(self, image):
+        previous = self._idle_view
+        if previous is None or image is None:
+            return True
+        current = self._preview(image)
+        return (current.shape != previous.shape or
+                np.count_nonzero(np.abs(current - previous) >= 20) >= 12)
+
+    def _wait_next(self, began, clock):
+        # Motion can only request an earlier normal inference. No sampled
+        # pixels are used for identity, presence, absence or liveness.
+        rate = self.rate()
+        ceiling = self._ceiling()
+        if (self.empty_since is not None and self._idle_view is not None
+                and rate < ceiling and not self.people and self.reader is not None):
+            probe_at = began + max(0.25, 1.0 / ceiling)
+            if self.stop_event.wait(max(0.0, probe_at - clock())):
+                return
+            try:
+                record = self.reader.frame_record()
+                if record is None or self._motion_hint(record.get('image')):
+                    return
+            except Exception:
+                log.debug('Motion preview unavailable for %s', self.camera, exc_info=True)
+                return
+        self.stop_event.wait(max(0.0, began + 1.0 / rate - clock()))
+
+    def _ceiling(self):
+        return self.fps if getattr(self.reader, "gpu_decoding", False) else min(self.fps, CPU_FPS)
 
     def rate(self):
-        """Checks per second now: the camera's setting, capped without a GPU and during an event."""
-        fps = self.fps if getattr(self.reader, "gpu_decoding", False) else min(self.fps, CPU_FPS)
+        """Keep the configured ceiling for acquisition and confirmation, slow down when clear."""
+        fps = self._ceiling()
+        empty_since, arrived = self.empty_since, self.last_frame_at
         if self.active is not None and not self.shadow:
             fps = min(fps, EVENT_FPS)
+        elif empty_since is not None and arrived is not None and arrived - empty_since >= HOLD_SECONDS:
+            fps = min(fps, IDLE_FPS)
         return fps
 
     def report(self):

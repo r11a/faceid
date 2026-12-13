@@ -18,12 +18,13 @@ def test_full_configuration_rejects_new_native_and_shadow_without_displacement(t
     store = CameraProfiles(tmp_path / "profiles.json")
     store.add_direct_camera("yard", URL)
     store.add_direct_camera("side", URL)
+    store.add_direct_camera("lobby", URL)
     store.update("ahead", min_face_px=40, role="entry", observation_source="frigate_restream")
-    with pytest.raises(ValueError, match="2"):
+    with pytest.raises(ValueError, match="3"):
         store.set_wakeup("ahead", event_source="frigate", native_shadow=True)
-    with pytest.raises(ValueError, match="2"):
+    with pytest.raises(ValueError, match="3"):
         store.add_direct_camera("a", URL)
-    assert store.direct_cameras() == ["side", "yard"]
+    assert store.direct_cameras() == ["lobby", "side", "yard"]
     assert not store.get("ahead")["native_shadow"]
     store.remove_direct_camera("side")
     assert store.set_wakeup("ahead", native_shadow=True)["native_shadow"]
@@ -33,6 +34,7 @@ def test_legacy_over_capacity_keeps_existing_watchers_and_reports_waiting_camera
     store = CameraProfiles(tmp_path / "profiles.json")
     store.add_direct_camera("yard", URL)
     store.add_direct_camera("side", URL)
+    store.add_direct_camera("lobby", URL)
     source = NativeSource(Mock(), SimpleNamespace(camera_profiles=store))
     source.sync()
     existing = dict(source.watchers)
@@ -44,7 +46,7 @@ def test_legacy_over_capacity_keeps_existing_watchers_and_reports_waiting_camera
     assert source.report()["ahead"]["state"] == "capacity"
     store.remove_direct_camera("side")
     source.sync()
-    assert set(source.watchers) == {"yard", "ahead"}
+    assert set(source.watchers) == {"yard", "ahead", "lobby"}
 
 
 def test_default_recognized_event_allows_next_arrival():
@@ -93,6 +95,47 @@ def test_watcher_rate_follows_live_decoder():
     assert w.rate() == 2
     w.reader.gpu_decoding = True
     assert w.rate() == 8
+
+
+@pytest.mark.parametrize('gpu,configured,peak', [(False, 8, 2), (True, 8, 8), (True, 1.5, 1.5), (True, 1, 1)])
+def test_idle_rate_recovers_on_first_face_without_early_wake(gpu, configured, peak):
+    w, source = watcher(trigger_fps=configured)
+    w.reader = SimpleNamespace(gpu_decoding=gpu)
+    for t in (0, 1):
+        w.frame([], SHAPE, t, t)
+        assert w.rate() == peak
+    w.frame([], SHAPE, 2, 2)
+    assert w.report()['fps'] == 1
+    assert source.released == ['door']
+    w.frame(ONE, SHAPE, 3, 3)
+    assert w.rate() == peak and not source.sent
+    w.frame(ONE, SHAPE, 3 + 1/peak, 3 + 1/peak)
+    assert w.rate() == 1 and w.active is not None
+
+
+def test_idle_ends_on_small_face_or_interrupted_absence():
+    w, source = watcher()
+    for t in (0, 1, 2):
+        w.frame([], SHAPE, t, t)
+    w.frame([SimpleNamespace(bbox=[10, 10, 30, 30])], SHAPE, 3, 3)
+    assert w.rate() == 2 and not w.people
+    for t in (4, 5, 6):
+        w.frame([], SHAPE, t, t)
+    assert w.rate() == 1
+    w.no_frame(6.5)
+    assert w.rate() == 2 and w.empty_since is None
+    assert source.released == ['door', 'door']
+
+
+def test_scheduler_stall_breaks_face_continuity_without_rearming():
+    w, source = watcher()
+    w.frame(ONE, SHAPE, 0, 0)
+    w.frame(ONE, SHAPE, 2, 2)
+    assert not source.sent
+    w.frame(ONE, SHAPE, 2.5, 2.5)
+    w.frame(ONE, SHAPE, 5, 5)
+    assert [event['kind'] for event in source.sent] == ['new', 'end']
+    assert not source.released and w.active is None
 
 
 def _set_watcher_frame(reader, *, generation, sequence):
@@ -283,3 +326,34 @@ def test_removed_watcher_cannot_acquire_after_release(tmp_path):
     assert not thread.is_alive()
     pool.acquire_observation.assert_not_called()
     pool.release_observation.assert_called_once_with("door")
+
+
+def test_idle_motion_only_advances_detection_and_never_counts_as_a_face():
+    w, source = watcher(trigger_fps=2)
+    image = np.zeros((1080,1920,3), np.uint8)
+    for t in (0,1,2):
+        w.frame([], image.shape, t, t, image)
+    assert not w._motion_hint(image.copy())
+    image[300:520, 400:590] = 128
+    assert w._motion_hint(image)
+    assert not source.sent and w.active is None and not w.people
+    assert w._motion_hint(image[:540])
+    w.frame(ONE, SHAPE, 2.5, 2.5)
+    assert not source.sent
+
+def test_idle_wait_respects_explicit_ceiling_and_stops_on_motion():
+    w, _ = watcher(trigger_fps=2)
+    w.reader = Mock(gpu_decoding=True)
+    image = np.zeros((120,160,3), np.uint8)
+    for t in (0,1,2):
+        w.frame([], image.shape, t, t, image)
+    w.reader.frame_record.return_value = {'image':image+80}
+    w.stop_event = Mock()
+    w.stop_event.wait.return_value = False
+    w._wait_next(2, lambda:2.1)
+    assert w.stop_event.wait.call_count == 1
+    assert w.stop_event.wait.call_args.args[0] == pytest.approx(.4)
+    w.fps = 1
+    w.stop_event.wait.reset_mock()
+    w._wait_next(2, lambda:2.1)
+    assert w.stop_event.wait.call_args.args[0] == pytest.approx(.9)

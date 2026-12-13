@@ -82,7 +82,7 @@ export function ResourceDial({ view }) {
           <span><i className="resource-dot" style={{ background: RING_COLORS[index] || "var(--muted)" }} />{camera.camera}</span><b>{num(camera.share_pct)}%</b>
           <small>מעבד {num(camera.decode_cpu_pct)}% ליבה · מנוע {num(camera.engine_pct)}%{gpuVideo(camera) != null ? ` · פענוח GPU ${num(gpuVideo(camera))}%` : ""}</small></div>)}
       {data?.native_test && <div className="resource-dial-row"><span>בדיקת גלאי</span><small>{num(data.native_test.cpu_pct)}% ליבה</small></div>}
-      <small className="resource-dial-note">טבעת לכל מצלמה פעילה: אורכה הוא חלק המצלמה מעבודת FaceID (פענוח + מנוע זיהוי). במרכז: FaceID מכלל {data?.cores || "—"} הליבות; GPU: {data?.igpu_busy_pct != null ? "כל ה־iGPU (כולל Frigate)" : "פענוח של FaceID"}.</small>
+      <small className="resource-dial-note">טבעת לכל מצלמה פעילה: אורכה הוא חלק המצלמה מעבודת FaceID (פענוח + מנוע זיהוי). במרכז: FaceID מכלל {data?.cores || "—"} הליבות; GPU: {data?.igpu_busy_pct != null ? "זמן מחוץ לשינה עמוקה (RC6) בכל השרת" : "פענוח של FaceID"}.</small>
     </div>}
   </aside>;
 }
@@ -202,7 +202,7 @@ export function ResourcesPage() {
       <div className="metrics-grid">
         <Metric icon={Cpu} label="FaceID מעבד" value={data.faceid_cpu_pct == null ? "—" : `${coreShare(data.faceid_cpu_pct, data.cores)}%`} note={`${num(data.faceid_cpu_pct)}% ליבה מתוך ${data.cores} ליבות`} />
         <Metric icon={Cpu} label="כל השרת" value={data.system_cpu_pct == null ? "—" : `${num(data.system_cpu_pct)}%`} note="כולל Frigate ו־Home Assistant" tone="turquoise" />
-        <Metric icon={Gauge} label="iGPU כולל" value={data.igpu_busy_pct == null ? "לא זמין" : `${num(data.igpu_busy_pct)}%`} note="כולל Frigate" tone="blue" />
+        <Metric icon={Gauge} label="iGPU מחוץ למצב שינה" value={data.igpu_busy_pct == null ? "לא זמין" : `${num(data.igpu_busy_pct)}%`} note="כל השרת · זמן מחוץ ל־RC6, כולל Frigate" tone="blue" />
         <Metric icon={Gauge} label="GPU של FaceID" value={data.faceid_gpu ? `${num(data.faceid_gpu.render)}%` : "—"} note="מודלים (render)" tone="blue" />
         <Metric label="FaceID אחר" value={`${num(data.faceid_other_cpu_pct)}% ליבה`} note={`מנוע זיהוי, ממשק ורקע · ללא מצלמה ${num(data.other_recognition_ms_per_s)} ms/ש׳`} tone="red" />
       </div>

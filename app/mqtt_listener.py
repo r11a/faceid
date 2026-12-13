@@ -13,7 +13,8 @@ import queue
 import threading
 import time
 from contextlib import nullcontext
-from collections import deque
+from collections import OrderedDict, deque
+from statistics import median
 
 import paho.mqtt.client as mqtt
 import requests
@@ -35,7 +36,7 @@ from .continuous_recognition import ContinuousRecognition
 from .stream_observation import StreamObservations, SOURCE as STREAM_SOURCE
 from .media_errors import ClipNotReady
 from .recognition_capture import RecognitionCapture, emit as capture_emit, preview as capture_preview, active as capture_active
-from .camera_profiles import profile_capture_fields
+from .camera_profiles import MAX_NATIVE_CAMERAS, profile_capture_fields
 
 from .timing import stage as timing_stage, frame_wait as timing_frame_wait
 from .resources import camera_tag as resource_camera_tag
@@ -75,6 +76,7 @@ class EventProcessor:
         self._deferred_jobs = {}
         self._timing_lock = threading.Lock()
         self._timings = {}
+        self._native_live_timings = OrderedDict()
         self.events: dict[str, dict] = {}  # event_id -> Zustand
         self.mqtt_diagnostics = MQTTDiagnostics()
         self.recognition_capture = RecognitionCapture(self)
@@ -627,12 +629,41 @@ class EventProcessor:
         with self._timing_lock:
             self._timings.setdefault(stage, deque(maxlen=128)).append(max(0.0, seconds) * 1000)
 
+    def _record_recognition_timing(self, eid, st, source, live_capture):
+        # Stream sessions reuse this clock field at session creation, including
+        # native wake-ups where there is no MQTT message.
+        start = st.get("mqtt_received_monotonic")
+        if start is None:
+            return
+        elapsed = st["confirmed_monotonic"] - start
+        if st.get("native_event"):
+            if not live_capture or source != STREAM_SOURCE or not math.isfinite(elapsed) or elapsed < 0:
+                return
+            stage = "native_live_to_recognition"
+            camera = st["camera"]
+            with self._timing_lock:
+                self._native_live_timings.setdefault(camera, deque(maxlen=128)).append(elapsed * 1000)
+                self._native_live_timings.move_to_end(camera)
+                if len(self._native_live_timings) > MAX_NATIVE_CAMERAS:
+                    self._native_live_timings.popitem(last=False)
+        else:
+            stage = "mqtt_to_recognition"
+            self.record_timing(stage, elapsed)
+        capture_emit(self, eid, st['camera'], stage, source=source, duration_ms=elapsed * 1000)
+        if getattr(self, "timing_diagnostics", False) is True:
+            log.info("timing event=%s stage=%s elapsed_ms=%.1f", eid, stage, elapsed * 1000)
+
     def performance(self):
+        def summarize(samples):
+            return {name: {"samples": len(values), "p50_ms": round(median(values), 2),
+                           "p95_ms": round(values[math.ceil(len(values)*.95)-1], 2)}
+                    for name, values in samples.items()}
+
         with self._timing_lock:
             samples = {name: sorted(values) for name, values in self._timings.items() if values}
-        report = {name: {"samples": len(values), "p50_ms": round(values[len(values)//2], 2),
-                         "p95_ms": round(values[min(len(values)-1, int(len(values)*.95))], 2)}
-                  for name, values in samples.items()}
+            native = {camera: sorted(values) for camera, values in self._native_live_timings.items()}
+        report = summarize(samples)
+        report["native_live_to_recognition"] = summarize(native)
         return {**report, "live_queue": self.queue.qsize(), "clip_queue": self.clip_queue.qsize(),
                 "camera_sampling": self.continuous.report()}
 
@@ -1655,13 +1686,7 @@ class EventProcessor:
                          source_boundary='live_evidence' if proof_ready or source == 'secure_live_snapshot' else
                          'camera_recognition' if live_capture else 'archival_only')
             st["confirmed_monotonic"] = time.perf_counter()
-            if st.get("mqtt_received_monotonic") is not None:
-                self.record_timing("mqtt_to_recognition", st["confirmed_monotonic"] - st["mqtt_received_monotonic"])
-                capture_emit(self, eid, st['camera'], 'mqtt_to_recognition', source=source,
-                             duration_ms=(st['confirmed_monotonic'] - st['mqtt_received_monotonic']) * 1000)
-                if getattr(self, "timing_diagnostics", False) is True:
-                    log.info("timing event=%s stage=mqtt_to_recognition elapsed_ms=%.1f", eid,
-                             (st["confirmed_monotonic"] - st["mqtt_received_monotonic"]) * 1000)
+            self._record_recognition_timing(eid, st, source, live_capture)
             # Access1 first: audit flush, evidence image, notifications and
             # logging follow and must not delay the access request. They share
             # its database, so hold them until the POST is on its way (bounded).

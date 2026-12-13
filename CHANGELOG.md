@@ -1,3 +1,12 @@
+## 7.5.0 — Adaptive recognition and per-camera timing (testing)
+
+- Reduce native detector work to one check per second after two seconds of continuously empty frames. A small local motion preview can bring detection forward within the configured rate. Motion alone never proves a face, presence or absence. The stream remains open.
+- End stale tracks after a scheduling gap. Skip expensive inference for frames predating every eligible session while preserving replay checks, subject association, freshness and all liveness thresholds.
+- Allow up to three configured native/shadow cameras. Additional cameras require explicit setup. Existing readers retain priority when restoring over-capacity configurations.
+- Show effective GPU precision and native confirmation latency by camera, separated from MQTT and archived work. Use the median and nearest-rank P95. Measurements begin at session creation, excluding earlier approach and wake-up time.
+- Clarify that the Intel RC6 metric is time outside deep sleep across the whole GPU. It cannot establish saturation or attribute usage to Frigate. Per-process render and decoder counters remain separate.
+- Preserve GPU inference, CPU liveness, per-camera decoding choices and access safeguards. Confirm site performance after installation with real walks.
+
 ## 7.4.1 — Complete reviewed package integration (testing)
 
 - Integrate the remaining implemented Claude 7.3.1 features while preserving bots, roles, archival recognition, event rearming and all live Access1 proof requirements. FP16 remains the default on supported GPUs.
