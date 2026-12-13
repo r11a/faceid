@@ -1,3 +1,11 @@
+## 7.5.6 - Local camera scheduling and visit reporting (testing)
+
+- Schedule both faces of a two-person local GPU frame in one bounded embedding turn. Preserve individual identity, quality, overlap and freshness checks.
+- Give a pending confirmation near the existing frame-gap deadline one chance to advance. Never transfer evidence across a stale gap. Retry delayed local starts only on fresh frames.
+- Group repeated independently confirmed local identities per camera and person into one visible visit and one latency sample. Keep all raw audit rows. Clear grouping after verified absence or a short timeout.
+- Queue local history inserts and local final evidence on the existing ordered writer. Measure event lock, replay lookup, writer queue and database insert separately. Preserve finalization order.
+- Block post-event automation and person-state publication for isolated trials. Access-enabled recognition, model precision, matching thresholds and liveness policy are unchanged.
+
 ## 7.5.5 - Local recognition continuity (testing)
 
 - A sole moving face in native local-only mode can keep its sighting past an unrelated held track. The existing motion check must uniquely agree. Multiple plausible predecessors, crossings and stale frames cannot use this recovery.

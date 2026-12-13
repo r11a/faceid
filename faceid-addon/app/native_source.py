@@ -399,10 +399,17 @@ class Watcher:
                 # Only a readiness check; the scheduler selects the frame after waiting.
                 record, faces, backend_generation = None, (), None
                 trial = getattr(engine, 'local_gpu_work', None) if self._gpu_trial() else None
-                with trial() if trial else nullcontext():
+                confirming = bool(trial and self._confirming())
+                # Leave room for one non-preemptible call and frame jitter.
+                continuity_in = None
+                if confirming and self.last_frame_at is not None:
+                    age = clock() - self.last_frame_at
+                    if 0 <= age < ABSENCE_MAX_GAP:
+                        continuity_in = max(0.0, ABSENCE_MAX_GAP - age - 0.55)
+                with trial(continuity_in=continuity_in) if trial else nullcontext():
                     if key is not None and key != self.last_frame:
                         try:
-                            record, faces, backend_generation = self._detect(engine, confirming=bool(trial and self._confirming()))
+                            record, faces, backend_generation = self._detect(engine, confirming=confirming)
                         except TimeoutError:
                             if not self.shadow:
                                 raise
@@ -489,6 +496,7 @@ class NativeSource:
         self.lock = threading.RLock()
         self.sync_lock = threading.Lock()
         self.claims = {}
+        self.local_visits = {}   # reporting only, never access claims or identity evidence
         self.claim_lock = threading.Lock()
         self.watchers = {}
         self.waiting = {}
@@ -566,6 +574,8 @@ class NativeSource:
             watcher.stop_event.set()
             with self.lock:
                 del self.watchers[camera]
+            with self.claim_lock:
+                self.local_visits.pop(camera, None)
             try:
                 watcher.end('camera_changed')
             finally:
@@ -636,9 +646,21 @@ class NativeSource:
         with self.claim_lock:
             return self.claims.setdefault(camera, {}).setdefault(slug, event_id) == event_id
 
+    def local_visit(self, camera, slug, event_id, observed):
+        """Group independent confirmations of one person through short track splits."""
+        with self.claim_lock:
+            visits = self.local_visits.setdefault(camera, {})
+            for key, (_, last) in list(visits.items()):
+                if not 0 <= observed - last <= HOLD_SECONDS + STALE_SECONDS:
+                    visits.pop(key)
+            root = visits.get(slug, (event_id, None))[0]
+            visits[slug] = (root, observed)
+            return root
+
     def release(self, camera):
         with self.claim_lock:
             self.claims.pop(camera, None)
+            self.local_visits.pop(camera, None)
 
     def recognized(self, event_id):
         """True when the stream pipeline settled this native event (recognized or ignored)."""
@@ -651,6 +673,21 @@ class NativeSource:
             kind=kind, start_time=start_time, ended=kind == 'end', box=box, image=image)
         if reason:
             sight['reason'] = reason
-        if watcher.local_only and not watcher.shadow and kind == 'new':
-            sight['local_arrival'] = watcher.last_frame_at
+        if watcher.local_only and not watcher.shadow:
+            if kind == 'new':
+                sight['local_arrival'] = watcher.last_frame_at
+            elif kind == 'update':
+                # A confirmed track may stay visible for much longer than the
+                # split window. Only refresh its own still-current visit.
+                state = self.processor.events.get(event_id) or {}
+                if not state or state.get('stream_rearm_after'):
+                    sight['local_arrival'] = watcher.last_frame_at
+                    sight['start_time'] = (box or {}).get('frame_time')
+                visit = state.get('visit_event_id')
+                if visit and state.get('final_decision') and watcher.last_frame_at is not None:
+                    slug = state['final_decision'].slug
+                    with self.claim_lock:
+                        visits = self.local_visits.get(watcher.camera, {})
+                        if visits.get(slug, (None,))[0] == visit:
+                            visits[slug] = (visit, watcher.last_frame_at)
         self.observations.sighting(sight)

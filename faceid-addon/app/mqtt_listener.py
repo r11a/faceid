@@ -1680,7 +1680,14 @@ class EventProcessor:
                 if guard is not None and guard():
                     self._record_guest_candidate(eid, st, proof_identity, st.get('stream_liveness'))
             return
-        if decision.status == "recognized":
+        direct_local = local_only and stream and st.get('direct_local') and st.get('native_event')
+        repeat = False
+        if decision.status == "recognized" and direct_local:
+            visit = self.stream_observations.native.local_visit(
+                st['camera'], decision.slug, eid, st['local_sample_at'])
+            repeat = visit != eid
+            st.update(visit_event_id=visit, recognition_occurrence='presence_update' if repeat else 'arrival')
+        if decision.status == "recognized" and not repeat:
             live_capture = (source in (STREAM_SOURCE, 'stream_camera', 'continuous_camera', 'live_camera',
                                        'secure_live_snapshot', 'snapshot')
                             and not any(st.get(key) for key in ('ended', 'end_time', 'recovered', 'polled')))
@@ -1714,7 +1721,7 @@ class EventProcessor:
         if self.audit and decision.status != "recognized":
             self._audit_later(self.audit.observation, eid, st["attempts"], decision.status,
                               ts=time.time(), **observation)
-        if decision.status in ("recognized", "ignored"):
+        if decision.status == "ignored" or (decision.status == "recognized" and not direct_local):
             # The final evidence must never be overwritten by an earlier queued write.
             self._audit_flush()
 
@@ -1744,7 +1751,7 @@ class EventProcessor:
         log.info(
             "event %s (%s): attempt %d/%s, %s=%s %.3f, runner-up=%s %.3f, "
             "margin %.3f, quality %.3f",
-            eid, st["camera"], st["attempts"], source, decision.status, name, score,
+            eid, st["camera"], st["attempts"], source, "presence_update" if repeat else decision.status, name, score,
             runner_up, runner_up_score, decision.margin,
             quality.score if quality else 0.0,
         )
@@ -1755,11 +1762,23 @@ class EventProcessor:
             st.update(best_score=decision.score, best_person=decision.person, done=True,
                       final_decision=decision, notification_complete=True, best_unknown=None)
             if self.audit:
-                self.audit.save_evidence(eid, st["best_recognized"][decision.slug]["crop"])
-                self.audit.observation(eid, st["attempts"], decision.status, **observation)
-                self.audit.finalize(eid, "recognized", end_ts=st.get("end_time"),
-                                    person=decision.person, score=decision.score,
-                                    margin=decision.margin, confirmations=decision.confirmations)
+                # Snapshot immutable values for the ordered writer. The event
+                # finalizer drains it before applying end times or discarding rows.
+                audit = self.audit
+                evidence = st["best_recognized"][decision.slug]["crop"]
+                attempt, ended = st["attempts"], st.get("end_time")
+                visit_info = dict(occurrence=st["recognition_occurrence"],
+                                  visit_event_id=st["visit_event_id"]) if direct_local else {}
+                def save_local():
+                    audit.save_evidence(eid, evidence)
+                    audit.observation(eid, attempt, decision.status, **observation)
+                    audit.finalize(eid, "recognized", end_ts=ended,
+                                   person=decision.person, score=decision.score,
+                                   margin=decision.margin, confirmations=decision.confirmations, **visit_info)
+                if direct_local:
+                    self._audit_later(save_local)
+                else:
+                    save_local()
             return
 
         if decision.status == "recognized":
@@ -1922,11 +1941,14 @@ class EventProcessor:
                     except queue.Full:
                         log.info("clip analysis waiting for retry or queue capacity for %s", eid)
                         continue
+                if st.get("direct_local") and self.audit:
+                    self._audit_flush()
                 if st.get("native_event") and self._no_face_checked(st):
                     # 6.10.2: a FaceID wake-up that ended before any face was checked leaves no
                     # Activity entry and no picture (Frigate-woken events are unchanged).
                     if self.audit:
-                        self._audit_flush()
+                        if not st.get("direct_local"):
+                            self._audit_flush()
                         self.audit.discard_event(eid)
                     log.info("event %s: FaceID wake-up ended before a face check; not recorded", eid)
                     self.events.pop(eid, None)
@@ -2055,6 +2077,11 @@ class EventProcessor:
     ):
         """Publish one enriched final event after all frame/clip evidence is known."""
         if st.get("access_only"):
+            return
+        if st.get('local_only'):
+            # Local history is complete. Never invoke automation, advisory or
+            # person-state publishing from the end-of-event worker either.
+            self._flush_face_samples(eid, st)
             return
         guard = st.get("configuration_guard")
         if guard is not None and not guard():

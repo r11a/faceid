@@ -156,9 +156,16 @@ class InferenceLock:
         if self._busy or not self._queue:
             return None
         if self._handoff and now < self._handoff[1]:
-            # The detector and at most its own first embedding share a turn.
+            # The detector and its own first embedding request share a turn.
             return next((ticket for ticket, waiter in self._queue.items()
                          if waiter.get('pair') is self._handoff[0]), None)
+        # A live camera about to lose continuity may advance by one turn.
+        # Never chain that exception or a handoff past the same live waiter.
+        if not any(w.get('deferred') for w in self._queue.values()):
+            urgent = [(w['urgent_at'], t) for t, w in self._queue.items()
+                      if w.get('urgent_at') is not None and now >= w['urgent_at']]
+            if urgent:
+                return min(urgent)[1]
         best = None
         for ticket, waiter in self._queue.items():
             rank = _RANK[waiter["kind"]]
@@ -187,6 +194,8 @@ class InferenceLock:
             arrived = _clock()
             ticket = next(self._tickets)
             waiter = self._queue[ticket] = {"kind": kind, "arrived": arrived, "blocked": {}}
+            if call == 'detect' and kind == CONFIRMATION:
+                waiter['urgent_at'] = getattr(self._local, 'urgent_at', None)
             if call == 'embed' and kind == CONFIRMATION:
                 waiter['pair'] = getattr(self._local, 'trial', None)
             if live:
@@ -215,6 +224,10 @@ class InferenceLock:
                         break
                     self._condition.wait(timeout)
                 admitted = True
+                if waiter.get('urgent_at') is not None and now >= waiter['urgent_at']:
+                    for other in self._queue.values():
+                        if other['kind'] in (WAKEUP, RECOGNITION, CONFIRMATION):
+                            other['deferred'] = True
                 self._handoff = None
                 self._busy = True
                 self._busy_live = live
@@ -261,15 +274,17 @@ class InferenceLock:
                               (now - holder["started"]) * 1000, holder["blocked"])
 
     @contextmanager
-    def local_gpu_work(self):
+    def local_gpu_work(self, *, continuity_in=None):
         """Prefer a pending identity sample, never hold the mutex over tracking or I/O."""
         token = object()
         self._local.trial = token
+        self._local.urgent_at = None if continuity_in is None else _clock() + continuity_in
         try:
             with self._work_as(CONFIRMATION):
                 yield
         finally:
             self._local.trial = None
+            self._local.urgent_at = None
             with self._condition:
                 if self._handoff and self._handoff[0] is token:
                     self._handoff = None
@@ -733,8 +748,8 @@ class FaceEngine:
     def live_activity(self):
         return self._lock.live_activity()
 
-    def local_gpu_work(self):
-        return self._lock.local_gpu_work()
+    def local_gpu_work(self, *, continuity_in=None):
+        return self._lock.local_gpu_work(continuity_in=continuity_in)
 
     def model_work(self):
         # Liveness shares the same scheduler as detection/embedding.
@@ -821,29 +836,44 @@ class FaceEngine:
             return face
         queued = time.perf_counter()
         with self._lock("embed"):
-            started = time.perf_counter()
-            wait = started - queued
+            self._embed_locked(bgr, face, queued, timings)
+        return face
+
+    def embed_local_pair(self, bgr, faces):
+        """Two independently aligned faces from one local frame, one queue admission."""
+        if len(faces) != 2:
+            raise ValueError('expected exactly two faces')
+        timings = [{}, {}]
+        queued = time.perf_counter()
+        with self._lock('embed'):
+            self._embed_locked(bgr, faces[0], queued, timings[0])
+            self._embed_locked(bgr, faces[1], None, timings[1])
+        return timings
+
+    def _embed_locked(self, bgr, face, queued, timings):
+        started = time.perf_counter()
+        wait = started - queued if queued is not None else 0.0
+        if timings is not None:
+            timings["embedding_scheduler_wait"] = wait
+        # A concurrent caller may have populated this exact face object
+        # while we waited. Do not calculate the same embedding twice.
+        if getattr(face, "embedding", None) is not None:
+            return face
+        failed = False
+        try:
+            self.app.models["recognition"].get(bgr, face)
+        except Exception:
+            failed = True
+            raise
+        finally:
+            compute = time.perf_counter() - started
             if timings is not None:
-                timings["embedding_scheduler_wait"] = wait
-            # A concurrent caller may have populated this exact face object
-            # while we waited. Do not calculate the same embedding twice.
-            if getattr(face, "embedding", None) is not None:
-                return face
-            failed = False
-            try:
-                self.app.models["recognition"].get(bgr, face)
-            except Exception:
-                failed = True
-                raise
-            finally:
-                compute = time.perf_counter() - started
-                if timings is not None:
-                    timings["embedding_compute"] = compute
-                with self._metrics_lock:
-                    self._embedding_calls += 1
-                    self._embedding_failures += int(failed)
-                    self._embedding_wait_ms.append(wait * 1000)
-                    self._embedding_compute_ms.append(compute * 1000)
+                timings["embedding_compute"] = compute
+            with self._metrics_lock:
+                self._embedding_calls += 1
+                self._embedding_failures += int(failed)
+                self._embedding_wait_ms.append(wait * 1000)
+                self._embedding_compute_ms.append(compute * 1000)
         return face
 
     def faces(self, bgr: np.ndarray, *, recognize: bool = True):

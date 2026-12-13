@@ -136,6 +136,15 @@ class SchedulerTest(unittest.TestCase):
             held.set()
             release.wait(3)
 
+    def test_continuity_deadline_can_precede_a_scan_only_once(self):
+        lock = InferenceLock()
+        lock._queue = {1: dict(kind='wakeup', arrived=10.),
+                       2: dict(kind='confirmation', arrived=10.2, urgent_at=10.5)}
+        self.assertEqual(lock._next(10.4), 1)
+        self.assertEqual(lock._next(10.51), 2)
+        lock._queue[1]['deferred'] = True
+        self.assertEqual(lock._next(10.52), 1)
+
     def test_confirmation_precedence_is_bounded_and_fifo(self):
         lock = InferenceLock()
         lock._queue = {i: dict(kind=kind, arrived=10.) for i,kind in enumerate(
