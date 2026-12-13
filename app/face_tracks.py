@@ -91,7 +91,7 @@ class FaceTracker:
             return None
         return best
 
-    def update(self, faces, now):
+    def update(self, faces, now, *, motion_track=None):
         """Return ([(track_id, face), ...], expired_ids) in input face order.
 
         Faces with invalid boxes/embeddings and unmatched faces at capacity are
@@ -117,8 +117,12 @@ class FaceTracker:
         for row, (_, bbox, embedding) in enumerate(observations):
             for col, track_id in enumerate(track_ids):
                 track = self._tracks[track_id]
+                # A verified chain of intermediate camera frames can supply
+                # the spatial check for one visible track only. Mutual identity
+                # similarity and ambiguity checks below still apply unchanged.
+                traced = (track_id == motion_track and not track.missing and len(observations) == 1)
                 if (embedding.shape == track.embedding.shape
-                        and self._plausible_motion(track.bbox, bbox)):
+                        and (traced or self._plausible_motion(track.bbox, bbox))):
                     scores[row, col] = float(np.dot(embedding, track.embedding))
 
         # Evaluate both directions before any mutation; a greedy match could

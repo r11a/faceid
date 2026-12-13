@@ -145,6 +145,42 @@ class SchedulerTest(unittest.TestCase):
         lock._queue[1]['deferred'] = True
         self.assertEqual(lock._next(10.52), 1)
 
+    def test_real_pending_vote_advances_once_but_not_past_continuity_or_deferred_work(self):
+        lock = InferenceLock()
+        lock._queue = {1: dict(kind='wakeup', arrived=10.),
+                       2: dict(kind='confirmation', arrived=10.2, urgent_at=10.6),
+                       3: dict(kind='confirmation', arrived=10.3, pending=True),
+                       4: dict(kind='confirmation', arrived=10.4, pending=True)}
+        self.assertEqual(lock._next(10.5), 3)
+        self.assertEqual(lock._next(10.7), 2)
+        lock._queue[1]['deferred'] = True
+        self.assertEqual(lock._next(10.7), 1)
+
+    def test_routine_scan_cannot_reserve_embed_over_pending_vote(self):
+        lock = InferenceLock()
+        with lock.local_gpu_work():
+            with lock('detect'):
+                lock._queue = {10: dict(kind='confirmation', pending=True,
+                                        arrived=time.perf_counter(), blocked={})}
+                lock.expect_embedding()
+            self.assertIsNone(lock._handoff)
+            self.assertEqual(lock._next(time.perf_counter()), 10)
+            lock._queue.clear()
+
+    def test_followup_and_embedding_share_only_one_turn_and_release_on_exit(self):
+        lock = InferenceLock()
+        with lock.local_gpu_work(pending=True):
+            with lock('detect'):
+                lock._queue = {10: dict(kind='wakeup', arrived=time.perf_counter()-1, blocked={})}
+                lock.expect_embedding()
+            self.assertTrue(lock._queue[10]['deferred'])
+            with lock('embed'):
+                pass
+            self.assertEqual(lock._next(time.perf_counter()), 10)
+            lock._queue.clear()
+        self.assertFalse(lock._local.pending)
+        self.assertIsNone(lock._handoff)
+
     def test_confirmation_precedence_is_bounded_and_fifo(self):
         lock = InferenceLock()
         lock._queue = {i: dict(kind=kind, arrived=10.) for i,kind in enumerate(

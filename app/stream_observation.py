@@ -1045,7 +1045,10 @@ class StreamObservations:
             if not any(not s['st'].get('done') for s in sessions):return
             tracker=self.trackers.setdefault(camera,FaceTracker(max_tracks=16))
             previous={key:track.bbox.copy() for key,track in tracker._tracks.items()}
-            tracks,expired=tracker.update([f for f,_ in usable],record['arrived'])
+            motion_event = record.get('motion_event') if len(usable) == found_count == 1 else None
+            motion_track = next((s['track'] for s in fresh if s.get('direct_local')
+                                 and s['eid'] == motion_event and not s['st'].get('done')), None)
+            tracks,expired=tracker.update([f for f,_ in usable], record['arrived'], motion_track=motion_track)
             self._retire_sightings(camera, expired)
         ambiguous_tracks=set()
         for i,(key,face) in enumerate(tracks):
@@ -1112,6 +1115,12 @@ class StreamObservations:
             if track in ambiguous_tracks or (s.get('source') == event_sources.NATIVE and id(face) in covered):
                 self.reset(s,'overlap_or_crossing');continue
             if s['st'].get('done'):continue
+            if motion_event == s['eid'] and (motion_track is None or motion_track != track):
+                # The path alone never authorizes joining evidence. A different
+                # embedding starts over even when the current box is unambiguous.
+                self.reset(s, 'motion_identity_mismatch')
+                if getattr(self.processor, 'timing_diagnostics', False) is True:
+                    _LOGGER.info('Local motion event=%s result=identity_reset', s['eid'])
             if s['track'] is not None and s['track']!=track:
                 # The tracker keys a face to its first sighting, so a face walking
                 # from far and angled to near and frontal gets new keys. A lone face

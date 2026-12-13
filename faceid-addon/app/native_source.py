@@ -24,6 +24,7 @@ import threading
 import time
 from contextlib import nullcontext
 
+import cv2
 import numpy as np
 
 from . import event_sources, live_frames
@@ -49,7 +50,8 @@ SYNC_SECONDS = 5.0
 MAX_PEOPLE = 3
 NEAR_WIDTHS = 1.0
 # Trigger FPS still governs acquisition. Only an unresolved local identity
-# may take up to three additional checks on the GPU, at most 1.25 s per track.
+# may take three initial checks within 1.25 s. A first qualifying vote
+# can request a single priority follow-up while its frame remains current.
 CONFIRM_FPS = 6.0
 CONFIRM_WINDOW = 1.25
 CONFIRM_CHECKS = 3
@@ -91,13 +93,68 @@ def _near(previous, current):
     return (dx * dx + dy * dy) ** 0.5 <= NEAR_WIDTHS * min(old_w, new_w)
 
 
+def _continuous_motion(path, old, new, shape):
+    """Check a single moving patch across decoded frames, never infer identity."""
+    if len(path) < 4:
+        return 'missing_path'
+    h, w = path[0][1].shape
+    scale = np.array([w / shape[1], h / shape[0]])
+    a, b = (np.asarray(box).reshape(2, 2) * scale for box in (old, new))
+    size, target_size = a[1] - a[0], b[1] - b[0]
+    if np.any(size < 16) or np.any(size > 128) or np.any(np.abs(target_size / size - 1) > .35):
+        return 'scale'
+    center = a.mean(axis=0)
+    target = b.mean(axis=0)
+    if np.linalg.norm((target-center) / size) > 8:
+        return 'jump'
+    half = np.floor(size * .4).astype(int)
+    at, gray = path[0]
+    origin = None
+    for tick, image in path[1:]:
+        if image.shape != (h, w) or not 0 < tick - at <= .27:
+            return 'gap'
+        x, y = np.rint(center).astype(int)
+        dx, dy = half
+        if x < dx or y < dy or x+dx > w or y+dy > h:
+            return 'edge'
+        patch = gray[y-dy:y+dy, x-dx:x+dx]
+        if patch.std() < 10:
+            return 'low_detail'
+        if origin is None:
+            origin = patch
+        left, top = max(0, x-4*dx), max(0, y-4*dy)
+        area = image[top:y+4*dy, left:x+4*dx]
+        scores = cv2.matchTemplate(area, patch, cv2.TM_CCOEFF_NORMED)
+        _, best, _, (u, v) = cv2.minMaxLoc(scores)
+        if not best >= .72:
+            return 'weak'
+        scores[max(0, v-dy):v+dy+1, max(0, u-dx):u+dx+1] = -1
+        if best - scores.max() < .08:
+            return 'ambiguous'
+        center = np.array([left+u+dx, top+v+dy])
+        at, gray = tick, image
+    if np.any(np.abs(center - target) > .28 * target_size):
+        return 'destination'
+    # Compare the two actual detector crops. Following rounded deltas
+    # across many previews can drift several pixels even on a straight walk.
+    x, y = np.rint(target).astype(int)
+    dx, dy = np.floor(target_size * .4).astype(int)
+    if x < dx or y < dy or x+dx > w or y+dy > h:
+        return 'edge'
+    last = cv2.resize(gray[y-dy:y+dy, x-dx:x+dx], origin.shape[::-1])
+    if last.std() < 10 or not cv2.matchTemplate(last, origin, cv2.TM_CCOEFF_NORMED)[0, 0] >= .6:
+        return 'appearance'
+    return 'continuous'
+
+
 class _Person:
     """7.3.0: one door face followed from check to check; `event` is its sighting id."""
-    __slots__ = ('bbox', 'streak', 'last_face', 'last_update', 'event', 'opened', 'checks')
+    __slots__ = ('bbox', 'streak', 'last_face', 'last_update', 'event', 'opened', 'checks', 'priority_used')
 
     def __init__(self, bbox, now):
         self.bbox, self.streak, self.last_face, self.last_update, self.event = bbox, 0, now, 0.0, None
         self.opened, self.checks = now, 0
+        self.priority_used = False
 
 
 class Watcher:
@@ -115,6 +172,7 @@ class Watcher:
         self.stop_event = threading.Event()
         self.thread = None
         self._idle_view = None
+        self._single_frame = False
         self.people = []
         self.empty_since = None
         self.skipped = 0
@@ -186,6 +244,30 @@ class Watcher:
         used = {id(face) for _, face in pairs}
         return pairs, crossed, [face for face in door if id(face) not in used]
 
+    def _pending(self, person):
+        if not person.event or not person.streak or self.missing_frame:
+            return False
+        events = getattr(getattr(self.source, 'processor', None), 'events', None)
+        state = events.get(person.event) if isinstance(events, dict) else None
+        if not state or state.get('done') or not state.get('direct_local') or not state.get('local_only'):
+            return False
+        votes = getattr(state.get('decision'), 'observations', None)
+        return bool(votes and votes[-1]['status'] == 'recognized_candidate'
+                    and state.get('local_sample_at') == self.last_frame_at)
+
+    def _motion(self, person, face, shape, previous, arrival):
+        if not self._gpu_trial() or not self._single_frame or not self._pending(person):
+            return 'ineligible'
+        if previous is None or not .35 <= arrival - previous <= ABSENCE_MAX_GAP:
+            return 'interval'
+        path_fn = getattr(type(self.reader), 'motion_path', None)
+        if path_fn is None:
+            return 'missing_path'
+        path = path_fn(self.reader, previous, arrival, self.reader.generation)
+        if not path or path[0][0] != previous or path[-1][0] != arrival:
+            return 'missing_path'
+        return _continuous_motion(path, person.bbox, _bbox(face), shape)
+
     def frame(self, faces, shape, now, frame_time, image=None, arrived=None):
         """One distinct frame's detections (`image`: the frame, for the wake-up picture)."""
         try:
@@ -202,10 +284,25 @@ class Watcher:
         if self.last_frame_at is not None and not 0 <= arrival - self.last_frame_at <= ABSENCE_MAX_GAP:
             # A fresh frame after a scheduler stall cannot confirm a prior face or absence.
             self.end('stream_unavailable', now)
-        self.missing_frame = False
-        self.last_frame_at = arrival
+        previous = self.last_frame_at
         door = self._door_faces(faces, shape)
         pairs, crossed, new = self._match(door)
+        motion_event = None
+        if self.local_only and not self.shadow and new and self.people:
+            reason = 'multiple_faces_or_tracks'
+            if len(faces) == len(self.people) == 1 and not crossed:
+                person = self.people[0]
+                reason = self._motion(person, new[0], shape, previous, arrival)
+                if reason == 'continuous':
+                    pairs, new = [(person, new[0])], []
+                    motion_event = person.event
+            if getattr(getattr(self.source, 'processor', None), 'timing_diagnostics', False) is True:
+                log.info('Local motion camera=%s result=%s gap_ms=%.1f tracks=%d faces=%d',
+                         self.camera, reason, (arrival-previous)*1000 if previous is not None else 0,
+                         len(self.people), len(faces))
+        self._single_frame = len(faces) == len(door) == 1
+        self.missing_frame = False
+        self.last_frame_at = arrival
         for person in crossed:
             self._end(person, 'faces_crossed', now)
             self.people.remove(person)
@@ -248,6 +345,7 @@ class Watcher:
         elif now - self.empty_since >= HOLD_SECONDS:
             self.source.release(self.camera)
             self._idle_view = self._preview(image) if image is not None else None
+        return motion_event
 
     def no_frame(self, now):
         """No new frame this turn: after STALE_SECONDS the stream counts as unavailable."""
@@ -304,11 +402,23 @@ class Watcher:
         processor = getattr(self.source, 'processor', None)
         return str(getattr(getattr(processor, 'engine', None), 'native_device', '')).startswith('GPU')
 
-    def _confirming(self):
+    def _priority_candidates(self):
+        # One priority turn per sighting, even when the first qualifying
+        # sample arrives after the ordinary short acquisition burst.
+        if not self._gpu_trial() or self.last_frame_at is None:
+            return []
+        age = self.source.clock() - self.last_frame_at
+        if not 0 <= age < ABSENCE_MAX_GAP:
+            return []
+        return [p for p in self.people if not p.priority_used and self._pending(p)]
+
+    def _confirming(self, candidates=None):
         if self.missing_frame or self.state not in ('face', 'faces') or not self._gpu_trial():
             return False
         now = self.source.clock()
-        return any(p.event and p.streak and p.checks < CONFIRM_CHECKS
+        if candidates is None:
+            candidates = self._priority_candidates()
+        return bool(candidates) or any(p.event and p.streak and p.checks < CONFIRM_CHECKS
                    and 0 <= now - p.opened <= CONFIRM_WINDOW and not self.source.recognized(p.event)
                    for p in self.people)
 
@@ -369,8 +479,10 @@ class Watcher:
             return
         self.last_frame = (record['generation'], record['sequence'])
         self.last_backend_generation = current_backend
-        self.frame(faces, record['image'].shape, now, self.source.wall() - (now - record['arrived']),
-                   record['image'], record['arrived'])
+        motion_event = self.frame(faces, record['image'].shape, now, self.source.wall() - (now - record['arrived']),
+                                  record['image'], record['arrived'])
+        if motion_event:
+            record = dict(record, motion_event=motion_event)
         if self.local_only and not self.shadow and self.active is not None:
             with resource_camera_tag(self.camera):
                 self.source.observations.local_frame(self.camera, self.reader, record, faces)
@@ -399,17 +511,27 @@ class Watcher:
                 # Only a readiness check; the scheduler selects the frame after waiting.
                 record, faces, backend_generation = None, (), None
                 trial = getattr(engine, 'local_gpu_work', None) if self._gpu_trial() else None
-                confirming = bool(trial and self._confirming())
+                if isinstance(self.reader, live_frames.LiveFrameReader):
+                    self.reader.motion_enabled = bool(trial)
+                candidates = self._priority_candidates() if trial else []
+                confirming = bool(trial and self._confirming(candidates))
                 # Leave room for one non-preemptible call and frame jitter.
                 continuity_in = None
                 if confirming and self.last_frame_at is not None:
                     age = clock() - self.last_frame_at
                     if 0 <= age < ABSENCE_MAX_GAP:
                         continuity_in = max(0.0, ABSENCE_MAX_GAP - age - 0.55)
-                with trial(continuity_in=continuity_in) if trial else nullcontext():
+                work = trial(continuity_in=continuity_in, pending=bool(candidates)) if trial else nullcontext()
+                with work:
                     if key is not None and key != self.last_frame:
+                        for person in candidates:
+                            person.priority_used = True
                         try:
                             record, faces, backend_generation = self._detect(engine, confirming=confirming)
+                            if candidates and record is not None and getattr(self.source.processor, 'timing_diagnostics', False) is True:
+                                log.info('Local followup camera=%s sequence=%s pending=%d wait_ms=%.1f',
+                                         self.camera, record['sequence'], len(candidates),
+                                         record.get('detection_scheduler_wait_ms', 0.0))
                         except TimeoutError:
                             if not self.shadow:
                                 raise
@@ -591,6 +713,8 @@ class NativeSource:
                 self.local_visits.pop(camera, None)
             try:
                 watcher.end('camera_changed')
+                if isinstance(watcher.reader, live_frames.LiveFrameReader):
+                    watcher.reader.motion_enabled = False
             finally:
                 self.pool.release_observation(camera)
 

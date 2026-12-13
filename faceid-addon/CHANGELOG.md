@@ -1,3 +1,10 @@
+## 7.5.8 - Local walker continuity and GPU confirmation priority (testing)
+
+- A local GPU camera can follow a lone walker across a gap between detections using a short in-memory sequence of small grayscale previews. Ambiguity, missing frames, competing tracks or an inconsistent endpoint prevent recovery.
+- Previews only establish motion. The original embedding similarity and uniqueness checks must agree. A mismatch resets the previous evidence. No decisions are combined across events or cameras.
+- The first qualifying local identity vote can request one priority follow-up. Continuity deadlines go first, a deferred waiter prevents consecutive bypasses, and routine scans yield their embedding reservation to a waiting follow-up.
+- Local timing logs distinguish motion outcomes and priority requests. Recognition thresholds, distinct sample requirements, model resolution, FP16 selection, liveness settings and access outputs are unchanged.
+
 ## 7.5.7 - Faster local acquisition and detector processing (testing)
 
 - Local GPU trials check a small motion preview every 125 ms after the first eligible wake-up, bounded by the regular idle scan. The preview can only schedule full detection.
