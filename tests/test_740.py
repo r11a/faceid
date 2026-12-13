@@ -156,6 +156,16 @@ class SchedulerTest(unittest.TestCase):
         lock._queue[1]['deferred'] = True
         self.assertEqual(lock._next(10.7), 1)
 
+    def test_real_confirmation_beats_speculative_clear_face_with_fairness(self):
+        lock = InferenceLock()
+        lock._queue = {1: dict(kind='confirmation', arrived=10., pending=True, speculative=True),
+                       2: dict(kind='confirmation', arrived=10.1, pending=True),
+                       3: dict(kind='confirmation', arrived=10.2, urgent_at=10.5)}
+        self.assertEqual(lock._next(10.3), 2)
+        self.assertEqual(lock._next(10.6), 3)
+        lock._queue[1]['deferred'] = True
+        self.assertEqual(lock._next(10.6), 1)
+
     def test_first_quality_preference_stays_in_local_turn(self):
         lock = InferenceLock()
         lock.prefer_local_embedding()

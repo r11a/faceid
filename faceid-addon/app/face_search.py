@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse
 
 from .engine import crop_face
 from .gallery import _atomic_write_bytes
+from .gallery_coach import reference_matches, review_references
 from .quality import measure_face_quality
 from starlette.concurrency import run_in_threadpool
 
@@ -494,6 +495,35 @@ def register_face_routes(app, processor, gallery, engine):
             tokens[token] = (now + 600, vector, encoded, usable, context)
         return token
 
+    review_lock, angle_cache = threading.Lock(), {}
+
+    @app.post('/api/gallery-coach/review')
+    def review_person(body: dict):
+        slug = body.get('person')
+        person = gallery.persons().get(slug) if isinstance(slug, str) else None
+        if not person:
+            raise HTTPException(404, 'האדם אינו קיים בגלריה')
+        if engine is None:
+            raise HTTPException(503, 'מנוע הפנים אינו זמין כרגע')
+        if not review_lock.acquire(blocking=False):
+            raise HTTPException(409, 'בדיקת תמונות אחרת עדיין פעילה')
+        try:
+            report, selected = review_references(gallery, processor, engine, slug, person, angle_cache)
+            suggestions = []
+            for row in selected:
+                ok, encoded = cv2.imencode('.jpg', row['crop'], [cv2.IMWRITE_JPEG_QUALITY, 92])
+                if not ok:
+                    continue
+                source = {k:row[k] for k in ('camera','event_ts','event_id','angle')}
+                context = dict(person=slug, event_id=row['event_id'], digest=row['digest'],
+                               source=dict(source, enrollment='camera_review'))
+                token = remember_face(row['embedding'], encoded.tobytes(), True, context)
+                suggestions.append(dict(source, token=token, score=row['score'],
+                    preview='data:image/jpeg;base64,' + base64.b64encode(encoded).decode()))
+            return dict(report, suggestions=suggestions)
+        finally:
+            review_lock.release()
+
     @app.get('/api/faces/event/{event_id}/references')
     def history_reference_candidates(event_id: str, person: str):
         """Preview explicit choices from assigned history; opening it never enrolls."""
@@ -624,6 +654,15 @@ def register_face_routes(app, processor, gallery, engine):
                     if body.get('person') != context['person']:
                         raise HTTPException(409, 'בחירת הפנים שייכת לאדם אחר')
                     confirmed_event(context['event_id'], context['person'])
+                    if context.get('digest'):
+                        try:
+                            current = audit.evidence_path(context['event_id']).read_bytes()
+                        except OSError:
+                            current = b''
+                        if not current or hashlib.sha256(current).digest() != context['digest']:
+                            raise HTTPException(410, 'תמונת האירוע השתנתה או הוסרה')
+                        if not reference_matches(gallery, processor, context['person'], saved[1]):
+                            raise HTTPException(409, 'ההתאמה השתנתה. בדקו שוב את ההצעה')
                     if context.get('sample_id'):
                         with audit._connection() as con:
                             exists = con.execute('SELECT 1 FROM face_samples WHERE event_id=? AND sample_id=?',

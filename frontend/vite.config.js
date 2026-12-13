@@ -11,9 +11,9 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        entryFileNames: "assets/faceid-7.5.9.js",
+        entryFileNames: "assets/faceid-7.6.0.js",
         chunkFileNames: "assets/[name]-[hash].js",
-        assetFileNames: asset => asset.name?.endsWith(".css") ? "assets/faceid-7.5.9[extname]" : "assets/[name]-[hash][extname]"
+        assetFileNames: asset => asset.name?.endsWith(".css") ? "assets/faceid-7.6.0[extname]" : "assets/[name]-[hash][extname]"
       }
     }
   }

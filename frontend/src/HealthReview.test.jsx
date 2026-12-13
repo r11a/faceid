@@ -3,7 +3,7 @@ import { act, create } from "react-test-renderer";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HealthPage, AutomationsPage } from "./pages/Management.jsx";
-import { CalibrationPage } from "./pages/Advanced.jsx";
+import { CalibrationPage, LearningPage } from "./pages/Advanced.jsx";
 import { FaceExplorer } from "./pages/Faces.jsx";
 import { EventModal, EventsPage } from "./pages/Daily.jsx";
 import { ActionGroup, ActionsMenu, ToastProvider, useToast } from "./ui.jsx";
@@ -38,6 +38,30 @@ describe("actual health contract", () => {
       }}}, "system-report":{}});
     const html = renderToStaticMarkup(<HealthPage />);
     for (const value of ["Axis · מגילוי ראשון", "1800 ms", "441 ms", "527 ms", "4 מתוך 5", "0 מתוך 5", "—"]) expect(html).toContain(value);
+  });
+  it("keeps candidate-to-confirmation separate from the 64 px quality clock", () => {
+    const row = { samples: 5, p50_ms: 1500, p95_ms: 2110 };
+    resources({health:{performance:{native_live_to_recognition:{Axis:row},
+      native_detection_to_recognition:{Axis:row}, native_candidate_to_recognition:{
+        Axis: { samples: 5, p50_ms: 387, p95_ms: 620 }
+      }}}, "system-report":{}});
+    const html = renderToStaticMarkup(<HealthPage />);
+    for (const value of ["387 ms", "620 ms", "0 מתוך 5"]) expect(html).toContain(value);
+  });
+  it("keeps camera recommendations read-only until a specific photo is approved", async () => {
+    resources({"gallery-coach":{people:[{slug:"alice", person:"Alice", images:[]}]},backfill:{}});
+    api.mockResolvedValueOnce({angles:{center:1,left:0,right:0},missing:["left","right"],unmeasured:0,
+      suggestions:[{token:"bound",camera:"Lobby",angle:"left",preview:"data:image/jpeg;base64,AA=="}]});
+    await act(async () => {renderer=create(<ToastProvider><LearningPage /></ToastProvider>);});
+    const button = text => renderer.root.findAllByType("button").find(b=>b.children.join("").includes(text));
+    expect(api).not.toHaveBeenCalled();
+    expect(button("בדיקת זוויות")).toBeDefined();
+    await act(async()=>button("בדיקת זוויות").props.onClick());
+    expect(api).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(renderer.toJSON())).toContain("Lobby");
+    api.mockResolvedValueOnce({added:1});
+    await act(async()=>button("אישור והוספה").props.onClick());
+    expect(api).toHaveBeenLastCalledWith("faces/enroll", {method:"POST",body:JSON.stringify({token:"bound",person:"alice"})});
   });
   it("shows local GPU wait separately from model compute", () => {
     resources({health:{performance:{native_model_wait:{samples:6,p50_ms:17,p95_ms:51},

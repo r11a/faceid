@@ -320,12 +320,16 @@ class NativePipelineTest(unittest.TestCase):
                                   image=np.full((100, 640, 3), n, np.uint8))
         w._dispatch_detection(self.reader.record, [self.face(n, bbox=[x, 10, x+45, 80])], 0, self.engine, now)
 
-    def _moving_walker(self, *, other=False, interrupted=False, competitor=False):
+    def _moving_walker(self, *, other=False, interrupted=False, competitor=False, distant=False):
         # One second separates the two GPU detections. The intermediate
         # decoded frames are spatial hints, not eligible identity samples.
         w = self._local_watcher()
         self.engine.native_device = 'GPU.0'
         start = time.monotonic()
+        if distant:
+            self.gallery.match_candidates.side_effect = [
+                [('alice','Alice',.35),('other','Other',.1)],
+                [('alice','Alice',.9),('other','Other',.1)]]
         rng = np.random.default_rng(758)
         texture = rng.integers(0, 255, (70, 45), dtype=np.uint8)
         path = []
@@ -361,7 +365,7 @@ class NativePipelineTest(unittest.TestCase):
             face = self.face(n+1, bbox=[x, 10, x+45, 80], other=other and n == 8)
             with patch('time.monotonic', return_value=now), patch('time.time', return_value=1700000000+n/8):
                 w._dispatch_detection(record, [face], 0, self.engine, now)
-                if not n:
+                if not n and not distant:
                     self.assertTrue(w._pending(w.people[0]))
                     self.assertEqual(w._priority_candidates(), w.people)
                     w.people[0].priority_used = True
@@ -369,6 +373,13 @@ class NativePipelineTest(unittest.TestCase):
         self.assertTrue(self.integration._queue.empty())
         self.p._publish_recognition.assert_not_called()
         return w, [self.m.sessions[p.event]['st'] for p in w.people]
+
+    def test_verified_motion_keeps_one_distant_event_without_converting_weak_vote(self):
+        w, states = self._moving_walker(distant=True)
+        self.assertEqual(w.wakes, 1)
+        self.assertEqual(states[0]['attempts'], 2)
+        self.assertFalse(states[0]['done'])
+        self.assertTrue(w._pending(w.people[0]))
 
     def test_lone_walker_motion_path_uses_only_two_real_detections(self):
         w, states = self._moving_walker()

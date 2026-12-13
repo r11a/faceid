@@ -22,7 +22,9 @@ import math
 import re
 import threading
 import time
+from collections import deque
 from contextlib import nullcontext
+from statistics import median
 
 import cv2
 import numpy as np
@@ -31,6 +33,7 @@ from . import event_sources, live_frames
 from .face_tracks import FaceTracker
 from .camera_profiles import MAX_NATIVE_CAMERAS, TRIGGER_FPS
 from .resources import camera_tag as resource_camera_tag
+from .subject_association import ANCHOR_STRONG_MIN_FACE_PX
 from .vaapi_source import VaapiCapture
 
 log = logging.getLogger(__name__)
@@ -173,6 +176,8 @@ class Watcher:
         self.thread = None
         self._idle_view = None
         self._single_frame = False
+        self._vote_sizes = deque(maxlen=16)
+        self._vote_shape = None
         self._approach = None  # Only a clock + box, never identity evidence.
         self.people = []
         self.empty_since = None
@@ -274,7 +279,12 @@ class Watcher:
                     and state.get('local_sample_at') == self.last_frame_at)
 
     def _motion(self, person, face, shape, previous, arrival):
-        if not self._gpu_trial() or not self._single_frame or not self._pending(person):
+        # A distant walker may have a valid embedding before a qualifying
+        # gallery match. Require a fresh associated sample on this same track.
+        state = self._event_state(person)
+        if (not self._gpu_trial() or not self._single_frame or not person.streak
+                or self.missing_frame or state.get('done') or not state.get('direct_local')
+                or not state.get('local_only') or state.get('local_sample_at') != previous):
             return 'ineligible'
         if previous is None or not .35 <= arrival - previous <= ABSENCE_MAX_GAP:
             return 'interval'
@@ -306,6 +316,16 @@ class Watcher:
         door = self._door_faces(faces, shape)
         self._observe_approach(faces, shape, arrival)
         pairs, crossed, new = self._match(door)
+        if self.local_only and not self.shadow:
+            # A different walker can occupy a settled box after a gap. Only
+            # reopen a matched box; unrelated held sightings stay intact.
+            # Same-person confirmations still collapse into one local visit.
+            for person, face in list(pairs):
+                if not person.streak and person.event and self.source.recognized(person.event):
+                    self._end(person, 'face_left', now)
+                    self.people.remove(person)
+                    pairs.remove((person, face))
+                    new.append(face)
         motion_event = None
         if self.local_only and not self.shadow and new and self.people:
             reason = 'multiple_faces_or_tracks'
@@ -524,8 +544,30 @@ class Watcher:
         if motion_event:
             record = dict(record, motion_event=motion_event)
         if self.local_only and not self.shadow and self.active is not None:
+            # Calibration is per watcher and image geometry. Only a primary
+            # confirmed visit contributes a size. No pictures or identities.
+            shape = record['image'].shape[:2]
+            if self._vote_shape != shape:
+                self._vote_sizes.clear()
+                self._vote_shape = shape
+            if self._gpu_trial():
+                record = dict(record, focus_px=self._focus_px())
             with resource_camera_tag(self.camera):
                 self.source.observations.local_frame(self.camera, self.reader, record, faces)
+            if self._gpu_trial() and len(self.people) == 1 and self._single_frame:
+                st = self._event_state(self.people[0])
+                px = st.get('first_candidate_px')
+                if (st.get('done') and st.get('recognition_occurrence') == 'arrival'
+                        and st.get('local_sample_at') == record['arrived'] and px and px > 0
+                        and not st.get('size_recorded')):
+                    self._vote_sizes.append(int(px))
+                    st['size_recorded'] = True
+
+    def _focus_px(self):
+        # Anticipate the typical first vote by about one small growth step.
+        samples = self._vote_sizes.copy()
+        target = round(.90 * median(samples)) if len(samples) >= 3 else 2 * self.min_face_px
+        return min(ANCHOR_STRONG_MIN_FACE_PX, max(32, self.min_face_px, target))
 
     def run(self):
         clock = self.source.clock
@@ -564,10 +606,11 @@ class Watcher:
                 work = trial(continuity_in=continuity_in, pending=bool(candidates)) if trial else nullcontext()
                 with work:
                     if key is not None and key != self.last_frame:
-                        for person in candidates:
-                            person.priority_used = True
                         try:
                             record, faces, backend_generation = self._detect(engine, confirming=confirming)
+                            if record is not None:
+                                for person in candidates:
+                                    person.priority_used = True
                             if candidates and record is not None and getattr(self.source.processor, 'timing_diagnostics', False) is True:
                                 log.info('Local followup camera=%s sequence=%s pending=%d wait_ms=%.1f',
                                          self.camera, record['sequence'], len(candidates),
@@ -610,6 +653,21 @@ class Watcher:
         # pixels are used for identity, presence, absence or liveness.
         rate = self.rate()
         ceiling = self._ceiling()
+        # Only a real pending vote may take the next distinct frame early.
+        # Probe metadata without copying or decoding; normal admission still
+        # checks generation, freshness, sequence, PTS and the pixel digest.
+        if self.last_frame is not None and self._priority_candidates() and hasattr(type(self.reader), 'frame_key'):
+            deadline = began + 1.0 / rate
+            for _ in range(12):
+                left = deadline - clock()
+                if left <= 0:
+                    return
+                key = self.reader.frame_key()
+                if key is not None and key[0] == self.last_frame[0] and key != self.last_frame:
+                    return
+                if self.stop_event.wait(min(.015, left)):
+                    return
+            return
         if (self.empty_since is not None and self._idle_view is not None
                 and rate < ceiling and not self.people and self.reader is not None):
             probe_at = began + max(0.25, 1.0 / ceiling)
@@ -655,6 +713,8 @@ class Watcher:
     def report(self):
         return {'camera': self.camera, 'mode': 'shadow' if self.shadow else 'native', 'state': self.state,
                 'fps': self.rate(), 'wakes': self.wakes, 'last_wake': self.last_wake,
+                'focus_px': self._focus_px() if self._gpu_trial() else None,
+                'focus_samples': len(self._vote_sizes),
                 'detect_ms': self.detect_ms, 'event_open': self.active is not None and not self.shadow,
                 'people': sum(person.event is not None for person in self.people), 'skipped': self.skipped}
 

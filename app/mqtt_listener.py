@@ -630,7 +630,7 @@ class EventProcessor:
             self._timings.setdefault(stage, deque(maxlen=128)).append(max(0.0, seconds) * 1000)
 
     _native_stages = ("native_live_to_recognition", "native_detection_to_recognition",
-                      "native_quality_to_recognition")
+                      "native_quality_to_recognition", "native_candidate_to_recognition")
 
     def _record_recognition_timing(self, eid, st, source, live_capture):
         # Stream sessions reuse this clock field at session creation, including
@@ -642,7 +642,7 @@ class EventProcessor:
         if st.get("native_event"):
             if not live_capture or source != STREAM_SOURCE or not math.isfinite(elapsed) or elapsed < 0:
                 return
-            detection = quality = None
+            detection = quality = candidate = None
             if st.get("direct_local") and st.get("local_only"):
                 lead = st.get("detection_lead", 0.0)
                 offset = st.get("quality_frame_offset")
@@ -650,8 +650,11 @@ class EventProcessor:
                     detection = elapsed + lead
                 if offset is not None and 0 <= offset <= elapsed:
                     quality = elapsed - offset
+                vote = st.get("first_candidate_at")
+                if vote is not None and start <= vote <= st["confirmed_monotonic"]:
+                    candidate = st["confirmed_monotonic"] - vote
             # Keep the three clocks aligned over the same 128 confirmations.
-            row = (elapsed, detection, quality)
+            row = (elapsed, detection, quality, candidate)
             timings = zip(self._native_stages, row)
             camera = st["camera"]
             with self._timing_lock:
@@ -1702,7 +1705,13 @@ class EventProcessor:
             return
         direct_local = local_only and stream and st.get('direct_local') and st.get('native_event')
         repeat = False
+        if direct_local and decision.status == "recognized_candidate":
+            st.setdefault("candidate_starts", {}).setdefault(
+                decision.slug, (time.perf_counter(), getattr(quality, "face_px", None)))
         if decision.status == "recognized" and direct_local:
+            first = st.get("candidate_starts", {}).get(decision.slug)
+            if first:
+                st["first_candidate_at"], st["first_candidate_px"] = first
             visit = self.stream_observations.native.local_visit(
                 st['camera'], decision.slug, eid, st['local_sample_at'])
             repeat = visit != eid

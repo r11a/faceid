@@ -70,14 +70,14 @@ ANCHOR_STRONG_MIN_FACE_PX = 64
 ANCHOR_PITCH_LIMITS = (-0.19, 0.26)
 
 
-def anchor_grade(details):
+def anchor_grade(details, *, min_face_px=ANCHOR_STRONG_MIN_FACE_PX):
     """Return (strong, rank) for anchor diagnostics from single_anchor()."""
     sharpness = float(details.get('anchor_sharpness') or 0.0)
     frontal = float(details.get('anchor_frontal') or 0.0)
     pitch = details.get('anchor_pitch')
     low, high = ANCHOR_PITCH_LIMITS
     pitch_excess = 0.0 if pitch is None else max(0.0, low - pitch, pitch - high)
-    strong = (float(details.get('anchor_face_px') or 0) >= ANCHOR_STRONG_MIN_FACE_PX
+    strong = (float(details.get('anchor_face_px') or 0) >= min_face_px
               and sharpness >= ANCHOR_MIN_SHARPNESS and frontal >= ANCHOR_MIN_FRONTAL
               and pitch is not None and pitch_excess == 0.0)
     rank = float(details.get('anchor_quality') or 0.0) - pitch_excess
@@ -91,16 +91,16 @@ def _anchor_details(quality):
             if getattr(quality, attribute, None) is not None}
 
 
-def local_frame_grade(quality):
+def local_frame_grade(quality, *, min_face_px=ANCHOR_STRONG_MIN_FACE_PX):
     """Scheduling hint only. Never change eligibility or consult an identity score."""
     details = _anchor_details(quality)
     if len(details) != 5 or not all(np.isfinite(value) for value in details.values()):
         return None
     if not quality.usable:
         return 'weak'
-    if quality.face_px < ANCHOR_STRONG_MIN_FACE_PX:
+    if quality.face_px < min_face_px:
         return 'distant'
-    strong, _ = anchor_grade(details)
+    strong, _ = anchor_grade(details, min_face_px=min_face_px)
     return 'ready' if strong and quality.score >= .60 else 'weak'
 
 

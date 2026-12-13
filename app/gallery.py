@@ -1045,8 +1045,8 @@ class Gallery:
             self.discard_unknown(uid)
             return status
 
-    def add_reference(self, slug, candidate, source=None):
-        """Add an approved reference once; return its actual addition status."""
+    def reference_duplicate(self, slug, candidate):
+        """Apply the enrollment duplicate gate to previews and saved photos."""
         with self._lock:
             entry = self._cache[slug]
             embedding = candidate["embedding"]
@@ -1058,7 +1058,13 @@ class Gallery:
                     if existing_hash is not None and np.count_nonzero(image_hash != existing_hash) <= 2:
                         duplicate = True
                         break
-            if duplicate:
+            return duplicate
+
+    def add_reference(self, slug, candidate, source=None):
+        """Add an approved reference once; return its actual addition status."""
+        with self._lock:
+            embedding = candidate["embedding"]
+            if self.reference_duplicate(slug, candidate):
                 return "duplicate", None
             filename = self.add_face(slug, candidate["crop"], embedding,
                                      source={**(source or {}), "quality": candidate["quality"]})

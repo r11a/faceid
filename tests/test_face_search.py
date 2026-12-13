@@ -42,6 +42,81 @@ class FaceSearchTests(unittest.TestCase):
         if emb is not None:
             self.search.record(eid, emb, np.zeros((80,80,3), dtype=np.uint8))
 
+    def review_setup(self):
+        slug = self.gallery.create_person('Alice')
+        rng = np.random.default_rng(760)
+        def image():
+            return rng.integers(30, 220, (96,96,3), dtype=np.uint8)
+        self.gallery.add_face(slug, image(), vector())
+        self.face.kps = np.array([[22,27],[58,27],[40,44],[24,63],[56,63]], np.float32)
+        self.engine.detect_faces = lambda img: [self.face]
+        self.face.normed_embedding = .8*vector() + .6*vector(1)
+        self.audit.start_event('review1','lobby',time.time())
+        self.audit.finalize('review1','recognized', person='Alice', confirmations=2, score=.81, margin=.4)
+        self.audit.save_evidence('review1',image())
+        return slug
+
+    def test_review_uses_landmarks_and_requires_explicit_bound_approval(self):
+        slug = self.review_setup()
+        response = self.client.post('/api/gallery-coach/review',json={'person':slug})
+        self.assertEqual(response.status_code,200,response.text)
+        report = response.json()
+        self.assertEqual(report['angles'],{'center':1,'left':0,'right':0})
+        self.assertEqual(report['missing'],['left','right'])
+        self.assertEqual(len(report['suggestions']),1)
+        choice = report['suggestions'][0]
+        self.assertEqual(choice['camera'],'lobby')
+        self.assertNotIn('embedding',choice)
+        self.assertEqual(self.gallery.persons()[slug]['count'],1)
+        body = {'token':choice['token'],'person':slug}
+        self.assertEqual(self.client.post('/api/faces/enroll',json=dict(body,person='other')).status_code,409)
+        self.assertEqual(self.client.post('/api/faces/enroll',json=body).json()['added'],1)
+        self.assertEqual(self.client.post('/api/faces/enroll',json=body).status_code,410)
+        self.assertEqual(self.gallery.persons()[slug]['count'],2)
+        self.assertEqual(self.client.post('/api/gallery-coach/review',json={'person':slug}).json()['suggestions'],[])
+
+    def test_review_rejects_changed_evidence_and_wrong_identity(self):
+        slug = self.review_setup()
+        def review():
+            response=self.client.post('/api/gallery-coach/review',json={'person':slug})
+            self.assertEqual(response.status_code,200)
+            return response.json()['suggestions']
+        token=review()[0]['token']
+        self.face.normed_embedding=vector(2)
+        self.assertFalse(review())
+        self.audit.evidence_path('review1').unlink()
+        self.assertEqual(self.client.post('/api/faces/enroll',json={'person':slug,'token':token}).status_code,410)
+        self.assertEqual(self.gallery.persons()[slug]['count'],1)
+
+    def test_review_does_not_run_full_recognition_on_group_images(self):
+        slug = self.review_setup()
+        self.engine.detect_faces = lambda img: [self.face,self.face]
+        self.engine.faces = lambda img: self.fail("unexpected group inference")
+        report = self.client.post('/api/gallery-coach/review', json={'person':slug}).json()
+        self.assertEqual(report['suggestions'], [])
+
+    def test_review_can_defer_to_live_gpu_and_resume(self):
+        slug = self.review_setup()
+        def busy(image):
+            raise TimeoutError
+        self.engine.detect_faces = busy
+        report = self.client.post('/api/gallery-coach/review',json={'person':slug}).json()
+        self.assertTrue(report['partial'])
+        self.assertFalse(report['suggestions'])
+        self.engine.detect_faces = lambda img: [self.face]
+        report = self.client.post('/api/gallery-coach/review',json={'person':slug}).json()
+        self.assertFalse(report['partial'])
+        self.assertEqual(len(report['suggestions']),1)
+
+    def test_review_skips_ambiguous_motion_and_unknown_pose(self):
+        slug=self.review_setup()
+        self.engine.detect_faces=lambda img:[self.face,self.face]
+        self.engine.faces=self.engine.detect_faces
+        response=self.client.post('/api/gallery-coach/review',json={'person':slug})
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.json()['unmeasured'],1)
+        self.assertFalse(response.json()['suggestions'])
+
     def test_unknown_similarity_is_chronological_paginated_and_not_identity(self):
         self.event('late', 'door', 300, vector())
         self.event('early', 'yard', 100, vector())

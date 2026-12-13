@@ -470,7 +470,11 @@ class StreamObservations:
         st.pop('stream_decision', None)
         st['stream_samples']=0;st.pop('stream_deadline',None);st.pop('stream_proof',None)
         session['track']=None
-        for field in ('quality_frame_offset', 'quality_burst_at', 'distant_streak', 'last_face_px'):
+        if st.get('direct_local'):
+            st.pop('best_recognized', None)
+            st.pop('candidate_starts', None)
+        for field in ('quality_frame_offset', 'quality_burst_at', 'distant_streak', 'last_face_px',
+                      'local_sample_at'):
             st.pop(field, None)
         if session['reason']!=reason:self.note(session,'evidence_reset',reason)
 
@@ -1004,15 +1008,30 @@ class StreamObservations:
         with state['processing_lock']:
             self.processor._process_face(track, state, record['image'], face, quality=quality, source='stream_camera')
 
+    @staticmethod
+    def _focus_frame(st, record, quality, grade):
+        # This changes scheduling only. The published 64 px quality clock
+        # stays comparable with 7.5.9 even on a long approach.
+        if grade == 'ready':
+            return True
+        if grade != 'distant' or 'focus_px' not in record:
+            return False
+        target = record['focus_px']
+        previous = st.get('last_face_px', 0)
+        if previous and quality.face_px >= 1.20 * previous:
+            target = max(32, round(.75 * target))
+        return local_frame_grade(quality, min_face_px=target) == 'ready'
+
     def _local_quality(self, session, record, quality, grade):
         """Time only a fresh, unambiguously associated face, before gallery matching."""
         st = session['st']
         arrived = record['arrived']
         if grade == 'ready' and 'quality_frame_offset' not in st:
             st['quality_frame_offset'] = arrived - session['started']
-            if not st.get('quality_burst_used'):
-                st['quality_burst_at'] = arrived
-                st['quality_burst_used'] = True
+        focus = self._focus_frame(st, record, quality, grade)
+        if focus and not st.get('quality_burst_used'):
+            st['quality_burst_at'] = arrived
+            st['quality_burst_used'] = True
         # Keep the burst when a small face is rapidly approaching. Slow only
         # speculative repeats of two consecutive weak or distant samples.
         px = getattr(quality, 'face_px', 0)
@@ -1023,11 +1042,11 @@ class StreamObservations:
                                 if grade in ('weak', 'distant') and not growing else 0)
         if getattr(self.processor, 'timing_diagnostics', False) is True:
             _LOGGER.info('Local quality event=%s sequence=%s grade=%s face_px=%s score=%s sharpness=%s '
-                         'frontal=%s pitch=%s growing=%s offset_ms=%.1f',
+                         'frontal=%s pitch=%s growing=%s offset_ms=%.1f focus=%s target_px=%s',
                          session['eid'], record['sequence'], grade or 'unavailable', px,
                          getattr(quality, 'score', None), getattr(quality, 'sharpness', None),
                          getattr(quality, 'frontal', None), getattr(quality, 'pitch', None),
-                         growing, (arrived-session['started'])*1000)
+                         growing, (arrived-session['started'])*1000, focus, record.get('focus_px'))
 
     def _associate(self, camera, sessions, fresh, reader, record, usable, *, early=False, found_count=None, covered=()):
         image = record['image']
@@ -1037,7 +1056,8 @@ class StreamObservations:
         measure = timed and local
         grades = {id(f): local_frame_grade(q) for f, q in usable} if local else {}
         if (local and len(fresh) == len(sessions) == len(usable) == found_count == 1
-                and grades[id(usable[0][0])] == 'ready' and getattr(reader, 'gpu_decoding', False)
+                and getattr(reader, 'gpu_decoding', False)
+                and self._focus_frame(fresh[0]['st'], record, usable[0][1], grades[id(usable[0][0])])
                 and str(getattr(self.processor.engine, 'native_device', '')).startswith('GPU')
                 and not fresh[0]['st'].get('quality_priority_used')):
             prefer = getattr(self.processor.engine, 'prefer_local_embedding', None)
@@ -1169,7 +1189,10 @@ class StreamObservations:
                 # from far and angled to near and frontal gets new keys. A lone face
                 # inside the lone event's fresh box is still that event's person;
                 # identity and liveness must still agree on every sample.
-                if found_count is not None and self._box_face(camera,s,tracks,record,found_count) is not None:
+                # A local event may keep its clock and box, but never join
+                # identity votes after a failed mutual embedding association.
+                if (not s.get('direct_local') and found_count is not None
+                        and self._box_face(camera,s,tracks,record,found_count) is not None):
                     self.note(s,'face_track_rebound')
                 else:
                     self.reset(s,'face_track_changed')

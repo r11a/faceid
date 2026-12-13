@@ -170,7 +170,9 @@ class InferenceLock:
             # after continuity deadlines. Never chain past a deferred waiter.
             pending = [t for t, w in self._queue.items() if w.get('pending')]
             if pending:
-                return min(pending)
+                # Actual identity follow-ups precede speculative image-quality
+                # hints. Within either class keep FIFO and the same deferral cap.
+                return min(pending, key=lambda t: (self._queue[t].get('speculative', False), t))
         best = None
         for ticket, waiter in self._queue.items():
             rank = _RANK[waiter["kind"]]
@@ -205,6 +207,7 @@ class InferenceLock:
                 waiter['urgent_at'] = getattr(self._local, 'urgent_at', None)
             if call == 'embed' and kind == CONFIRMATION:
                 waiter['pair'] = getattr(self._local, 'trial', None)
+                waiter['speculative'] = getattr(self._local, 'speculative', False)
             if live:
                 self._live_waiters += 1
                 self._last_live_activity = time.monotonic()
@@ -297,6 +300,7 @@ class InferenceLock:
         finally:
             self._local.trial = None
             self._local.pending = False
+            self._local.speculative = False
             self._local.urgent_at = None
             with self._condition:
                 if self._handoff and self._handoff[0] is token:
@@ -308,7 +312,9 @@ class InferenceLock:
         # Applies only inside this local GPU turn, with no priority escalation
         # for Frigate, archival work, CPU inference or other threads.
         if getattr(self._local, 'trial', None) is not None and self._kind() == CONFIRMATION:
-            self._local.pending = True
+            if not self._local.pending:
+                self._local.speculative = True
+                self._local.pending = True
 
     def expect_embedding(self):
         # Only called by the detector while it owns the engine.

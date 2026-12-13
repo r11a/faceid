@@ -29,11 +29,14 @@ const FALLBACK_LABELS = {
 function NativeTiming({ camera, timing, performance }) {
   const detection = performance.native_detection_to_recognition?.[camera];
   const quality = performance.native_quality_to_recognition?.[camera];
+  const candidate = performance.native_candidate_to_recognition?.[camera];
   const ms = value => Math.round(value) + " ms";
   const note = row => "חציון · P95 " + ms(row.p95_ms) + " · ";
   if (!detection) return <Metric label={camera + " · זיהוי חי מהתעוררות"} value={ms(timing.p50_ms)} note={note(timing) + timing.samples + " זיהויים"} />;
   return <>
     <Metric label={camera + " · מגילוי ראשון עד זיהוי"} value={ms(detection.p50_ms)} note={note(detection) + detection.samples + " זיהויים"} />
+    {candidate && <Metric label={camera + " · מהתאמה ראשונה עד אישור"} value={ms(candidate.p50_ms)}
+      note={note(candidate) + candidate.samples + " זיהויים"} />}
     <Metric label={camera + " · מתמונה איכותית עד זיהוי"} value={quality ? ms(quality.p50_ms) : "—"}
       note={(quality ? note(quality) : "") + (quality?.samples || 0) + " מתוך " + detection.samples + " זיהויים"} />
   </>;
@@ -76,7 +79,7 @@ export function HealthPage({ session } = {}) {
     <Panel><details><summary>מדידות מהירות ומנוע</summary><p>InsightFace {engine.runtime?.insightface || "—"} · {engine.model_pack || "—"} · {provider || "לא דווח"}{engine.native_precision && ` · ${engine.native_precision === "f16" ? "FP16" : engine.native_precision === "f32" ? "FP32" : engine.native_precision}`}</p><div className="metrics-grid compact"><Metric label="עיבוד תמונה — חציון" value={engine.inference?.p50_ms == null ? "—" : `${Math.round(engine.inference.p50_ms)} ms`} /><Metric label="עיבוד תמונה — P95" value={engine.inference?.p95_ms == null ? "—" : `${Math.round(engine.inference.p95_ms)} ms`} note={`${engine.inference?.samples || 0} מדידות · ${engine.inference?.failures || 0} שגיאות`} /><Metric label="המתנת תמונות בתור — P95" value={h.performance?.snapshot_queue_wait?.p95_ms == null ? "—" : `${Math.round(h.performance.snapshot_queue_wait.p95_ms)} ms`} /><Metric label="קליפים בתור נפרד" value={h.performance?.clip_queue ?? "—"} />{Object.entries(h.performance?.native_live_to_recognition || {}).map(([camera, timing]) => <NativeTiming key={camera} camera={camera} timing={timing} performance={h.performance} />)}{[["native_model_wait", "המתנה למנוע"], ["native_model_compute", "חישוב במנוע"]].map(([key, label]) => {
       const timing = h.performance?.[key];
       return timing?.samples ? <Metric key={key} label={`זיהוי מקומי · ${label}`} value={`${Math.round(timing.p50_ms)} ms`} note={`חציון לפריים · P95 ${Math.round(timing.p95_ms)} ms · ${timing.samples} מדידות`} /> : null;
-    })}<Metric label="אירוע MQTT עד זיהוי — P95" value={h.performance?.mqtt_to_recognition?.p95_ms == null ? "—" : `${Math.round(h.performance.mqtt_to_recognition.p95_ms)} ms`} note="מקבלת האירוע ב־MQTT" /><Metric label="זיהוי עד דיווח — P95" value={h.performance?.confirmed_to_notification?.p95_ms == null ? "—" : `${Math.round(h.performance.confirmed_to_notification.p95_ms)} ms`} note="עד הכנסה לתור הפרסום" /></div><p>הזמנים נמדדים מקבלת התמונה בשרת ועד לאישור הזיהוי. מדד האיכות כולל רק זיהויים שבהם הפנים היו גדולות, חדות וישרות מספיק. המדידות אינן כוללות השהיית צילום במצלמה או פתיחת דלת.</p></details></Panel>
+    })}<Metric label="אירוע MQTT עד זיהוי — P95" value={h.performance?.mqtt_to_recognition?.p95_ms == null ? "—" : `${Math.round(h.performance.mqtt_to_recognition.p95_ms)} ms`} note="מקבלת האירוע ב־MQTT" /><Metric label="זיהוי עד דיווח — P95" value={h.performance?.confirmed_to_notification?.p95_ms == null ? "—" : `${Math.round(h.performance.confirmed_to_notification.p95_ms)} ms`} note="עד הכנסה לתור הפרסום" /></div><p>זמן הגילוי והאיכות מתחיל בקבלת התמונה בשרת. זמן האישור מתחיל בהתאמה הראשונה לאותו אדם. מדד האיכות כולל פנים חדות בזווית מתאימה ובגודל 64 פיקסלים לפחות. המדידות אינן כוללות השהיית צילום במצלמה או פתיחת דלת.</p></details></Panel>
     <div className="health-columns"><Panel><div className="panel-heading"><div><span className="eyebrow">ביצועים</span><h2>עומס ומשאבים</h2></div></div><div className="resource-list"><div><Cpu /><span><b>מעבד / ספק הרצה</b><small>{hardware
       ? `בחירה: ${BACKEND_LABELS[hardware.requested_backend] || hardware.requested_backend} · פעיל: ${activeBackend}`
       : provider || "לא דווח"}</small>
