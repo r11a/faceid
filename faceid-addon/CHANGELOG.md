@@ -1,3 +1,9 @@
+## 7.5.2 — Local recognition trial (testing)
+
+- Add an explicit per-camera local-only setting for recognition measurements. Native observation begins on the first eligible face, including separate tracks for multiple people. Identity consensus, quality, freshness and association checks still apply.
+- This mode skips liveness and retains results locally. It suppresses Access1 requests, guest verification, MQTT recognition and external recognition notifications. Select required liveness to leave this mode. Existing modes retain their policies.
+- Includes the third native reader fix from 7.5.1.
+
 ## 7.5.1 — Third native stream (testing)
 
 - Fix a reader limit that left the third configured native camera waiting for capacity after preview. The dedicated native reader pool now follows the same three-camera limit as camera settings. The ordinary pool retains its two-observation limit.

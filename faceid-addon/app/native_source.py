@@ -99,6 +99,7 @@ class Watcher:
     def __init__(self, source, camera, url, profile):
         self.source, self.camera, self.url = source, camera, url
         self.shadow = event_sources.camera_source(profile) != event_sources.NATIVE
+        self.local_only = profile.get("liveness_mode") == "local_only"
         self.fps = float(profile.get('trigger_fps') or TRIGGER_FPS)
         self.rewake_seconds = float(profile.get('rewake_seconds') or 0)
         self.roi = profile.get('roi') or [0.0, 0.0, 1.0, 1.0]
@@ -212,6 +213,10 @@ class Watcher:
             person = _Person(_bbox(face), now)
             person.streak = 1
             self.people.append(person)
+            # Start observation early only in isolated mode. Identity still
+            # requires fresh, distinct post-trigger samples.
+            if self.local_only and not self.shadow and now >= self.quiet_until:
+                self._start(person, self._box(face, shape, frame_time), frame_time, now, image)
         self.state = 'no_face' if not door else 'face' if len(door) == 1 else 'faces'
         # 7.3.1: the door area is empty only without any face in it (also a small one).
         if door or self._door_faces(faces, shape, 0):
@@ -484,6 +489,7 @@ class NativeSource:
             url, profile = wanted.get(camera, (None, None))
             if (url != watcher.url or profile is None
                     or (event_sources.camera_source(profile) != event_sources.NATIVE) != watcher.shadow
+                    or (profile.get("liveness_mode") == "local_only") != watcher.local_only
                     or float(profile.get('trigger_fps') or TRIGGER_FPS) != watcher.fps
                     or float(profile.get('rewake_seconds') or 0) != watcher.rewake_seconds
                     or (profile.get('roi') or [0.0, 0.0, 1.0, 1.0]) != watcher.roi

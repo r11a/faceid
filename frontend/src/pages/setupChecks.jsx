@@ -17,7 +17,7 @@ const READY_NOTES = {
   snapshot_path: "עובד דרך תמונות Snapshot של Frigate (המסלול הישן והאיטי). \"הגדרות של Frigate\" מעבירות לזרם",
   anchor_only: "פנים משויכות לאירוע רק לפי תמונת האירוע של Frigate (איטי יותר). אשרו את התמונה בבדיקת המצלמה",
 };
-const LIVENESS = { required: "נדרשת", advisory: "מייעצת", off: "כבויה" };
+const LIVENESS = { required: "נדרשת", advisory: "מייעצת", off: "כבויה", local_only: "כבויה · זיהוי מקומי בלבד" };
 const PATHS = { snapshots: "תמונות Snapshot", stream: "זרם וידאו", native: "זרם וידאו · FaceID מעיר" };
 export const VIEW_RESULTS = {
   approved: "התמונה אושרה: התאמה לתיבת האדם של Frigate פעילה.",

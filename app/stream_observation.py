@@ -273,6 +273,7 @@ class StreamObservations:
         # Pair clocks before history I/O so its duration consumes the lease.
         wall_started=time.time();start=time.monotonic()
         st=self.processor._new_event_state(eid,camera,start_time=sight['start_time'],record=False,
+            local_only=profile.get("liveness_mode") == "local_only",
             stream_observation=True, clip_analyzed=not archive_end, event_source=sight['source'],
             mqtt_received_monotonic=time.perf_counter())
         if archive_end:

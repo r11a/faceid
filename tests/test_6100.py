@@ -56,6 +56,12 @@ ONE = [face(900, 400, 1000, 520)]
 
 
 class WakeRuleTest(unittest.TestCase):
+    def test_local_only_starts_separate_tracks_on_first_frame(self):
+        w, source = watcher(liveness_mode='local_only')
+        w.frame(ONE + [face(400, 400, 500, 520)], SHAPE, 0.0, 100.0)
+        self.assertEqual([s['kind'] for s in source.sent], ['new', 'new'])
+        self.assertNotEqual(source.sent[0]['id'], source.sent[1]['id'])
+
     def test_two_frames_with_one_face_open_one_sighting(self):
         w, source = watcher()
         w.frame(ONE, SHAPE, 0.0, 100.0)
@@ -291,6 +297,23 @@ class NativePipelineTest(unittest.TestCase):
     def use_native(self):
         self.profiles.set_wakeup('front', event_source='native')
         self.m.native.reader = Mock(return_value=self.reader)
+
+    def test_local_only_confirms_identity_without_liveness_or_external_actions(self):
+        self.profiles.update('front', min_face_px=24, role='entry', observation_source='frigate_restream',
+                             trust_local_video_network=True, liveness_mode='local_only')
+        self.use_native()
+        from app.audit import AuditStore
+        self.p.audit = AuditStore(self.root/'local.db')
+        session = self.native_sighting()
+        self.frame(1)
+        self.assertFalse(session['st']['done'])
+        self.frame(2)
+        self.assertTrue(session['st']['done'])
+        self.assertEqual(session['st']['best_person'], 'Alice')
+        self.p.liveness.analyze.assert_not_called()
+        self.p._publish_recognition.assert_not_called()
+        self.p._publish_notification.assert_not_called()
+        self.assertTrue(self.integration._queue.empty())
 
     def test_native_event_runs_the_normal_pipeline_on_the_native_reader(self):
         self.use_native()
