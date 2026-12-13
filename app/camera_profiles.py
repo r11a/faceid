@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROLES = {"observation", "entry", "exit", "entry_exit", "restricted", "intercom"}
 MODES = {"standard", "intercom"}
-LIVENESS_MODES = {"off", "advisory", "required"}
+LIVENESS_MODES = {"off", "advisory", "required", "local_only"}
 RECOGNITION_MODES = {"event", "presence", "continuous"}
 DECODE_KEYS = ("gpu_decode", "decode_width", "decode_step")
 RESTREAM_KEY = "restream_alias"

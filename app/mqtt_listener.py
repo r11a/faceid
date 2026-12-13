@@ -1378,6 +1378,8 @@ class EventProcessor:
         """Queue the Access1 identity request for a recognized decision (identity frozen now).
 
         Returns the connector's "POST started" event, or None."""
+        if st.get("local_only"):
+            return
         if (st.get("continuous_sighting") or st.get("stream_observation") and source != STREAM_SOURCE
                 or (guard is not None and not guard())):
             return None
@@ -1457,6 +1459,14 @@ class EventProcessor:
                 (getattr(connector, 'config', {}).get('cameras') or {}).get(st['camera']))
                 or (walk and walk.active(st['camera'])))
         liveness_mode = profile.get("liveness_mode", "advisory")
+        if liveness_mode == "local_only":
+            st["local_only"] = True
+        local_only = bool(st.get("local_only"))
+        if local_only:
+            liveness_service = None
+            liveness_mode = "off"
+            stream_access = False
+            walk = None
         liveness_frame = {}
         if stream_review and liveness_mode == 'required' and liveness_service is None:
             st['liveness_blocked'] = pending_live_identity = True
@@ -1654,7 +1664,7 @@ class EventProcessor:
             return
         if source in ("secure_live_snapshot", STREAM_SOURCE) and guard is not None and not guard():
             return
-        needs_proof = stream_access or (stream and str(slug).startswith('guest:'))
+        needs_proof = not local_only and (stream_access or (stream and str(slug).startswith('guest:')))
         proof_identity = st.get('stream_identity')
         proof_ready = (needs_proof and (st.get('stream_liveness') or {}).get('confirmed')
                        and proof_identity and proof_identity.status == 'recognized' and proof_identity.slug == slug
@@ -1690,7 +1700,7 @@ class EventProcessor:
             # Access1 first: audit flush, evidence image, notifications and
             # logging follow and must not delay the access request. They share
             # its database, so hold them until the POST is on its way (bounded).
-            post_gate = self._submit_access1(eid, st, proof_identity if stream else decision, source, guard) if not stream or (proof_ready and stream_access) else None
+            post_gate = self._submit_access1(eid, st, proof_identity if stream else decision, source, guard) if not local_only and (not stream or (proof_ready and stream_access)) else None
             if isinstance(post_gate, threading.Event):
                 post_gate.wait(ACCESS1_POST_GATE_SECONDS)
         if getattr(self, "face_search", None) is not None:
@@ -1738,6 +1748,19 @@ class EventProcessor:
             runner_up, runner_up_score, decision.margin,
             quality.score if quality else 0.0,
         )
+
+        if decision.status == "recognized" and local_only:
+            # Local audit only. Don't seed production visits, notifications,
+            # guest verification, presence, MQTT, re-identification or access.
+            st.update(best_score=decision.score, best_person=decision.person, done=True,
+                      final_decision=decision, notification_complete=True, best_unknown=None)
+            if self.audit:
+                self.audit.save_evidence(eid, st["best_recognized"][decision.slug]["crop"])
+                self.audit.observation(eid, st["attempts"], decision.status, **observation)
+                self.audit.finalize(eid, "recognized", end_ts=st.get("end_time"),
+                                    person=decision.person, score=decision.score,
+                                    margin=decision.margin, confirmations=decision.confirmations)
+            return
 
         if decision.status == "recognized":
             occurrence, visit_event_id = self.recognition_sessions.classify_visit(
@@ -2160,6 +2183,8 @@ class EventProcessor:
                     log.exception("Could not index face for event %s", eid)
 
     def _publish_notification(self, eid, st, status, person, score, *, margin=0.0, confirmations=0):
+        if st.get("local_only"):
+            return
         guard = st.get("recognition_guard")
         if guard is not None and not guard():
             st["notification_complete"] = True
@@ -2218,6 +2243,8 @@ class EventProcessor:
         self, eid: str, st: dict, name: str, score: float,
         decision=None, decision_status: str | None = None,
     ):
+        if st.get("local_only"):
+            return
         if st.get("access_only"):
             return
         guard = st.get("recognition_guard")
