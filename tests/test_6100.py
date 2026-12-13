@@ -430,6 +430,15 @@ class NativePipelineTest(unittest.TestCase):
         self.p._publish_recognition.assert_not_called()
         return w
 
+    def test_large_scale_step_needs_full_path_and_two_fresh_votes(self):
+        w = self._approach(55, 104, .89)
+        self.assertEqual(w.wakes, 1)
+        self.assertEqual(self.m.sessions[w.active]['st']['final_decision'].confirmations, 2)
+
+    def test_large_scale_step_cannot_cross_interruption(self):
+        interrupted = self._approach(55, 104, .89, interrupt=True)
+        self.assertEqual(interrupted.wakes, 2)
+
     def test_small_unusable_face_can_start_clock_without_starting_identity(self):
         w = self._approach(42, 59, .8742, small=True)
         self.assertEqual(w.wakes, 1)

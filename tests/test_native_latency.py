@@ -20,6 +20,140 @@ class NativeLatencyTests(unittest.TestCase):
     _local_watcher, _deliver_local = _base._local_watcher, _base._deliver_local
     good = FaceQuality(.81, 80, .92, .7, .8, .6, .8, True, .02)
 
+    def _gpu_watcher(self):
+        w = self._local_watcher()
+        self.engine.native_device = 'GPU.0'
+        self.reader.gpu_decoding = True
+        self.m._quality = lambda *args: self.good
+        self.p.timing_diagnostics = True
+        return w
+
+    def _send(self, w, n, *faces):
+        import numpy as np
+        now = time.monotonic()
+        self.reader.record = dict(sequence=n, generation=1, arrived=now, pts_ms=1000+n*160,
+                                  image=np.full((180, 640, 3), n, np.uint8))
+        w._dispatch_detection(self.reader.record, list(faces), 0, self.engine, now)
+
+    def test_rejected_followup_retries_once_and_starts_two_fresh_votes(self):
+        w = self._gpu_watcher()
+        self._deliver_local(w, 1, 12)
+        p = w.people[0]
+        p.checks, p.priority_used = 4, True
+        st = self.m.sessions[w.active]['st']
+        self.m._quality = lambda *a: replace(self.good, usable=False, face_px=59)
+        self._deliver_local(w, 2, 14)
+        self.assertFalse(st['decision'].observations)
+        self.assertFalse(w._priority_candidates())
+        self.assertEqual(w.rate(), CONFIRM_FPS)
+        self.m._quality = lambda *a: replace(self.good, face_px=40)
+        self._deliver_local(w, 3, 16)
+        self.assertFalse(st['done'])
+        self.assertEqual(w._priority_candidates(), [p])
+        self._deliver_local(w, 4, 19)
+        self.assertTrue(st['done'])
+        self.assertEqual(st['final_decision'].confirmations, 2)
+        self.assertEqual(w.wakes, 1)
+        self.assertTrue(self.integration._queue.empty())
+        self.p._publish_recognition.assert_not_called()
+
+    def test_retry_is_not_rearmed_by_another_rejection_or_missing_face(self):
+        w = self._gpu_watcher()
+        for n in (1,3):
+            self.m._quality = lambda *a: replace(self.good, face_px=40)
+            self._deliver_local(w, n, 12)
+            p = w.people[0]
+            p.checks, p.priority_used = 4, True
+            self.m._quality = lambda *a: replace(self.good, usable=False, face_px=39)
+            self._deliver_local(w, n+1, 12)
+            self.assertEqual(w.rate(), CONFIRM_FPS if n==1 else w.fps)
+        self.assertFalse(self.m.sessions[w.active]['st']['decision'].observations)
+        self._send(w, 5)
+        self.assertFalse(w._confirming())
+
+    def _turn(self, final_degrees, *, delay=0., second=False):
+        import numpy as np
+        w = self._gpu_watcher()
+        self.gallery.match_candidates.side_effect = [
+            [('alice','Alice',value),('other','Other',.14)] for value in (.47,.503,.598,.85)]
+        from unittest.mock import patch
+        start = time.monotonic()
+        self.m.native.wall = lambda: time.time()
+        self.m.native.clock = lambda: time.monotonic()
+        for n, angle in enumerate((0,36,final_degrees),1):
+            size = (48,66,76)[n-1]
+            face = self.face(n,bbox=[90-size//2,20,90+size//2,20+size])
+            face.normed_embedding = np.array([np.cos(np.deg2rad(angle)),np.sin(np.deg2rad(angle))],np.float32)
+            self.m._quality = lambda *a: replace(self.good, face_px=size, pitch=.30)
+            faces = [face]
+            if n == 3 and second:
+                faces.append(self.face(8,bbox=[300,20,380,100],other=True))
+            offset = .25*n + (delay if n==3 else 0)
+            with patch('time.monotonic',return_value=start+offset), patch('time.time',return_value=1700000000+offset):
+                self._send(w, n, *faces)
+        self.assertTrue(self.integration._queue.empty())
+        self.p._publish_recognition.assert_not_called()
+        return w, self.m.sessions[w.active]
+
+    def test_one_clear_turn_uses_first_real_vote_not_unmatched_distant_face(self):
+        with self.assertLogs('app.stream_observation', level='INFO') as logs:
+            w, session = self._turn(56)
+        self.assertEqual(w.wakes, 1)
+        self.assertTrue(session['st']['done'])
+        self.assertEqual(session['st']['final_decision'].confirmations, 2)
+        self.assertTrue(any('vote_continuity' in line for line in logs.output))
+        self.assertFalse(any(x['reason']=='liveness_unavailable' for x in session['timeline'] if 'reason' in x))
+
+    def test_incompatible_replacement_with_same_gallery_label_never_inherits_vote(self):
+        with self.assertLogs('app.stream_observation', level='INFO') as logs:
+            w, session = self._turn(124)
+        self.assertFalse(session['st']['done'])
+        self.assertEqual(len(session['st']['decision'].observations),1)
+        self.assertTrue(any('similarity' in line for line in logs.output))
+
+    def test_turn_cannot_recover_after_vote_timeout(self):
+        w, session = self._turn(56, delay=.81)
+        self.assertFalse(session['st']['done'])
+
+    def test_turn_cannot_recover_with_second_person(self):
+        w, session = self._turn(56, second=True)
+        self.assertEqual(w.wakes, 2)
+        self.assertFalse(any(s['st']['done'] for s in self.m.sessions.values()))
+
+    def test_two_walkers_crossing_then_separating_need_independent_votes(self):
+        w = self._gpu_watcher()
+        self.gallery.match_candidates.side_effect = lambda emb,limit: (
+            [('a','Alice',.9),('b','Bob',.1)] if emb[0]>emb[1] else [('b','Bob',.9),('a','Alice',.1)])
+        for n, (a,b) in enumerate(((16,245),(108,122),(245,16),(248,13),(251,10)),1):
+            alice = self.face(n, bbox=[a,15,a+60,95])
+            bob = self.face(n, bbox=[b,15,b+60,95], other=True)
+            self._send(w,n,*([alice,bob] if n<3 else [bob,alice]))
+            if n < 5:
+                self.assertFalse(any(s['st']['done'] for s in self.m.sessions.values()))
+        self.assertCountEqual([s['st']['best_person'] for s in self.m.sessions.values()
+                               if s['st']['done']], ['Alice','Bob'])
+        self.assertTrue(self.integration._queue.empty())
+        self.p._publish_recognition.assert_not_called()
+
+    def test_night_reject_reason_distinguishes_quality_and_pose(self):
+        from app.subject_association import usable_faces
+        import numpy as np
+        p = dict(event_source='native',liveness_mode='local_only',min_face_px=48,night_min_face_px=84)
+        for expected, changes in [('pitch',dict(pitch=.32)),('frontal',dict(frontal=.28)),
+                                  ('illumination',dict(illumination=.1)),('size',dict(face_px=43)),
+                                  ('contrast',dict(contrast=.13)),('sharpness',dict(sharpness=.21)),
+                                  ('detection',dict(detection=.63)), ('score', dict(score=.55))]:
+            quality = replace(self.good, usable=False, **changes)
+            def measure(*a, diagnostics, **kw):
+                diagnostics.update(size_rejected=True)
+                return quality
+            from unittest.mock import patch
+            with patch('app.subject_association.measure_face_quality', measure):
+                d = {}
+                self.assertFalse(usable_faces(np.zeros((100,100,3)),[self.face(1)],p,
+                                 min_face_px=48,min_quality=.35,hour=21,local_lighting=True,diagnostics=d))
+                self.assertEqual(d['night_gate'], expected)
+
     def test_night_lighting_requires_isolated_clear_face_and_day_floor(self):
         import numpy as np
         from types import SimpleNamespace

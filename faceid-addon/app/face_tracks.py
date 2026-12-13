@@ -91,7 +91,7 @@ class FaceTracker:
             return None
         return best
 
-    def update(self, faces, now, *, motion_track=None):
+    def update(self, faces, now, *, motion_track=None, vote=None, diagnostics=None):
         """Return ([(track_id, face), ...], expired_ids) in input face order.
 
         Faces with invalid boxes/embeddings and unmatched faces at capacity are
@@ -107,7 +107,9 @@ class FaceTracker:
             del self._tracks[key]
 
         observations = []
+        count = 0
         for face in faces:
+            count += 1
             observation = self._observation(face)
             if observation is not None:
                 observations.append((face, *observation))
@@ -124,6 +126,35 @@ class FaceTracker:
                 if (embedding.shape == track.embedding.shape
                         and (traced or self._plausible_motion(track.bbox, bbox))):
                     scores[row, col] = float(np.dot(embedding, track.embedding))
+
+        # For a lone direct-local walker only, the immediately preceding
+        # qualifying sample can be a better reference than a distant non-vote.
+        # Never modify the fixed prototype, rescue a margin failure, override
+        # motion, or reuse this reference for a chain of assignments.
+        if (vote is not None or diagnostics is not None) and count == len(observations) == 1 and track_ids:
+            row = scores[0]
+            best = int(np.argmax(row))
+            value = row[best]
+            reason = ('motion' if not np.isfinite(value) else
+                      'similarity' if value < .65 else
+                      'margin' if self._unique_best(row) is None else 'matched')
+            agreement = None
+            if vote is not None and reason == 'similarity' and track_ids[best] == vote[0]:
+                track = self._tracks[vote[0]]
+                _, box, vector = observations[0]
+                # No other plausible spatial match, no absence and no
+                # motion-path override. Require direct pair agreement.
+                if (np.isfinite(row).sum() == 1 and not track.missing
+                        and 0 < now - track.last_seen <= .70
+                        and self._plausible_motion(track.bbox, box)
+                        and vote[1].shape == vector.shape):
+                    agreement = float(np.dot(vector, vote[1]))
+                    if .75 <= agreement <= 1.000001:
+                        row[best] = agreement
+                        reason = 'vote_continuity'
+            if diagnostics is not None:
+                diagnostics.update(reason=reason, similarity=round(float(value), 4) if np.isfinite(value) else None,
+                                   vote_similarity=round(agreement, 4) if agreement is not None else None)
 
         # Evaluate both directions before any mutation; a greedy match could
         # otherwise hide ambiguity by consuming a competing track first.

@@ -53,15 +53,26 @@ def usable_faces(image, faces, profile, *, min_face_px, min_quality,
         quality = measure_face_quality(image, face, min_face_px=minimum,
                                        min_quality=min_quality, diagnostics=gates)
         largest_face_px = max(largest_face_px, getattr(quality, 'face_px', 0))
-        if (adaptive and gates.get('size_rejected') and quality.face_px >= lit_floor
-                and not gates.get('score_rejected') and not gates.get('detection_rejected')
-                and quality.illumination >= .5 and quality.contrast >= .25
-                and quality.detection >= .70 and quality.sharpness >= .35
-                and quality.score >= max(.65, min_quality)
-                and anchor_grade(_anchor_details(quality), min_face_px=lit_floor)[0]):
-            # Keep the conservative night score. Only the size gate changes.
-            quality = replace(quality, usable=True)
-            lit = True
+        if adaptive and gates.get('size_rejected'):
+            # Report only the first blocking condition. Use the same gates
+            # for the decision and diagnostics, even with logging disabled.
+            low, high = ANCHOR_PITCH_LIMITS
+            checks = (
+                ('size', quality.face_px >= lit_floor),
+                ('detection', not gates.get('detection_rejected') and quality.detection >= .70),
+                ('illumination', quality.illumination >= .5),
+                ('contrast', quality.contrast >= .25),
+                ('sharpness', quality.sharpness >= .35),
+                ('frontal', quality.frontal >= ANCHOR_MIN_FRONTAL),
+                ('pitch', quality.pitch is not None and low <= quality.pitch <= high),
+                ('score', not gates.get('score_rejected') and quality.score >= max(.65, min_quality)),
+            )
+            blocked = next((key for key, passed in checks if not passed), None)
+            _diagnostics(diagnostics, night_gate=blocked or 'accepted')
+            if blocked is None:
+                # Keep the conservative night score. Only the size gate changes.
+                quality = replace(quality, usable=True)
+                lit = True
         if quality.usable:
             result.append((face, quality))
         else:
