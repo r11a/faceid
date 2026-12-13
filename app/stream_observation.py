@@ -1112,6 +1112,10 @@ class StreamObservations:
                     with self.lock:
                         s.pop('in_sample',None);held=s.pop('finish_after',None)
                     if held:self.finish(s,held)
+        # Direct native trials already open one sighting per door face.
+        # An unassigned face must not start a parallel camera-only identity.
+        if any(s.get('direct_local') for s in fresh):
+            return
         # Give a just-requested crop a short chance to bind the first frame. A
         # delayed/poor crop must not suppress recognition of the camera's own tracks.
         if not early and any(record['arrived'] >= s['started'] and

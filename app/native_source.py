@@ -164,9 +164,17 @@ class Watcher:
         either way are `crossed`; faces in no pair are `new`. A lone pair still needs plausible spatial motion."""
         boxes = [_bbox(face) for face in door]
         near = [[_near(person.bbox, box) for box in boxes] for person in self.people]
-        if self.local_only and not self.shadow and len(self.people) == len(boxes) == 1:
-            # Use the tracker's motion model only for a solitary local trial.
-            near[0][0] = FaceTracker._plausible_motion(np.asarray(self.people[0].bbox), np.asarray(boxes[0]))
+        if self.local_only and not self.shadow and len(boxes) == 1:
+            # Held sightings survive a short absence. They must not narrow the
+            # motion gate for the sole visible walker, or compete for that move.
+            visible = [i for i, person in enumerate(self.people) if person.streak]
+            if len(self.people) == 1:
+                near[0][0] = FaceTracker._plausible_motion(np.asarray(self.people[0].bbox), np.asarray(boxes[0]))
+            elif len(visible) == 1 and not any(row[0] for row in near):
+                plausible = [i for i, person in enumerate(self.people)
+                             if FaceTracker._plausible_motion(np.asarray(person.bbox), np.asarray(boxes[0]))]
+                if plausible == visible:
+                    near[visible[0]][0] = True
         per_face = [sum(row[j] for row in near) for j in range(len(door))]
         pairs, crossed = [], []
         for i, person in enumerate(self.people):

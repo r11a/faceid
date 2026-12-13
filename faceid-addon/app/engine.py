@@ -155,6 +155,10 @@ class InferenceLock:
         """The waiter that may take the engine now (None: nobody yet)."""
         if self._busy or not self._queue:
             return None
+        if self._handoff and now < self._handoff[1]:
+            # The detector and at most its own first embedding share a turn.
+            return next((ticket for ticket, waiter in self._queue.items()
+                         if waiter.get('pair') is self._handoff[0]), None)
         best = None
         for ticket, waiter in self._queue.items():
             rank = _RANK[waiter["kind"]]
@@ -167,8 +171,6 @@ class InferenceLock:
                 best = (rank, ticket)
         rank, ticket = best
         kind = self._queue[ticket]["kind"]
-        if self._handoff and now < self._handoff[1] and kind in (WAKEUP, BACKGROUND, SHADOW) and rank >= 0:
-            return None
         if kind == WAKEUP and rank >= 0 and self._live_reservations:
             return None                 # a recognition sample is between its model calls
         if kind in (BACKGROUND, SHADOW) and (self._live_waiters or self._live_reservations):
@@ -185,6 +187,8 @@ class InferenceLock:
             arrived = _clock()
             ticket = next(self._tickets)
             waiter = self._queue[ticket] = {"kind": kind, "arrived": arrived, "blocked": {}}
+            if call == 'embed' and kind == CONFIRMATION:
+                waiter['pair'] = getattr(self._local, 'trial', None)
             if live:
                 self._live_waiters += 1
                 self._last_live_activity = time.monotonic()
@@ -239,7 +243,13 @@ class InferenceLock:
                     if overlap > 0:
                         waiter["blocked"][holder["label"]] = waiter["blocked"].get(holder["label"], 0.0) + overlap * 1000
             if holder and holder.get('handoff'):
-                self._handoff = (holder['handoff'], now + EMBED_HANDOFF)
+                # Never defer a live waiter behind two paired turns. A missed
+                # handoff expires even if preprocessing or audit I/O stalls.
+                live = [w for w in self._queue.values() if w['kind'] in (RECOGNITION, CONFIRMATION, WAKEUP)]
+                if not any(w.get('deferred') for w in live):
+                    for waiter in live:
+                        waiter['deferred'] = True
+                    self._handoff = (holder['handoff'], now + EMBED_HANDOFF)
             if self._busy_live:
                 self._last_live_activity = time.monotonic()
             self._busy_live = False

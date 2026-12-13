@@ -1,3 +1,10 @@
+## 7.5.5 - Local recognition continuity (testing)
+
+- A sole moving face in native local-only mode can keep its sighting past an unrelated held track. The existing motion check must uniquely agree. Multiple plausible predecessors, crossings and stale frames cannot use this recovery.
+- Unassigned direct local observations no longer spawn a parallel camera-only identity. Regular Frigate and access-enabled processing are unchanged.
+- Give only the matching first embedding up to 30 ms to begin after a local GPU detection. A queued live request can be deferred by at most one paired turn. Normal aging still applies between turns.
+- Keep existing quality, distinct-frame, identity and local-only isolation rules. Validate on site before treating this build as production.
+
 ## 7.5.4 — Faster local GPU confirmation (testing)
 
 - When a native local-only camera uses GPU decoding and GPU inference, sample up to three follow-up frames at 6 Hz within 1.25 seconds of opening a track. The burst stops on decision or loss of the face. Acquisition, CPU fallback and normal access policies keep their existing rates.

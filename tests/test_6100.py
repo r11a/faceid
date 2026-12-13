@@ -56,6 +56,14 @@ ONE = [face(900, 400, 1000, 520)]
 
 
 class WakeRuleTest(unittest.TestCase):
+    def test_local_motion_recovery_refuses_two_plausible_predecessors(self):
+        w, _ = watcher(liveness_mode='local_only')
+        w.frame([face(300, 400, 400, 520)], SHAPE, 0, 0)
+        w.frame([face(700, 400, 800, 520)], SHAPE, .25, .25)
+        self.assertEqual([p.streak for p in w.people], [0, 1])
+        w.frame([face(500, 400, 600, 520)], SHAPE, .5, .5)
+        self.assertEqual([p.streak for p in w.people], [0, 0, 1])
+
     def test_local_only_starts_separate_tracks_on_first_frame(self):
         w, source = watcher(liveness_mode='local_only')
         w.frame(ONE + [face(400, 400, 500, 520)], SHAPE, 0.0, 100.0)
@@ -319,6 +327,49 @@ class NativePipelineTest(unittest.TestCase):
         self.assertEqual(report['native_model_wait'], dict(samples=1,p50_ms=11,p95_ms=11))
         self.assertEqual(report['native_live_to_recognition'], {})
         self.assertTrue(self.integration._queue.empty())
+
+    def test_local_walker_moves_past_held_sighting_without_splitting(self):
+        self.profiles.update('front', min_face_px=24, role='entry', observation_source='frigate_restream',
+                             trust_local_video_network=True, liveness_mode='local_only')
+        self.use_native()
+        w = Watcher(self.m.native, 'front', URL, self.profiles.get('front'))
+        w.reader = self.reader
+        def dispatch(n, xs):
+            now = time.monotonic()
+            self.reader.record = dict(sequence=n, generation=1, arrived=now, pts_ms=1000+n*250,
+                                      image=np.full((100, 640, 3), n, np.uint8))
+            faces = [self.face(n, bbox=[x, 10, x+45, 80]) for x in xs]
+            w._dispatch_detection(self.reader.record, faces, 0, self.engine, now)
+        dispatch(1, [5])
+        old = self.m.sessions[w.active]['st']
+        dispatch(2, [])
+        dispatch(3, [320])
+        current = self.m.sessions[w.people[-1].event]['st']
+        self.assertFalse(current['done'])
+        dispatch(4, [405])
+        self.assertEqual(w.wakes, 2)
+        self.assertFalse(old['done'])
+        self.assertEqual(current['attempts'], 2)
+        self.assertEqual(current['best_person'], 'Alice')
+        self.assertTrue(self.integration._queue.empty())
+        self.p._publish_recognition.assert_not_called()
+
+    def test_local_unassigned_face_cannot_open_a_secondary_identity(self):
+        self.profiles.update('front', min_face_px=24, role='entry', observation_source='frigate_restream',
+                             trust_local_video_network=True, liveness_mode='local_only')
+        self.use_native()
+        w = Watcher(self.m.native, 'front', URL, self.profiles.get('front'))
+        w.reader = self.reader
+        with patch.object(self.m, '_box_face', return_value=None), patch.object(self.m, '_camera_face') as fallback, \
+                patch('app.stream_observation.ANCHOR_REFRESH_INTERVAL', 0):
+            for n in (1, 2):
+                now = time.monotonic()
+                self.reader.record = dict(sequence=n, generation=1, arrived=now, pts_ms=1000+n*250,
+                                          image=np.full((100, 260, 3), n, np.uint8))
+                w._dispatch_detection(self.reader.record, [self.face(n)], 0, self.engine, now)
+            self.assertEqual(w.wakes, 1)
+            self.assertEqual(self.m.sessions[w.active]['st']['attempts'], 0)
+            fallback.assert_not_called()
 
     def test_local_walker_uses_trigger_and_next_distinct_frame_without_redetection(self):
         self.profiles.update('front', min_face_px=24, role='entry', observation_source='frigate_restream',
