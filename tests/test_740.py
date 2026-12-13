@@ -136,6 +136,32 @@ class SchedulerTest(unittest.TestCase):
             held.set()
             release.wait(3)
 
+    def test_overdue_confirmation_keeps_its_own_embedding_then_yields_to_scan(self):
+        lock = InferenceLock()
+        lock._queue[10] = dict(kind='wakeup', arrived=time.perf_counter()-1, blocked={})
+        with lock.local_gpu_work(continuity_in=0, pending=True):
+            with lock('detect'):
+                lock.expect_embedding()
+            now = time.perf_counter()
+            lock._queue[11] = dict(kind='confirmation', arrived=now, pair=lock._local.trial, pending=True)
+            self.assertEqual(lock._next(now), 11)
+            lock._queue.pop(11)
+            with lock('embed'):
+                pass
+            self.assertEqual(lock._next(time.perf_counter()), 10)
+            lock._queue.clear()
+
+    def test_motion_moves_ahead_of_only_an_ordinary_fresh_scan(self):
+        lock = InferenceLock()
+        lock._queue = {1: dict(kind='wakeup', arrived=10.),
+                       2: dict(kind='wakeup', arrived=10.1, motion=True)}
+        self.assertEqual(lock._next(10.2), 2)
+        self.assertEqual(lock._next(10.31), 1)
+        lock._queue[1]['deferred'] = True
+        self.assertEqual(lock._next(10.2), 1)
+        lock._queue[3] = dict(kind='recognition', arrived=10.15)
+        self.assertEqual(lock._next(10.2), 3)
+
     def test_continuity_deadline_can_precede_a_scan_only_once(self):
         lock = InferenceLock()
         lock._queue = {1: dict(kind='wakeup', arrived=10.),
@@ -227,6 +253,37 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(lock._next(now), 12)
             self.assertEqual(lock._next(now+.01), 10)
             lock._queue.clear()
+
+    def test_motion_does_not_charge_fairness_to_a_scan_that_arrived_later(self):
+        lock = InferenceLock(wakeup_max_wait=5)
+        now = time.perf_counter()
+        lock._queue[-1] = dict(kind='wakeup', arrived=now, blocked={})
+        with lock.local_gpu_work(motion=True), lock.wakeup_work(), lock('detect'):
+            lock._queue[1] = dict(kind='wakeup', arrived=time.perf_counter(), blocked={})
+        self.assertEqual(lock._next(now + 6), -1)
+        lock._queue.pop(-1)
+        lock._queue[2] = dict(kind='confirmation', arrived=now, pending=True)
+        self.assertEqual(lock._next(now + 6), 2)
+
+    def test_motion_is_a_one_turn_hint_in_the_actual_queue(self):
+        lock = InferenceLock(wakeup_max_wait=2)
+        order = []
+
+        def scan(camera, motion):
+            with camera_tag(camera), lock.local_gpu_work(motion=motion), lock.wakeup_work(), lock('detect'):
+                order.append(camera)
+
+        with ThreadPoolExecutor(3) as pool:
+            with lock('detect'):
+                idle = pool.submit(scan, 'idle', False)
+                wait_for(lambda: len(lock._queue) == 1)
+                first = pool.submit(scan, 'first', True)
+                wait_for(lambda: len(lock._queue) == 2)
+                second = pool.submit(scan, 'second', True)
+                wait_for(lambda: len(lock._queue) == 3)
+            for future in (idle, first, second):
+                future.result(timeout=3)
+        self.assertEqual(order, ['first', 'idle', 'second'])
 
     def test_queued_scan_cannot_be_deferred_by_two_consecutive_pairs(self):
         lock = InferenceLock()

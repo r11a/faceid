@@ -39,6 +39,15 @@ describe("actual health contract", () => {
     const html = renderToStaticMarkup(<HealthPage />);
     for (const value of ["Axis · מגילוי ראשון", "1800 ms", "441 ms", "527 ms", "4 מתוך 5", "0 מתוך 5", "—"]) expect(html).toContain(value);
   });
+  it("shows full approach time and identifies the subset with restarted evidence", () => {
+    const row = { samples: 5, p50_ms: 4145, p95_ms: 4728 };
+    resources({health:{performance:{native_live_to_recognition:{Axis:row},
+      native_detection_to_recognition:{Axis:row}, native_rebound_to_recognition:{
+        Axis: { samples: 2, p50_ms: 862, p95_ms: 928 }
+      }}}, "system-report":{}});
+    const html = renderToStaticMarkup(<HealthPage />);
+    for (const value of ["4145 ms", "862 ms", "2 מתוך 5", "חידוש המעקב"]) expect(html).toContain(value);
+  });
   it("keeps candidate-to-confirmation separate from the 64 px quality clock", () => {
     const row = { samples: 5, p50_ms: 1500, p95_ms: 2110 };
     resources({health:{performance:{native_live_to_recognition:{Axis:row},

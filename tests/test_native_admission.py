@@ -379,6 +379,7 @@ def test_idle_local_gpu_catches_late_motion_without_requesting_evidence(motion, 
     w.stop_event.wait.side_effect = lambda delay: now.__setitem__(0, now[0] + delay)
     w._wait_next(2, lambda: now[0])
     assert now[0] == pytest.approx(expected)
+    assert w._motion_wake is motion
     assert not source.sent and not w.people
 
 

@@ -1,3 +1,11 @@
+## 7.6.1 - Approach continuity and GPU scheduling (testing)
+
+- A lone approaching face on a local-only GPU camera can keep one visit when the original motion check rejects a scale change. Small, time-aligned preview crops must show a continuous, unambiguous path. A gap or uncertain path still starts a separate sighting.
+- This recovery keeps the visit clock only. Identity evidence restarts before the next sample is admitted. No earlier vote or preview can count toward recognition. Existing frame, track, quality, liveness and access rules remain in force.
+- Health retains time from first detection and shows time from the last renewed association for visits that restarted evidence. The first matching vote and fixed quality clocks stay separate.
+- An urgent local GPU detection can finish its paired embedding in one bounded turn. A local motion hint can move ahead of an ordinary idle scan once. Overdue scans, live reservations and deferred work keep their safeguards.
+- No changes to camera settings, gallery, access permissions or site trust.
+
 ## 7.6.0 - Per-camera local scheduling and reviewed reference photos (testing)
 
 - A local GPU camera uses the size of the first matching face from up to 16 independent confirmed visits to time a short burst. After three visits it aims just before the median first match. A fast approach can trigger an earlier burst. These in-memory hints reset on restart or resolution change and never count as identity evidence.

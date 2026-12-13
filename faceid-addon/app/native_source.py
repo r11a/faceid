@@ -150,6 +150,48 @@ def _continuous_motion(path, old, new, shape):
     return 'continuous'
 
 
+def _growing_approach(path, old, new, shape):
+    """Check motion on a common scale, for the visit clock only.
+
+    Never feed these crops to recognition. Even a similar-looking replacement
+    can follow the same path, so a successful bridge restarts identity votes.
+    """
+    h, w = path[0][1].shape
+    scale = np.array([w / shape[1], h / shape[0]])
+    a, b = (np.asarray(box).reshape(2, 2) * scale for box in (old, new))
+    size, end_size = a[1] - a[0], b[1] - b[0]
+    if np.any(size < 12) or np.any(end_size > 128):
+        return False
+    growth = end_size / size
+    delta = b.mean(axis=0) - a.mean(axis=0)
+    if (not 1.1 <= growth[0] <= 1.65 or not 1 <= growth[1] <= 1.65
+            or abs(growth[0] - growth[1]) > .25 or np.linalg.norm(delta / size) > 8):
+        return False
+
+    # Interpolate the expected crop by time, not frame number. Verify the
+    # texture and competing matches at each step using the ordinary path test.
+    start = path[0][0]
+    duration = path[-1][0] - start
+    normalized = []
+    previous = start
+    for tick, image in path:
+        dt = tick - previous
+        if (image.shape != (h, w) or not duration > 0 or not start <= tick <= start+duration
+                or (normalized and not 0 < dt <= .27)
+                or np.linalg.norm(delta / size) * dt / duration > 1.5):
+            return False
+        box = a + (b-a) * ((tick-start) / duration)
+        if np.any(box[0] < 1) or np.any(box[1] >= (w-1, h-1)):
+            return False
+        x, y = box.mean(axis=0)
+        sx, sy = (32, 38) / (box[1]-box[0])
+        matrix = np.float32([[sx, 0, 96-sx*x], [0, sy, 96-sy*y]])
+        normalized.append((tick, cv2.warpAffine(image, matrix, (192, 192))))
+        previous = tick
+    fixed = (80, 77, 112, 115)
+    return _continuous_motion(normalized, fixed, fixed, (192, 192)) == 'continuous'
+
+
 class _Person:
     """7.3.0: one door face followed from check to check; `event` is its sighting id."""
     __slots__ = ('bbox', 'streak', 'last_face', 'last_update', 'event', 'opened', 'checks', 'priority_used')
@@ -175,6 +217,7 @@ class Watcher:
         self.stop_event = threading.Event()
         self.thread = None
         self._idle_view = None
+        self._motion_wake = False
         self._single_frame = False
         self._vote_sizes = deque(maxlen=16)
         self._vote_shape = None
@@ -294,7 +337,11 @@ class Watcher:
         path = path_fn(self.reader, previous, arrival, self.reader.generation)
         if not path or path[0][0] != previous or path[-1][0] != arrival:
             return 'missing_path'
-        return _continuous_motion(path, person.bbox, _bbox(face), shape)
+        box = _bbox(face)
+        result = _continuous_motion(path, person.bbox, box, shape)
+        if result == 'scale' and _growing_approach(path, person.bbox, box, shape):
+            return 'approach_restart'
+        return result
 
     def frame(self, faces, shape, now, frame_time, image=None, arrived=None):
         """One distinct frame's detections (`image`: the frame, for the wake-up picture)."""
@@ -326,15 +373,21 @@ class Watcher:
                     self.people.remove(person)
                     pairs.remove((person, face))
                     new.append(face)
-        motion_event = None
+        motion_event = restart_event = None
         if self.local_only and not self.shadow and new and self.people:
             reason = 'multiple_faces_or_tracks'
             if len(faces) == len(self.people) == 1 and not crossed:
                 person = self.people[0]
                 reason = self._motion(person, new[0], shape, previous, arrival)
-                if reason == 'continuous':
+                if reason in ('continuous', 'approach_restart'):
                     pairs, new = [(person, new[0])], []
-                    motion_event = person.event
+                    if reason == 'continuous':
+                        motion_event = person.event
+                    else:
+                        # Keep one visit and its start time, never override the
+                        # tracker's spatial gate or count a pre-bridge vote.
+                        restart_event = person.event
+                        person.priority_used = False
             if getattr(getattr(self.source, 'processor', None), 'timing_diagnostics', False) is True:
                 log.info('Local motion camera=%s result=%s gap_ms=%.1f tracks=%d faces=%d',
                          self.camera, reason, (arrival-previous)*1000 if previous is not None else 0,
@@ -357,7 +410,8 @@ class Watcher:
                 self._start(person, box, frame_time, now, image)
             elif person.event is not None and (self.local_only or now - person.last_update >= UPDATE_SECONDS):
                 person.last_update = now
-                self.source.emit(self, 'update', box=box, event_id=person.event)
+                extra = {'restart_evidence': True} if person.event == restart_event else {}
+                self.source.emit(self, 'update', box=box, event_id=person.event, **extra)
         for person in [p for p in self.people if id(p) not in seen and p not in crossed]:
             person.streak = 0
             if person.event is None:
@@ -603,7 +657,8 @@ class Watcher:
                     age = clock() - self.last_frame_at
                     if 0 <= age < ABSENCE_MAX_GAP:
                         continuity_in = max(0.0, ABSENCE_MAX_GAP - age - 0.55)
-                work = trial(continuity_in=continuity_in, pending=bool(candidates)) if trial else nullcontext()
+                work = trial(continuity_in=continuity_in, pending=bool(candidates),
+                             motion=self._motion_wake) if trial else nullcontext()
                 with work:
                     if key is not None and key != self.last_frame:
                         try:
@@ -651,6 +706,7 @@ class Watcher:
     def _wait_next(self, began, clock):
         # Motion can only request an earlier normal inference. No sampled
         # pixels are used for identity, presence, absence or liveness.
+        self._motion_wake = False
         rate = self.rate()
         ceiling = self._ceiling()
         # Only a real pending vote may take the next distinct frame early.
@@ -688,6 +744,7 @@ class Watcher:
                         record = self.reader.frame_record()
                         image = record.get('image') if record else None
                     if self._motion_hint(image):
+                        self._motion_wake = bool(preview and image is not None)
                         return
                 except Exception:
                     log.debug('Motion preview unavailable for %s', self.camera, exc_info=True)
@@ -904,7 +961,8 @@ class NativeSource:
         st = (getattr(self.processor, 'events', None) or {}).get(event_id)
         return bool(isinstance(st, dict) and st.get('done') and st.get('final_decision') is not None)
 
-    def emit(self, watcher, kind, *, box=None, start_time=None, event_id=None, reason=None, image=None):
+    def emit(self, watcher, kind, *, box=None, start_time=None, event_id=None, reason=None, image=None,
+             restart_evidence=False):
         sight = event_sources.sighting(
             source=event_sources.NATIVE, event_id=event_id or watcher.active, camera=watcher.camera,
             kind=kind, start_time=start_time, ended=kind == 'end', box=box, image=image)
@@ -916,6 +974,8 @@ class NativeSource:
                 if getattr(watcher, '_approach', None) is not None:
                     sight['first_detection'] = watcher._approach[0]
             elif kind == 'update':
+                if restart_evidence:
+                    sight['restart_evidence'] = True
                 # A confirmed track may stay visible for much longer than the
                 # split window. Only refresh its own still-current visit.
                 state = self.processor.events.get(event_id) or {}

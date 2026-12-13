@@ -374,6 +374,82 @@ class NativePipelineTest(unittest.TestCase):
         self.p._publish_recognition.assert_not_called()
         return w, [self.m.sessions[p.event]['st'] for p in w.people]
 
+    def _approach(self, old, new, duration, *, replace=False, interrupt=False):
+        import cv2
+        from app.live_frames import LiveFrameReader
+
+        w = self._local_watcher()
+        self.engine.native_device = 'GPU.0'
+        start = time.monotonic()
+        texture = np.random.default_rng(11).integers(0, 256, (12, 10, 3), dtype=np.uint8)
+        path = []
+
+        class MotionReader(SimpleNamespace):
+            gpu_decoding = True
+
+            def motion_path(self, previous, arrival, generation):
+                return path
+
+            def frame_record(self):
+                return self.record
+
+        self.reader = w.reader = MotionReader(generation=1)
+        self.m.native.reader.return_value = self.reader
+        self.m.native.clock = lambda: time.monotonic()
+        self.m.native.wall = lambda: time.time()
+        for i in range(10):
+            step = min(i, 8)
+            t = duration * step/8 + (.4 if i == 9 else 0)
+            size = round(old + (new-old)*step/8)
+            x, y = 500 + 24*step, 390 + 6*step
+            a, b = x-size//2, y-round(.6*size)
+            c, d = a+size, y+round(.6*size)
+            image = np.full((1080, 1920, 3), 100+i, np.uint8)
+            if not interrupt or i != 4:
+                image[b:d, a:c] = cv2.resize(texture, (c-a, d-b), interpolation=cv2.INTER_CUBIC)
+            now = start + t
+            path.append((now, LiveFrameReader._motion_preview(image)))
+            if i not in (0, 8, 9):
+                continue
+            self.reader.record = dict(sequence=i+1, generation=1, arrived=now, pts_ms=1000+t*1000, image=image)
+            face = self.face(i+1, bbox=[a,b,c,d], other=replace and i > 0)
+            with patch('time.monotonic', return_value=now), patch('time.perf_counter', return_value=now), \
+                    patch('time.time', return_value=1700000000+t):
+                w._dispatch_detection(self.reader.record, [face], 0, self.engine, now)
+                if i == 0:
+                    self.assertTrue(w._pending(w.people[0]))
+                    w.people[0].priority_used = True
+                if i == 8:
+                    self.assertFalse(any(s['st']['done'] for s in self.m.sessions.values()))
+                    self.assertTrue(w._priority_candidates())
+        self.assertTrue(self.integration._queue.empty())
+        self.p._publish_recognition.assert_not_called()
+        return w
+
+    def test_growing_walker_keeps_visit_clock_but_needs_two_new_frames(self):
+        w = self._approach(43, 64, .7797)
+        self.assertEqual(w.wakes, 1)
+        state = self.m.sessions[w.active]['st']
+        self.assertEqual(state['final_decision'].confirmations, 2)
+        self.assertEqual(state['attempts'], 3)
+        report = self.p.performance()
+        for stage, expected in [('detection',1179.7), ('rebound',400), ('candidate',400)]:
+            self.assertEqual(report['native_'+stage+'_to_recognition']['front'],
+                             dict(samples=1, p50_ms=expected, p95_ms=expected))
+
+    def test_small_preview_growth_does_not_join_different_embeddings(self):
+        w = self._approach(46, 59, .7196, replace=True)
+        self.assertEqual(w.wakes, 1)
+        self.assertEqual(self.m.sessions[w.active]['st']['final_decision'].confirmations, 2)
+        self.assertEqual(self.p.performance()['native_detection_to_recognition']['front']['p50_ms'], 1119.6)
+
+    def test_interrupted_approach_starts_independent_clocks(self):
+        w = self._approach(43, 64, .7797, interrupt=True)
+        self.assertEqual(w.wakes, 2)
+        report = self.p.performance()
+        self.assertEqual(report['native_detection_to_recognition']['front']['p50_ms'], 400)
+        self.assertFalse(report.get('native_rebound_to_recognition'))
+
     def test_verified_motion_keeps_one_distant_event_without_converting_weak_vote(self):
         w, states = self._moving_walker(distant=True)
         self.assertEqual(w.wakes, 1)

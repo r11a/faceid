@@ -30,11 +30,14 @@ function NativeTiming({ camera, timing, performance }) {
   const detection = performance.native_detection_to_recognition?.[camera];
   const quality = performance.native_quality_to_recognition?.[camera];
   const candidate = performance.native_candidate_to_recognition?.[camera];
+  const rebound = performance.native_rebound_to_recognition?.[camera];
   const ms = value => Math.round(value) + " ms";
   const note = row => "חציון · P95 " + ms(row.p95_ms) + " · ";
   if (!detection) return <Metric label={camera + " · זיהוי חי מהתעוררות"} value={ms(timing.p50_ms)} note={note(timing) + timing.samples + " זיהויים"} />;
   return <>
     <Metric label={camera + " · מגילוי ראשון עד זיהוי"} value={ms(detection.p50_ms)} note={note(detection) + detection.samples + " זיהויים"} />
+    {rebound && <Metric label={camera + " · מחידוש המעקב עד זיהוי"} value={ms(rebound.p50_ms)}
+      note={note(rebound) + rebound.samples + " מתוך " + detection.samples + " זיהויים"} />}
     {candidate && <Metric label={camera + " · מהתאמה ראשונה עד אישור"} value={ms(candidate.p50_ms)}
       note={note(candidate) + candidate.samples + " זיהויים"} />}
     <Metric label={camera + " · מתמונה איכותית עד זיהוי"} value={quality ? ms(quality.p50_ms) : "—"}
