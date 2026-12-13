@@ -24,6 +24,11 @@ function resources(values) {
 }
 
 describe("actual health contract", () => {
+  it("separates native camera timing and actual precision from MQTT timing", () => {
+    resources({ health: { engine: {native_precision:"f16"}, performance: {native_live_to_recognition: { Axis: {samples:3,p50_ms:725,p95_ms:1290} }} }, "system-report": {} });
+    const html = renderToStaticMarkup(<HealthPage />);
+    for (const value of ["Axis", "725 ms", "1290 ms", "FP16"]) expect(html).toContain(value);
+  });
   const operator = {data:{role:'operator',enforced:true,tabs:['health-center','automations','calibration','users']}};
   it('gives operators a useful basic status without requesting the private system report', () => {
     resources({health:{status:'ok',version:'7.0.0',queue:2}});

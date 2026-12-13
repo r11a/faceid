@@ -266,11 +266,11 @@ class SourceTest(unittest.TestCase):
         self.assertNotIn('nvr_ch1', self.source.watchers)
         self.pool.release_observation.assert_called_with('nvr_ch1')
 
-    def test_at_most_two_cameras(self):
-        for n in range(2):
+    def test_at_most_three_cameras(self):
+        for n in range(3):
             self.profiles.add_direct_camera(f'nvr_ch{n}', URL)
         with self.assertRaises(ValueError):
-            self.profiles.add_direct_camera('nvr_ch2', URL)
+            self.profiles.add_direct_camera('nvr_ch3', URL)
         self.assertEqual(len(self.source.wanted()), native_source.MAX_CAMERAS)
 
 
@@ -388,16 +388,16 @@ class SetupApiTest(unittest.TestCase):
         self.assertEqual(self.client.delete('/api/setup/native/front', headers={'X-FaceID-Setup': '1'}).status_code, 404)
 
     def test_capacity_and_delay_through_setup_api(self):
-        for name in ('a', 'b'):
+        for name in ('a', 'b', 'c'):
             self.assertEqual(self.post('/api/setup/native', {'name': name, 'url': URL}).status_code, 200)
         conflict = self.post('/api/setup/cameras/front/wakeup', {'event_source': 'frigate', 'native_shadow': True})
         self.assertEqual(conflict.status_code, 400)
-        self.assertIn('2 cameras', conflict.json()['detail'])
+        self.assertIn('3 cameras', conflict.json()['detail'])
         self.assertEqual(self.post('/api/setup/cameras/b/wakeup', {'rewake_seconds': 5}).status_code, 200)
         for invalid in (31, -1, True):
             self.assertEqual(self.post('/api/setup/cameras/b/wakeup', {'rewake_seconds': invalid}).status_code, 400)
         status = self.client.get('/api/setup/native').json()
-        self.assertEqual(status['max_cameras'], 2)
+        self.assertEqual(status['max_cameras'], 3)
         self.assertEqual(status['wakeup']['b']['rewake_seconds'], 5)
         self.assertEqual(status['wakeup']['a']['rewake_seconds'], 0)
 

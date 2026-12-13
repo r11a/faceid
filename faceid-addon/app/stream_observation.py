@@ -624,7 +624,7 @@ class StreamObservations:
                     'processing_age_ms','detection_scheduler_wait_ms','detection_compute_ms','detection_blocked_by')}
             fields['arrival_age_ms']=fields.pop('processing_age_ms')
             fields['result']='rejected' if record.get('processing_rejected') else 'available'
-            fields['reason']=record.get('processing_rejected')
+            fields['reason']=record.get('admission_reason') or record.get('processing_rejected')
             offset=getattr(reader,'clock_offset',None)
             position=getattr(reader,'last_position',None)
             arrived=getattr(reader,'position_arrived',None)
@@ -695,6 +695,15 @@ class StreamObservations:
                     self.reset(s,'duplicate_frame')
                     self.counters['duplicate_images_skipped']+=1
                 else:admitted=True
+            # A warm reader can hold the previous visit's image. Keep the
+            # replay guard and leave shared frames to normal association.
+            if admitted and all(record['arrived'] < s['started'] for s in fresh):
+                record['admission_reason']='frame_before_event'
+                for s in fresh:
+                    s['sequence']=record['sequence']
+                    s['hashes'].add(digest)
+                    capture_emit(self.processor,s['eid'],camera,'stream_frame_rejected',reason='frame_before_event')
+                return False
             return admitted
 
         if hasattr(self.processor.engine,'detect_frame_record'):

@@ -16,7 +16,7 @@ RESTREAM_KEY = "restream_alias"
 KEEP_KEY = "keep_open"  # 6.9.9: keep this camera's video connected between events
 # 6.10.0 (standalone S4): what wakes FaceID for this camera, and FaceID's own trigger settings.
 EVENT_SOURCES = ("frigate", "native")
-MAX_NATIVE_CAMERAS = 2
+MAX_NATIVE_CAMERAS = 3
 NATIVE_KEYS = ("event_source", "native_shadow", "trigger_fps", "rewake_seconds")
 SHADOW_KEYS = ("native_shadow_until", "native_shadow_hours")
 SHADOW_HOURS = (1, 24)

@@ -1,3 +1,12 @@
+FaceID 7.5.0 — local release verification
+1,204 backend tests passed in 127.03 seconds, including real-model checks.
+215 frontend tests passed across 21 files and the production build passed.
+79 app and 35 static files match the add-on byte-for-byte. Pinned PAD inference,
+imports, versions and inline JS passed. New coverage includes idle motion hints,
+scheduling gaps, pre-event frames, per-camera timing and three-camera capacity.
+Automated timing starts at session creation and excludes pre-trigger approach.
+Physical walk accuracy and host utilization require separate site measurements.
+
 FaceID 7.4.1 — complete reviewed functional integration
 
 LOCAL VALIDATION
