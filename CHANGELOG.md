@@ -1,3 +1,9 @@
+## 7.5.3 — Same-frame local recognition (testing)
+
+- In local-only native trials, pass the original trigger frame and its detections to the existing identity pipeline. The watcher owns sampling and refreshes the face box on each detection. This avoids a second detector pass against a later image.
+- Track one moving face with the existing motion model. Keep multi-person ambiguity checks, duplicate rejection, quality checks and repeated identity confirmation. Local recognition timing includes detection from the triggering frame's arrival.
+- Normal recognition and access policies are unchanged.
+
 ## 7.5.2 — Local recognition trial (testing)
 
 - Add an explicit per-camera local-only setting for recognition measurements. Native observation begins on the first eligible face, including separate tracks for multiple people. Identity consensus, quality, freshness and association checks still apply.
