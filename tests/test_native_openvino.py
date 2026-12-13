@@ -47,6 +47,38 @@ class NativeOpenVINOTests(unittest.TestCase):
         np.testing.assert_array_equal(boxes, [[2], [12]])
         np.testing.assert_array_equal(adapter.run(["boxes"], {"image": batch})[0], boxes)
 
+    def test_static_detector_reuses_request_without_aliasing_or_masking_errors(self):
+        names = [str(i) for i in range(9)]
+        model = SimpleNamespace(model_file="fixture.onnx", session=SimpleNamespace(
+            get_inputs=lambda: [SimpleNamespace(name="image")],
+            get_outputs=lambda: [SimpleNamespace(name=name) for name in names]))
+        compiled = Mock()
+        compiled.get_property.return_value = ["GPU.0"]
+        compiled.input.return_value = "image"
+        compiled.output.side_effect = str
+        core = Mock()
+        core.compile_model.return_value = compiled
+        buf = np.ones(1, np.float32)
+        request = compiled.create_infer_request.return_value
+        request.infer.return_value = {k: buf for k in names}
+        native = NativeSession(core, model, "GPU", (1, 3, 640, 640))
+        batch = {"image": np.zeros((1, 3, 640, 640), np.float32)}
+        values = native.run(None, batch)
+        request.infer.assert_called_once_with(batch, share_inputs=True, share_outputs=True)
+        buf[:] = 2
+        self.assertEqual(native.run(None, batch)[0][0], 2)
+        self.assertEqual(values[0][0], 1)
+        compiled.create_infer_request.assert_called_once()
+        native.on_failure = Mock()
+        buf[:] = np.nan
+        with self.assertRaises(FloatingPointError):
+            native.run(None, batch)
+        native.on_failure.assert_called_once()
+        request.infer.side_effect = TypeError
+        compiled.return_value = {k: np.ones(1) for k in names}
+        self.assertEqual(native.run(None, batch)[0][0], 1)
+        self.assertIsNone(native.request)
+
     def test_rejects_nonfinite_detector_or_recognition_warmup(self):
         models = {"detection": SimpleNamespace(), "recognition": SimpleNamespace(input_size=(112, 112))}
         for invalid in models:

@@ -824,7 +824,11 @@ class FaceEngine:
         # Same detector invocation and Face construction as installed
         # FaceAnalysis.get; only recognition is deferred for live access.
         from insightface.app.common import Face
-        bboxes, kpss = self.app.det_model.detect(bgr, max_num=0, metric="default")
+        detector = self.app.det_model
+        if str(getattr(self, 'native_device', '')).startswith('GPU'):
+            from .native_openvino import live_detector
+            detector = live_detector(detector)
+        bboxes, kpss = detector.detect(bgr, max_num=0, metric="default")
         return [Face(bbox=bboxes[i, 0:4], det_score=bboxes[i, 4],
                      kps=None if kpss is None else kpss[i])
                 for i in range(bboxes.shape[0])]

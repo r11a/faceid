@@ -414,8 +414,15 @@ class NativePipelineTest(unittest.TestCase):
             self.p._audit_flush()
             self.p._audit_writer().shutdown(wait=True)
         self.assertTrue(self.p.audit.was_finalized(w.active))
-        for key in ('native_history_start','native_history_queue','native_history_lookup','native_start_lock'):
+        for key in ('native_history_start','native_history_queue','native_history_lookup','native_start_lock',
+                    'native_first_usable_frame','native_first_attempt'):
             self.assertEqual(self.p.performance()[key]['samples'],1)
+        # A committed event must still be rejected while another writer is busy.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool, self.p.audit._lock:
+            sight = dict(local_arrival=time.monotonic(), source='native')
+            self.assertTrue(pool.submit(self.m._was_finalized, sight, w.active).result(timeout=1))
+            self.assertFalse(pool.submit(self.m._was_finalized, sight, 'new').result(timeout=1))
 
     def test_direct_frame_records_wait_and_compute_once_for_two_faces(self):
         self.profiles.update('front', min_face_px=24, role='entry', observation_source='frigate_restream',

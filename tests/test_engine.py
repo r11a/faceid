@@ -259,6 +259,17 @@ class EnginePackageContractTests(unittest.TestCase):
             self.assertEqual(face.normed_embedding.shape, (512,))
             self.assertTrue(np.isfinite(face.normed_embedding).all())
             self.assertAlmostEqual(float(np.linalg.norm(face.normed_embedding)), 1., places=5)
+        # The live GPU path changes only decoding. Compare the real 9-head
+        # model on CPU against unmodified SCRFD, including empty scales.
+        from app.native_openvino import live_detector
+        detector = engine.app.det_model
+        sparse = live_detector(detector)
+        self.assertIsNot(sparse, detector)
+        for frame in (image, np.zeros_like(image), image[:, :image.shape[1]//3]):
+            reference = detector.detect(frame)
+            actual = sparse.detect(frame)
+            for expected, got in zip(reference, actual, strict=True):
+                np.testing.assert_array_equal(expected, got)
         deferred = engine.detect_faces(image)
         self.assertEqual(len(deferred), 6)
         self.assertTrue(all(face.embedding is None for face in deferred))

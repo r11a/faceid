@@ -215,8 +215,11 @@ class StreamObservations:
 
     def _was_finalized(self, sight, eid):
         start = time.perf_counter()
-        result = self.processor.audit.was_finalized(eid)
-        if sight.get('local_arrival') is not None:
+        audit = self.processor.audit
+        local = sight.get('source') == event_sources.NATIVE and sight.get('local_arrival') is not None
+        lookup = getattr(type(audit), 'local_was_finalized', None) if local else None
+        result = lookup(audit, eid) if lookup else audit.was_finalized(eid)
+        if local:
             self._history_timing(eid, 'native_history_lookup', start)
         return result is True
 
@@ -815,12 +818,18 @@ class StreamObservations:
         native_test=getattr(self.processor,'native_detector_test',None)
         if native_test is not None:native_test.note_live_faces(camera,found,record)
         # Reject irrelevant faces before the expensive recognition embedding.
-        diagnostics={} if capture_active(self.processor,camera) else None
+        trace_local = detected is not None and getattr(self.processor, 'timing_diagnostics', False) is True
+        diagnostics={} if trace_local or capture_active(self.processor,camera) else None
         usable=usable_faces(image,found,sessions[0]['profile'],
             min_face_px=self.processor.min_face_px,min_quality=self.processor.min_face_quality,diagnostics=diagnostics)
         for s in fresh:
             capture_emit(self.processor,s['eid'],camera,'association_candidates',**(diagnostics or {}))
         if not usable or len(usable)>4:
+            if trace_local:
+                _LOGGER.info('Local candidates camera=%s sequence=%s faces=%d usable=%d roi=%s size=%s detection=%s quality=%s',
+                             camera, record['sequence'], len(found), len(usable), diagnostics.get('roi_rejected_count'),
+                             diagnostics.get('size_rejected_count'), diagnostics.get('detection_rejected_count'),
+                             diagnostics.get('score_rejected_count'))
             with self.lock:
                 tracker = self.trackers.get(camera)
                 if tracker is not None:
@@ -1141,6 +1150,14 @@ class StreamObservations:
                                     'box_epoch':box_epoch if rule == 'frigate_box' and s.get('source') != event_sources.NATIVE else old_proof.get('box_epoch')}
                 if rule == 'anchor' and s['source'] == event_sources.FRIGATE:
                     st['archive_live_reference'] = s['anchor'].copy()
+                if s.get('direct_local') and not st['attempts']:
+                    frame_delay = record['arrived'] - s['started']
+                    elapsed = time.monotonic() - s['started']
+                    self.processor.record_timing('native_first_usable_frame', frame_delay)
+                    self.processor.record_timing('native_first_attempt', elapsed)
+                    if getattr(self.processor, 'timing_diagnostics', False) is True:
+                        _LOGGER.info('Local first usable event=%s sequence=%s frame_ms=%.1f attempt_ms=%.1f',
+                                     s['eid'], record['sequence'], frame_delay*1000, elapsed*1000)
                 st['attempts']+=1;st['last_try']=time.time()
                 previous_samples = st.get('stream_samples', 0)
                 with self.lock:s['in_sample']=True

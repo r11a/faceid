@@ -1,4 +1,6 @@
 """Run only InsightFace's existing ONNX detector and embedder with native OpenVINO."""
+from copy import copy
+from functools import partial
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
@@ -85,6 +87,12 @@ class NativeSession:
             batch = self.input.partial_shape[0]
             self.fixed_single = batch.is_static and batch.get_length() == 1
 
+        # One synchronous request per static detector. The engine serializes
+        # inference. Borrow input only for this call and own each output once.
+        self.request = None
+        if shape is not None and len(self.outputs) == 9 and hasattr(self.compiled, "create_infer_request"):
+            self.request = self.compiled.create_infer_request()
+
     def get_inputs(self):
         return self.inputs
 
@@ -100,7 +108,14 @@ class NativeSession:
         sample = input_feed[self.inputs[0].name]
 
         def infer(batch):
-            result = self.compiled({self.input: batch})
+            inputs = {self.input: batch}
+            if self.request is not None:
+                try:
+                    result = self.request.infer(inputs, share_inputs=True, share_outputs=True)
+                except (TypeError, NotImplementedError):
+                    self.request = None
+            if self.request is None:
+                result = self.compiled(inputs)
             values = [np.asarray(result[port]).copy() for port in ports]
             # 6.12.0: a NaN or inf output is a failed inference (this also guards f16 overflow).
             if not all(np.isfinite(value).all() for value in values):
@@ -116,6 +131,47 @@ class NativeSession:
             if self.on_failure is not None:
                 self.on_failure()
             raise
+
+
+def live_detector(detector):
+    """Keep SCRFD preprocessing, sorting and NMS. Only specialize the known 3-head layout."""
+    if (type(detector).__name__ != "SCRFD" or type(detector).__module__ != "insightface.model_zoo.scrfd"
+            or detector.fmc != 3 or not detector.use_kps or detector._num_anchors != 2
+            or tuple(detector._feat_stride_fpn) != (8, 16, 32) or len(detector.output_names) != 9
+            or not hasattr(detector, "_prepare_input_blob")):
+        return detector
+    # A per-call view avoids changing the shared model or the fallback path.
+    view = copy(detector)
+    view.forward = partial(_sparse_forward, detector)
+    return view
+
+
+def _sparse_forward(detector, image, threshold):
+    """Decode only passing anchors, in the same row-major order as SCRFD."""
+    from insightface.model_zoo.scrfd import distance2bbox, distance2kps
+
+    size = tuple(image.shape[1::-1])
+    blob = detector._prepare_input_blob(image, size)
+    session = detector._session_for_input_size(size)
+    heads = session.run(detector.output_names, {detector.input_name: blob})
+    if detector.batched:
+        heads = [head[0] for head in heads]
+    scores, boxes, landmarks = [], [], []
+    for i, stride in enumerate(detector._feat_stride_fpn):
+        width = size[0] // stride
+        count = width * (size[1] // stride) * 2
+        confidence, offsets, points = heads[i], heads[i+3], heads[i+6]
+        if (confidence.shape != (count, 1) or offsets.shape != (count, 4) or points.shape != (count, 10)):
+            raise ValueError("Unexpected SCRFD detector output layout")
+        keep = np.flatnonzero(confidence[:, 0] >= threshold)
+        scores.append(confidence[keep])
+        # Each grid cell has two adjacent anchors. Never prune by rank or
+        # geometry. Use the vendor coordinate functions on exactly these rows.
+        cells = keep // 2
+        centers = np.column_stack((cells % width, cells // width)).astype(np.float32) * stride
+        boxes.append(distance2bbox(centers, offsets[keep] * stride))
+        landmarks.append(distance2kps(centers, points[keep] * stride).reshape(len(keep), 5, 2))
+    return scores, boxes, landmarks
 
 
 def input_shapes(models, detector_size):

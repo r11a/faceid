@@ -276,6 +276,13 @@ class LiveFrameReader:
                 return None
             return self.latest
 
+    def motion_image(self):
+        """Borrow a decoded frame for scheduling only. Evidence still needs frame_record."""
+        with self.lock:
+            if self.decoded is not None and self._record_is_current(self.decoded):
+                return self.decoded['image']
+        return None
+
     def frame_key(self):
         """Cheap readiness probe. Full validation stays after scheduler admission."""
         with self.lock:

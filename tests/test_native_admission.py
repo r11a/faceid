@@ -359,6 +359,29 @@ def test_idle_wait_respects_explicit_ceiling_and_stops_on_motion():
     assert w.stop_event.wait.call_args.args[0] == pytest.approx(.9)
 
 
+@pytest.mark.parametrize("motion,expected", [(True, 2.625), (False, 3.0)])
+def test_idle_local_gpu_catches_late_motion_without_requesting_evidence(motion, expected):
+    w, source = watcher(trigger_fps=2, liveness_mode='local_only')
+    source.processor = SimpleNamespace(engine=SimpleNamespace(native_device='GPU.0'))
+    now = [2.1]
+    image = np.zeros((120, 160, 3), np.uint8)
+    for t in (0, 1, 2):
+        w.frame([], image.shape, t, t, image)
+
+    class Reader:
+        gpu_decoding = True
+
+        def motion_image(self):
+            return image + 80 if motion and now[0] > 2.5 else image
+
+    w.reader = Reader()
+    w.stop_event = Mock()
+    w.stop_event.wait.side_effect = lambda delay: now.__setitem__(0, now[0] + delay)
+    w._wait_next(2, lambda: now[0])
+    assert now[0] == pytest.approx(expected)
+    assert not source.sent and not w.people
+
+
 def test_native_pool_admits_three_simultaneous_observations(monkeypatch):
     from app.live_frames import LiveFramePool
 
