@@ -248,6 +248,11 @@ class StreamObservations:
                 # The same fresh source update can open a new lease below.
                 session = None
             else:
+                if (kind == 'update' and sight.get('restart_evidence') and session.get('direct_local')
+                        and not session['st'].get('done')):
+                    # The serialized watcher updates the box before dispatching
+                    # the next sample. Reset even if that sample fails admission.
+                    self.reset(session, 'approach_scale_changed')
                 self._store_box(session, sight)
                 capture_emit(self.processor,eid,camera,'stream_route',result='existing',reason='session_already_active')
             if session:return
@@ -473,6 +478,8 @@ class StreamObservations:
         if st.get('direct_local'):
             st.pop('best_recognized', None)
             st.pop('candidate_starts', None)
+            st.pop('pending_face_samples', None)
+            st.pop('rebound_frame_offset', None)
         for field in ('quality_frame_offset', 'quality_burst_at', 'distant_streak', 'last_face_px',
                       'local_sample_at'):
             st.pop(field, None)
@@ -1196,7 +1203,10 @@ class StreamObservations:
                     self.note(s,'face_track_rebound')
                 else:
                     self.reset(s,'face_track_changed')
-            if s['track'] is None:self.note(s,'association_established')
+            if s['track'] is None:
+                if s.get('direct_local') and s['st']['attempts']:
+                    s['st']['rebound_frame_offset'] = record['arrived'] - s['started']
+                self.note(s,'association_established')
             s['track']=track
             self.retain_preview(s,image,'associated',face.bbox)
             capture_preview(self.processor,s['eid'],camera,image,'subject',bbox=face.bbox)

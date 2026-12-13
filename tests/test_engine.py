@@ -249,6 +249,30 @@ class EnginePackageContractTests(unittest.TestCase):
         path[6] = (path[6][0], np.zeros_like(path[6][1]))
         self.assertNotEqual(_continuous_motion(path, start, end, frame.shape), 'continuous')
 
+    def test_approach_motion_uses_decoded_previews_and_rejects_discontinuities(self):
+        import insightface
+        from app.native_source import _growing_approach
+
+        patch = cv2.imread(str(Path(insightface.__file__).parent / "data/images/t1.jpg"))[252:433, 450:590]
+        for start, end in ((43, 64), (46, 59)):
+            path, boxes = [], []
+            for i in range(9):
+                f = i/8
+                frame = np.full((1080, 1920, 3), 80, np.uint8)
+                scale = (start + (end-start)*f) / 107
+                x, y = 330 + round(230*f), 260 + round(65*f + 5*np.sin(f*np.pi*2))
+                crop = cv2.resize(patch, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                frame[y:y+crop.shape[0], x:x+crop.shape[1]] = crop
+                boxes.append((x+16*scale, y+16*scale, x+123*scale, y+163*scale))
+                path.append((f*.78, LiveFrameReader._motion_preview(frame)))
+            args = boxes[0], boxes[-1], frame.shape
+            self.assertTrue(_growing_approach(path, *args))
+            self.assertFalse(_growing_approach(path[:2]+path[6:], *args))
+            self.assertFalse(_growing_approach(path, boxes[-1], boxes[0], frame.shape))
+            self.assertFalse(_growing_approach(path, boxes[0], (560, 320, 760, 535), frame.shape))
+            path[4] = (path[4][0], np.zeros_like(path[4][1]))
+            self.assertFalse(_growing_approach(path, *args))
+
     def test_actual_buffalo_l_inference_preserves_detection_and_embedding_contract(self):
         import insightface
         from insightface.app import FaceAnalysis

@@ -161,7 +161,8 @@ class InferenceLock:
                          if waiter.get('pair') is self._handoff[0]), None)
         # A live camera about to lose continuity may advance by one turn.
         # Never chain that exception or a handoff past the same live waiter.
-        if not any(w.get('deferred') for w in self._queue.values()):
+        deferred = any(w.get('deferred') for w in self._queue.values())
+        if not deferred:
             urgent = [(w['urgent_at'], t) for t, w in self._queue.items()
                       if w.get('urgent_at') is not None and now >= w['urgent_at']]
             if urgent:
@@ -181,9 +182,12 @@ class InferenceLock:
                 rank = -2               # preserve the wake-up fairness bound
             elif waiter["kind"] == RECOGNITION and age >= CONFIRMATION_LEAD:
                 rank = _RANK[CONFIRMATION]
-            if best is None or (rank, ticket) < best:
-                best = (rank, ticket)
-        rank, ticket = best
+            # A motion probe can only break ties between ordinary wakeups.
+            # Preserve live reservations, the wait cap and deferred FIFO.
+            motion = rank == _RANK[WAKEUP] and not deferred and waiter.get('motion', False)
+            if best is None or (rank, not motion, ticket) < best:
+                best = (rank, not motion, ticket)
+        rank, _, ticket = best
         kind = self._queue[ticket]["kind"]
         if kind == WAKEUP and rank >= 0 and self._live_reservations:
             return None                 # a recognition sample is between its model calls
@@ -201,6 +205,8 @@ class InferenceLock:
             arrived = _clock()
             ticket = next(self._tickets)
             waiter = self._queue[ticket] = {"kind": kind, "arrived": arrived, "blocked": {}}
+            if call == 'detect' and kind == WAKEUP:
+                waiter['motion'] = getattr(self._local, 'motion', False)
             if call in ('detect', 'embed') and kind == CONFIRMATION:
                 waiter['pending'] = getattr(self._local, 'pending', False)
             if call == 'detect' and kind == CONFIRMATION:
@@ -234,8 +240,8 @@ class InferenceLock:
                         break
                     self._condition.wait(timeout)
                 admitted = True
-                if (waiter.get('pending') and call == 'embed') or (
-                        waiter.get('urgent_at') is not None and now >= waiter['urgent_at']):
+                urgent = waiter.get('urgent_at') is not None and now >= waiter['urgent_at']
+                if waiter.get('pending') and call == 'embed':
                     for other in self._queue.values():
                         if other['kind'] in (WAKEUP, RECOGNITION, CONFIRMATION):
                             other['deferred'] = True
@@ -249,7 +255,11 @@ class InferenceLock:
                     blocked["yielded"] = gap
                 self._holder = {"label": f"{label}@{camera}", "camera": camera, "kind": kind,
                                 "started": now, "waited": waited, "blocked": blocked}
-                self._holder['followup'] = call == 'detect' and waiter.get('pending', False)
+                # Charge the deferral at release, once for the whole turn.
+                # Charging an urgent detect here used to block its own embed.
+                self._holder['followup'] = call == 'detect' and (waiter.get('pending', False) or urgent)
+                if waiter.get('motion'):
+                    self._holder['motion_ticket'] = ticket
                 self._local.holder = self._holder
             finally:
                 self._queue.pop(ticket, None)
@@ -277,6 +287,10 @@ class InferenceLock:
                         waiter['deferred'] = True
                     if holder.get('handoff'):
                         self._handoff = (holder['handoff'], now + EMBED_HANDOFF)
+            if holder and 'motion_ticket' in holder:
+                for ticket, waiter in self._queue.items():
+                    if ticket < holder['motion_ticket'] and waiter['kind'] == WAKEUP:
+                        waiter['deferred'] = True
             if self._busy_live:
                 self._last_live_activity = time.monotonic()
             self._busy_live = False
@@ -288,10 +302,11 @@ class InferenceLock:
                               (now - holder["started"]) * 1000, holder["blocked"])
 
     @contextmanager
-    def local_gpu_work(self, *, continuity_in=None, pending=False):
+    def local_gpu_work(self, *, continuity_in=None, pending=False, motion=False):
         """Prefer a pending identity sample, never hold the mutex over tracking or I/O."""
         token = object()
         self._local.trial = token
+        self._local.motion = motion
         self._local.pending = pending
         self._local.urgent_at = None if continuity_in is None else _clock() + continuity_in
         try:
@@ -299,6 +314,7 @@ class InferenceLock:
                 yield
         finally:
             self._local.trial = None
+            self._local.motion = False
             self._local.pending = False
             self._local.speculative = False
             self._local.urgent_at = None
@@ -774,8 +790,8 @@ class FaceEngine:
     def live_activity(self):
         return self._lock.live_activity()
 
-    def local_gpu_work(self, *, continuity_in=None, pending=False):
-        return self._lock.local_gpu_work(continuity_in=continuity_in, pending=pending)
+    def local_gpu_work(self, *, continuity_in=None, pending=False, motion=False):
+        return self._lock.local_gpu_work(continuity_in=continuity_in, pending=pending, motion=motion)
 
     def prefer_local_embedding(self):
         self._lock.prefer_local_embedding()

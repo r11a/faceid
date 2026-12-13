@@ -630,7 +630,8 @@ class EventProcessor:
             self._timings.setdefault(stage, deque(maxlen=128)).append(max(0.0, seconds) * 1000)
 
     _native_stages = ("native_live_to_recognition", "native_detection_to_recognition",
-                      "native_quality_to_recognition", "native_candidate_to_recognition")
+                      "native_quality_to_recognition", "native_candidate_to_recognition",
+                      "native_rebound_to_recognition")
 
     def _record_recognition_timing(self, eid, st, source, live_capture):
         # Stream sessions reuse this clock field at session creation, including
@@ -642,7 +643,7 @@ class EventProcessor:
         if st.get("native_event"):
             if not live_capture or source != STREAM_SOURCE or not math.isfinite(elapsed) or elapsed < 0:
                 return
-            detection = quality = candidate = None
+            detection = quality = candidate = rebound = None
             if st.get("direct_local") and st.get("local_only"):
                 lead = st.get("detection_lead", 0.0)
                 offset = st.get("quality_frame_offset")
@@ -653,8 +654,11 @@ class EventProcessor:
                 vote = st.get("first_candidate_at")
                 if vote is not None and start <= vote <= st["confirmed_monotonic"]:
                     candidate = st["confirmed_monotonic"] - vote
-            # Keep the three clocks aligned over the same 128 confirmations.
-            row = (elapsed, detection, quality, candidate)
+                resumed = st.get("rebound_frame_offset")
+                if resumed is not None and 0 < resumed <= elapsed:
+                    rebound = elapsed - resumed
+            # Keep all clocks aligned over the same 128 confirmations.
+            row = (elapsed, detection, quality, candidate, rebound)
             timings = zip(self._native_stages, row)
             camera = st["camera"]
             with self._timing_lock:
