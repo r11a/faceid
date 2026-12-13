@@ -3,11 +3,18 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import hashlib
+import time
+from contextlib import nullcontext
 from pathlib import Path
 import threading
 
 import cv2
 import numpy as np
+
+from .engine import crop_face
+from .quality import measure_face_quality
+from .subject_association import ANCHOR_PITCH_LIMITS
 
 
 _cache_init_lock = threading.Lock()
@@ -130,3 +137,112 @@ def _build_report(gallery, people: dict) -> dict:
             "ואינו משנה את הגלריה בעצמו."
         ),
     }
+
+
+def _view(face):
+    # Image-relative direction, corrected for the roll of the eye line.
+    points = np.asarray(getattr(face, 'kps', None), dtype=float)
+    if points.shape != (5, 2) or not np.isfinite(points).all():
+        return None
+    eye = points[1] - points[0]
+    squared = float(eye @ eye)
+    if squared < 25:
+        return None
+    offset = float((points[2] - points[:2].mean(axis=0)) @ eye) / squared
+    return 'left' if offset < -.12 else 'right' if offset > .12 else 'center'
+
+
+def reference_matches(gallery, processor, slug, vector):
+    matches = gallery.match_candidates(vector, limit=2)
+    if not matches or matches[0][0] != slug:
+        return False
+    score = matches[0][2]
+    other = matches[1][2] if len(matches) > 1 else 0.
+    return (score >= max(.55, getattr(processor, 'match_thr', .5))
+            and score - other >= max(.10, getattr(processor, 'match_margin', .08))
+            and gallery.match_ignored(vector) < getattr(processor, 'ignore_thr', .5))
+
+
+def review_references(gallery, processor, engine, slug, person, cache):
+    # User-requested, local-only work. Never fetch missed images or run this
+    # model pass from the automatic gallery report / dashboard poll.
+    audit = processor.audit
+    deadline = time.monotonic() + 8
+    angles = dict(center=0, left=0, right=0)
+    seen = {s.get('event_id') for s in person.get('sources', {}).values()}
+    candidates = []
+    partial = False
+
+    def infer(image, detect, *args):
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        work = getattr(engine, 'background_work', None)
+        with work(timeout=.35) if work else nullcontext():
+            return detect(image, *args)
+
+    try:
+        for filename in person['files']:
+            path = gallery.persons_dir / slug / filename
+            signature = (slug, filename, _file_signature(path))
+            if signature not in cache:
+                image = cv2.imread(str(path)) if signature[-1] else None
+                faces = infer(image, engine.detect_faces) if image is not None else []
+                if len(cache) >= 512:
+                    cache.pop(next(iter(cache)))
+                cache[signature] = _view(faces[0]) if len(faces) == 1 else None
+            view = cache[signature]
+            if view:
+                angles[view] += 1
+
+        with audit._connection() as con:
+            rows = con.execute('''SELECT event_id,camera,start_ts FROM events
+                WHERE status='recognized' AND person=? AND (ground_truth IS NULL OR ground_truth=person)
+                AND confirmations>=2 ORDER BY start_ts DESC LIMIT 48''', (person['name'],)).fetchall()
+        checked = 0
+        for event_id, camera, ts in rows:
+            if event_id in seen:
+                continue
+            try:
+                data = audit.evidence_path(event_id).read_bytes()
+            except OSError:
+                continue
+            image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
+            if image is None or min(image.shape[:2]) < 60:
+                continue
+            if checked >= 12:
+                break
+            checked += 1
+            faces = infer(image, engine.detect_faces)
+            if len(faces) != 1:
+                continue
+            face = faces[0]
+            view = _view(face)
+            q = measure_face_quality(image, face, min_face_px=60,
+                                     min_quality=max(.60, getattr(processor,'min_face_quality',.35)))
+            low, high = ANCHOR_PITCH_LIMITS
+            if (not view or not q.usable or q.sharpness < .30 or q.frontal < .38
+                    or q.pitch is None or not low <= q.pitch <= high):
+                continue
+            # Yield the GPU between detection and a single approved-quality
+            # embedding. Never recognize bystanders from a group photograph.
+            if getattr(face, 'normed_embedding', None) is None:
+                infer(image, engine.embed_face, face)
+            crop = crop_face(image, face.bbox)
+            candidate, _ = gallery.prepare_reference(crop, face.normed_embedding)
+            if (not candidate or not reference_matches(gallery, processor, slug, candidate['embedding'])
+                    or gallery.reference_duplicate(slug, candidate)):
+                continue
+            candidates.append(dict(angle=view, camera=camera, event_ts=ts, event_id=event_id,
+                                   score=q.score, digest=hashlib.sha256(data).digest(), **candidate))
+    except TimeoutError:
+        partial = True
+
+    suggestions = []
+    for row in sorted(candidates, key=lambda r: (not angles[r['angle']], r['score']), reverse=True):
+        if any(row['camera'] == s['camera'] or row['embedding'] @ s['embedding'] >= .90 for s in suggestions):
+            continue
+        suggestions.append(row)
+        if len(suggestions) == 3:
+            break
+    return dict(angles=angles, missing=[k for k,v in angles.items() if not v],
+                unmeasured=len(person['files'])-sum(angles.values()), partial=partial), suggestions

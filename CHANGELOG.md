@@ -1,3 +1,12 @@
+## 7.6.0 - Per-camera local scheduling and reviewed reference photos (testing)
+
+- A local GPU camera uses the size of the first matching face from up to 16 independent confirmed visits to time a short burst. After three visits it aims just before the median first match. A fast approach can trigger an earlier burst. These in-memory hints reset on restart or resolution change and never count as identity evidence.
+- A real identity follow-up takes priority over a speculative embedding, subject to continuity and existing fairness limits. A waiting camera can use a fresh decoded frame immediately. Duplicate, stale and replay checks remain in place.
+- Health keeps both previous frame clocks and adds time from the first matching vote to confirmation for the same identity. The fixed 64 px quality clock remains independent of scheduling.
+- A continuous motion path can keep a lone distant walker in one event before the first match. Incompatible tracking identities reset local evidence. Reappearance in a settled box requires fresh samples and same-person confirmations still group into visits.
+- Controlled learning offers on-demand angle coverage and up to three local camera suggestions per person. Background inference yields to live work. Only explicit approval of the selected image can add a reference. Duplicate, evidence, person, quality and match checks apply.
+- No site settings, identity thresholds, camera trust, liveness settings or access outputs are changed by this upgrade.
+
 ## 7.5.9 - Adaptive local recognition and approach timing (testing)
 
 - For an isolated local GPU camera, the face size in pixels, growth, sharpness, pose and quality tune the short burst. After two weak or distant samples without rapid growth or a pending vote, return to the configured sampling rate. Keep processing usable images at any distance.

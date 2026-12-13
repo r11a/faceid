@@ -33,6 +33,53 @@ export function CalibrationPage({ session } = {}) {
   </>;
 }
 
+const angleNames = { center: "חזית", left: "פנייה לשמאל התמונה", right: "פנייה לימין התמונה" };
+
+function ReferenceReview({ person, reload }) {
+  const [report, setReport] = useState(null);
+  const [pending, setPending] = useState(null);
+  const toast = useToast();
+  const review = async () => {
+    setPending("review");
+    try {
+      setReport(await api("gallery-coach/review", { method: "POST", body: JSON.stringify({ person: person.slug }) }));
+    } catch (error) { toast(error.message, "error"); }
+    finally { setPending(null); }
+  };
+  const approve = async token => {
+    setPending(token);
+    try {
+      const result = await api("faces/enroll", { method: "POST", body: JSON.stringify({ token, person: person.slug }) });
+      toast(result.added ? "תמונת הייחוס נוספה" : "התמונה כבר קיימת בגלריה");
+      setReport(null);
+      reload();
+    } catch (error) { toast(error.message, "error"); }
+    finally { setPending(null); }
+  };
+  return <section className="reference-review">
+    <button className="button secondary" onClick={review} disabled={!!pending}>
+      {pending === "review" ? "בודק תמונות…" : "בדיקת זוויות והצעות מהמצלמות"}
+    </button>
+    {report && <>
+      <p>{Object.entries(report.angles).map(([key, count]) => angleNames[key] + " · " + count).join("  /  ")}
+        {report.unmeasured > 0 && "  /  לא נמדדו · " + report.unmeasured}</p>
+      {report.partial && <p role="status">הבדיקה חלקית כדי לתת עדיפות לזיהוי חי. אפשר לבדוק שוב.</p>}
+      {report.missing.length > 0 && <p>לא נמצאו בין התמונות שנמדדו — {report.missing.map(key => angleNames[key]).join(", ")}</p>}
+      {report.suggestions.length ? <>
+        <p>יש לוודא שבתמונה מופיע האדם הנכון. רק אישור שלך יוסיף תמונה לגלריה של {person.person}.</p>
+        <div className="coach-images">{report.suggestions.map(choice => <div key={choice.token}>
+          <img alt={"הצעה ממצלמת " + choice.camera} src={choice.preview} />
+          <span><b>{choice.camera} · {angleNames[choice.angle]}</b>
+            <small>{choice.event_ts && dateTime(choice.event_ts)} · איכות {percent(choice.score)}</small></span>
+          <button className="button secondary" disabled={!!pending} onClick={() => approve(choice.token)}>
+            {pending === choice.token ? "מוסיף…" : "אישור והוספה לגלריה"}
+          </button>
+        </div>)}</div>
+      </> : <p>לא נמצאו תמונות חדשות מתאימות באירועים שנבדקו.</p>}
+    </>}
+  </section>;
+}
+
 export function LearningPage() {
   const backfill = useResource("backfill", { poll: 4000 });
   const coach = useResource("gallery-coach");
@@ -46,7 +93,7 @@ export function LearningPage() {
   return <>
     <PageHeader eyebrow="למידה מבוקרת" title="למידה מבוקרת" description="בדיקת תמונות והצעות לשיפור הגלריה." />
     <div className="safety-banner"><Brain /><div><b>מה המטרה?</b><p>לשמור לכל אדם מעט תמונות טובות ומגוונות. יותר תמונות דומות לא משפרות דיוק ולעיתים אף פוגעות בו.</p></div></div>
-    <Panel><div className="panel-heading"><div><span className="eyebrow">שלב 1</span><h2>איכות הגלריה</h2></div><Badge tone={(coach.data?.summary?.review || 0) ? "warning" : "success"}>{coach.data?.summary?.review || 0} לבדיקה</Badge></div><div className="coach-list">{(coach.data?.people || []).map((person) => <details key={person.slug}><summary><b>{person.person}</b><span>{person.images?.length || 0} תמונות</span><Badge tone={person.review_count ? "warning" : "success"}>{person.review_count ? `${person.review_count} מומלצות לבדיקה` : "כיסוי תקין"}</Badge></summary><p>{person.advice?.join(" · ")}</p><div className="coach-images">{(person.images || []).filter((image) => image.reasons?.length).slice(0, 16).map((image) => <div key={image.file}><img src={assetUrl(image.url)} alt="תמונת ייחוס" /><span><b>{percent(image.score)}</b><small>{image.reasons.join(" · ")}</small></span><button className="button secondary" onClick={() => setAside(person.slug, image.file)}>העבר הצידה</button></div>)}</div></details>)}</div></Panel>
+    <Panel><div className="panel-heading"><div><span className="eyebrow">שלב 1</span><h2>איכות הגלריה</h2></div><Badge tone={(coach.data?.summary?.review || 0) ? "warning" : "success"}>{coach.data?.summary?.review || 0} לבדיקה</Badge></div><div className="coach-list">{(coach.data?.people || []).map((person) => <details key={person.slug}><summary><b>{person.person}</b><span>{person.images?.length || 0} תמונות</span><Badge tone={person.review_count ? "warning" : "success"}>{person.review_count ? `${person.review_count} מומלצות לבדיקה` : "כיסוי תקין"}</Badge></summary><p>{person.advice?.join(" · ")}</p><ReferenceReview person={person} reload={coach.reload} /><div className="coach-images">{(person.images || []).filter((image) => image.reasons?.length).slice(0, 16).map((image) => <div key={image.file}><img src={assetUrl(image.url)} alt="תמונת ייחוס" /><span><b>{percent(image.score)}</b><small>{image.reasons.join(" · ")}</small></span><button className="button secondary" onClick={() => setAside(person.slug, image.file)}>העבר הצידה</button></div>)}</div></details>)}</div></Panel>
     <Panel><div className="panel-heading"><div><span className="eyebrow">שלב 2</span><h2>סריקה מוגבלת של היסטוריית Frigate</h2></div></div><p>הסריקה מציעה תמונות לתור הבדיקה בלבד. היא אינה מעמיסה אותן ישירות על גלריית האנשים.</p>{backfill.data?.running ? <div className="job-progress"><div><span style={{ width: `${backfill.data.total ? backfill.data.processed / backfill.data.total * 100 : 3}%` }} /></div><b>{backfill.data.processed || 0} מתוך {backfill.data.total || "…"}</b><button className="button danger-ghost" onClick={cancel}>עצירה בטוחה</button></div> : <div className="inline-form"><label>כמה ימים לסרוק?<input type="number" min="1" max="60" value={days} onChange={(e) => setDays(e.target.value)} /></label><button className="button primary" onClick={start}><Play />התחלת סריקה</button></div>}</Panel>
   </>;
 }
