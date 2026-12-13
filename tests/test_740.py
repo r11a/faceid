@@ -144,6 +144,37 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(lock._next(10.25), 0)
         self.assertEqual(lock._next(10.31), 1)
 
+    def test_only_matching_embed_can_finish_a_turn_before_overdue_scans(self):
+        lock = InferenceLock(wakeup_max_wait=.01)
+        with lock.local_gpu_work():
+            with lock('detect'):
+                start = time.perf_counter()
+                lock._queue = {10: dict(kind='wakeup', arrived=start-1, blocked={}),
+                               11: dict(kind='confirmation', arrived=start, blocked={})}
+                lock.expect_embedding()
+            now = lock._handoff[1] - .001
+            self.assertIsNone(lock._next(now))
+            lock._queue[12] = dict(kind='confirmation', arrived=now, pair=object())
+            self.assertIsNone(lock._next(now))
+            lock._queue[12]['pair'] = lock._local.trial
+            self.assertEqual(lock._next(now), 12)
+            self.assertEqual(lock._next(now+.01), 10)
+            lock._queue.clear()
+
+    def test_queued_scan_cannot_be_deferred_by_two_consecutive_pairs(self):
+        lock = InferenceLock()
+        with lock.local_gpu_work():
+            with lock('detect'):
+                lock._queue = {10: dict(kind='wakeup', arrived=time.perf_counter(), blocked={})}
+                lock.expect_embedding()
+            with lock('embed'):
+                pass
+            with lock('detect'):
+                lock.expect_embedding()
+            self.assertIsNone(lock._handoff)
+            self.assertEqual(lock._next(time.perf_counter()+1), 10)
+            lock._queue.clear()
+
     def test_detector_handoff_expires_and_releases_on_error(self):
         lock = InferenceLock()
         with self.assertRaisesRegex(ValueError, "stop"):
