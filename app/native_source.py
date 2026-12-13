@@ -451,15 +451,28 @@ class Watcher:
         if (self.empty_since is not None and self._idle_view is not None
                 and rate < ceiling and not self.people and self.reader is not None):
             probe_at = began + max(0.25, 1.0 / ceiling)
-            if self.stop_event.wait(max(0.0, probe_at - clock())):
-                return
-            try:
-                record = self.reader.frame_record()
-                if record is None or self._motion_hint(record.get('image')):
+            preview = getattr(type(self.reader), 'motion_image', None) if self._gpu_trial() else None
+            deadline = began + 1.0 / rate
+            # At 2 Hz a person can enter just after the 500 ms probe. Check
+            # the latest decoded image until the ordinary idle tick, never
+            # borrowing GPU time or postponing that tick for another preview.
+            for _ in range(4 if preview else 1):
+                if probe_at >= deadline:
+                    break
+                if self.stop_event.wait(max(0.0, probe_at - clock())) or clock() >= deadline:
                     return
-            except Exception:
-                log.debug('Motion preview unavailable for %s', self.camera, exc_info=True)
-                return
+                try:
+                    if preview:
+                        image = preview(self.reader)
+                    else:
+                        record = self.reader.frame_record()
+                        image = record.get('image') if record else None
+                    if self._motion_hint(image):
+                        return
+                except Exception:
+                    log.debug('Motion preview unavailable for %s', self.camera, exc_info=True)
+                    return
+                probe_at = max(clock(), probe_at) + 0.125
         self.stop_event.wait(max(0.0, began + 1.0 / rate - clock()))
 
     def _ceiling(self):

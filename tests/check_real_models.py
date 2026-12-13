@@ -97,7 +97,14 @@ def compare_image(reference, native, image, count, label):
     import numpy as np
     from insightface.utils.face_align import norm_crop
 
+    from app.native_openvino import live_detector
+
     result = {"faces": count, "scrfd_raw_max_delta": compare_detector(reference, native, image, label)}
+    detector = native.app.det_model
+    sparse = live_detector(detector)
+    require(sparse is not detector, "Packaged SCRFD layout is not covered by live decoding")
+    for expected, got in zip(detector.detect(image), sparse.detect(image), strict=True):
+        np.testing.assert_array_equal(expected, got, err_msg=f"{label}: changed SCRFD decoding")
     detections = [sorted(engine.detect_faces(image), key=lambda face: face.bbox[0])
                   for engine in (reference, native)]
     require(len(detections[0]) == len(detections[1]) == count,

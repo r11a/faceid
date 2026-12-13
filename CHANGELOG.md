@@ -1,3 +1,11 @@
+## 7.5.7 - Faster local acquisition and detector processing (testing)
+
+- Local GPU trials check a small motion preview every 125 ms after the first eligible wake-up, bounded by the regular idle scan. The preview can only schedule full detection.
+- Native OpenVINO reuses a synchronous detector request and avoids a redundant output copy. Live GPU SCRFD decodes boxes and landmarks only for anchors meeting the original threshold, preserving order, resolution, weights, NMS and finite checks.
+- Local starts read committed event status from WAL outside the history writer lock. Replay and freshness checks remain in force.
+- Trace first associated frame arrival and first attempt separately relative to the trigger frame. Log rejection counts when local timing diagnostics are enabled.
+- No automatic changes to liveness, identity thresholds, evidence requirements or access outputs.
+
 ## 7.5.6 - Local camera scheduling and visit reporting (testing)
 
 - Schedule both faces of a two-person local GPU frame in one bounded embedding turn. Preserve individual identity, quality, overlap and freshness checks.

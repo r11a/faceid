@@ -3,7 +3,7 @@ import hashlib
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .realtime import RevisionFeed
@@ -246,12 +246,22 @@ class AuditStore:
             self.evidence_path(event_id).unlink(missing_ok=True)
         return bool(removed)
 
+    @staticmethod
+    def _finalized(con, event_id):
+        row = con.execute("SELECT status FROM events WHERE event_id=?", (event_id,)).fetchone()
+        return bool(row and row[0] != "processing")
+
     def was_finalized(self, event_id: str) -> bool:
         with self._lock, self._connection() as con:
-            row = con.execute(
-                "SELECT status FROM events WHERE event_id=?", (event_id,)
-            ).fetchone()
-        return bool(row and row[0] != "processing")
+            return self._finalized(con, event_id)
+
+    def local_was_finalized(self, event_id: str) -> bool:
+        # Local trials are serialized by the event start lock and in-memory
+        # replay guard. Read committed WAL history without queueing behind
+        # unrelated image writes. A missing/unreadable DB must still raise.
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as con:
+            return self._finalized(con, event_id)
 
     def mark_ended(self, event_id: str, end_ts: float):
         with self._lock, self._connection() as con:
