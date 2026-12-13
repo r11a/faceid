@@ -475,8 +475,9 @@ class LiveFrameReader:
 
 
 class LiveFramePool:
-    def __init__(self, max_readers=16, observation_linger=0.0, capture_factory=None):
+    def __init__(self, max_readers=16, observation_linger=0.0, capture_factory=None, *, max_observations=2):
         self.max_readers = max_readers
+        self.max_observations = max_observations
         self.capture_factory = capture_factory
         # An ended observation keeps its reader decoding this long, so the next
         # event on that camera starts on a connected stream (no RTSP/keyframe wait).
@@ -560,7 +561,7 @@ class LiveFramePool:
     def acquire_observation(self, camera, url):
         with self.lock:
             retiring=sum(bool(getattr(item,'observation',False)) and item.thread is not None and item.thread.is_alive() for item in self.retiring)
-            if camera not in self.observation_sources and len(self.observation_sources)+retiring >= 2:
+            if camera not in self.observation_sources and len(self.observation_sources)+retiring >= self.max_observations:
                 return None
             if camera in self.regular_sources and self.regular_sources[camera] != url:
                 return None
@@ -619,7 +620,7 @@ class LiveFramePool:
                 return None
             retiring = sum(bool(getattr(item, 'observation', False)) and item.thread is not None
                            and item.thread.is_alive() for item in self.retiring)
-            if camera not in self.observation_sources and len(set(self.observation_sources) | set(self.calibration_sources)) + retiring >= 2 and camera not in self.calibration_sources:
+            if camera not in self.observation_sources and len(set(self.observation_sources) | set(self.calibration_sources)) + retiring >= self.max_observations and camera not in self.calibration_sources:
                 return None
             reader = self.ensure(camera, url)
             if reader is None:

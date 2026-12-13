@@ -1,3 +1,8 @@
+## 7.5.1 — Third native stream (testing)
+
+- Fix a reader limit that left the third configured native camera waiting for capacity after preview. The dedicated native reader pool now follows the same three-camera limit as camera settings. The ordinary pool retains its two-observation limit.
+- Exercise concurrent leases, rejection without displacement and replacement after release using the production pool. Liveness, identity thresholds and access policies are unchanged.
+
 ## 7.5.0 — Adaptive recognition and per-camera timing (testing)
 
 - Reduce native detector work to one check per second after two seconds of continuously empty frames. A small local motion preview can bring detection forward within the configured rate. Motion alone never proves a face, presence or absence. The stream remains open.
