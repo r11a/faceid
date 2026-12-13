@@ -320,6 +320,80 @@ class NativePipelineTest(unittest.TestCase):
                                   image=np.full((100, 640, 3), n, np.uint8))
         w._dispatch_detection(self.reader.record, [self.face(n, bbox=[x, 10, x+45, 80])], 0, self.engine, now)
 
+    def _moving_walker(self, *, other=False, interrupted=False, competitor=False):
+        # One second separates the two GPU detections. The intermediate
+        # decoded frames are spatial hints, not eligible identity samples.
+        w = self._local_watcher()
+        self.engine.native_device = 'GPU.0'
+        start = time.monotonic()
+        rng = np.random.default_rng(758)
+        texture = rng.integers(0, 255, (70, 45), dtype=np.uint8)
+        path = []
+        for i in range(9):
+            x = 10 + 30*i
+            frame = np.zeros((100, 640), np.uint8)
+            frame[10:80, x:x+45] = texture
+            if interrupted and i == 4:
+                frame[:] = 0
+            if competitor and i == 4:
+                frame[10:80, x-60:x-15] = texture
+            path.append((start+i/8, frame))
+
+        class MotionReader(SimpleNamespace):
+            gpu_decoding = True
+
+            def motion_path(self, previous, arrival, generation):
+                return path
+
+            def frame_record(self):
+                return self.record
+
+        self.reader = w.reader = MotionReader(generation=1)
+        self.m.native.reader.return_value = self.reader
+        self.m.native.wall = lambda: time.time()
+        self.m.native.clock = lambda: time.monotonic()
+        for n in (0, 8):
+            now, image = path[n]
+            x = 10 + 30*n
+            record = dict(sequence=n+1, generation=1, arrived=now, pts_ms=1000+n*125,
+                          image=np.repeat(image[:, :, None], 3, axis=2))
+            self.reader.record = record
+            face = self.face(n+1, bbox=[x, 10, x+45, 80], other=other and n == 8)
+            with patch('time.monotonic', return_value=now), patch('time.time', return_value=1700000000+n/8):
+                w._dispatch_detection(record, [face], 0, self.engine, now)
+                if not n:
+                    self.assertTrue(w._pending(w.people[0]))
+                    self.assertEqual(w._priority_candidates(), w.people)
+                    w.people[0].priority_used = True
+                    self.assertFalse(w._priority_candidates())
+        self.assertTrue(self.integration._queue.empty())
+        self.p._publish_recognition.assert_not_called()
+        return w, [self.m.sessions[p.event]['st'] for p in w.people]
+
+    def test_lone_walker_motion_path_uses_only_two_real_detections(self):
+        w, states = self._moving_walker()
+        self.assertEqual(len(states), 1)
+        self.assertEqual(states[0]['attempts'], 2)
+        self.assertEqual(states[0]['best_person'], 'Alice')
+        self.assertEqual(states[0]['final_decision'].confirmations, 2)
+        self.assertFalse(w._pending(w.people[0]))
+
+    def test_motion_cannot_override_embedding_disagreement_even_with_same_gallery_hit(self):
+        _, states = self._moving_walker(other=True)
+        self.assertEqual(len(states), 1)
+        self.assertFalse(states[0]['done'])
+        self.assertEqual(len(states[0]['decision'].observations), 1)
+
+    def test_no_motion_recovery_over_blank_intermediate_frame(self):
+        _, states = self._moving_walker(interrupted=True)
+        self.assertEqual(len(states), 2)
+        self.assertFalse(any(s['done'] for s in states))
+
+    def test_no_motion_recovery_when_two_patches_match(self):
+        _, states = self._moving_walker(competitor=True)
+        self.assertEqual(len(states), 2)
+        self.assertFalse(any(s['done'] for s in states))
+
     def test_local_overlapping_confirmations_are_one_visit_and_one_timing(self):
         from app.audit import AuditStore
         w = self._local_watcher()

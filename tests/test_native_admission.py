@@ -399,6 +399,36 @@ def test_native_pool_admits_three_simultaneous_observations(monkeypatch):
             pool.close()
 
 
+def test_motion_previews_are_bounded_and_discarded_on_stream_reset():
+    reader = LiveFrameReader(URL)
+    assert not reader.motion_enabled
+    reader.motion_enabled = True
+    gray = reader._motion_preview(np.zeros((1440, 1920, 3), dtype=np.uint8))
+    assert gray.shape == (480, 640)
+    for n in range(30):
+        reader._motion_frames.append((reader.generation, n, gray))
+    assert len(reader.motion_path(0, 29, reader.generation)) == 20
+    assert not reader.motion_path(0, 29, reader.generation+1)
+    reader.invalidate_clock('startup_draining')
+    assert not reader._motion_frames
+
+
+def test_motion_path_rejects_gaps_and_a_different_destination():
+    from app.native_source import _continuous_motion
+    rng = np.random.default_rng(758)
+    patch = rng.integers(0, 255, (120, 90, 3), dtype=np.uint8)
+    path = []
+    for i in range(13):
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        x = 300 + 42*i
+        frame[300:420, x:x+90] = patch
+        path.append((i*.12, LiveFrameReader._motion_preview(frame)))
+    start, end = (300, 300, 390, 420), (804, 300, 894, 420)
+    assert _continuous_motion(path, start, end, frame.shape) == 'continuous'
+    assert _continuous_motion(path[:3]+path[5:], start, end, frame.shape) == 'gap'
+    assert _continuous_motion(path, start, (750, 300, 840, 420), frame.shape) == 'destination'
+
+
 def test_gpu_confirmation_is_bounded_and_stops_on_loss_or_decision():
     w, src = watcher(trigger_fps=2, liveness_mode='local_only')
     engine = SimpleNamespace(native_device="GPU.0")

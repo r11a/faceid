@@ -166,6 +166,11 @@ class InferenceLock:
                       if w.get('urgent_at') is not None and now >= w['urgent_at']]
             if urgent:
                 return min(urgent)[1]
+            # A qualifying sample gets one follow-up ahead of routine scans,
+            # after continuity deadlines. Never chain past a deferred waiter.
+            pending = [t for t, w in self._queue.items() if w.get('pending')]
+            if pending:
+                return min(pending)
         best = None
         for ticket, waiter in self._queue.items():
             rank = _RANK[waiter["kind"]]
@@ -194,6 +199,8 @@ class InferenceLock:
             arrived = _clock()
             ticket = next(self._tickets)
             waiter = self._queue[ticket] = {"kind": kind, "arrived": arrived, "blocked": {}}
+            if call in ('detect', 'embed') and kind == CONFIRMATION:
+                waiter['pending'] = getattr(self._local, 'pending', False)
             if call == 'detect' and kind == CONFIRMATION:
                 waiter['urgent_at'] = getattr(self._local, 'urgent_at', None)
             if call == 'embed' and kind == CONFIRMATION:
@@ -224,7 +231,8 @@ class InferenceLock:
                         break
                     self._condition.wait(timeout)
                 admitted = True
-                if waiter.get('urgent_at') is not None and now >= waiter['urgent_at']:
+                if (waiter.get('pending') and call == 'embed') or (
+                        waiter.get('urgent_at') is not None and now >= waiter['urgent_at']):
                     for other in self._queue.values():
                         if other['kind'] in (WAKEUP, RECOGNITION, CONFIRMATION):
                             other['deferred'] = True
@@ -238,6 +246,7 @@ class InferenceLock:
                     blocked["yielded"] = gap
                 self._holder = {"label": f"{label}@{camera}", "camera": camera, "kind": kind,
                                 "started": now, "waited": waited, "blocked": blocked}
+                self._holder['followup'] = call == 'detect' and waiter.get('pending', False)
                 self._local.holder = self._holder
             finally:
                 self._queue.pop(ticket, None)
@@ -255,14 +264,16 @@ class InferenceLock:
                     overlap = now - max(waiter["arrived"], holder["started"])
                     if overlap > 0:
                         waiter["blocked"][holder["label"]] = waiter["blocked"].get(holder["label"], 0.0) + overlap * 1000
-            if holder and holder.get('handoff'):
+            if holder and (holder.get('handoff') or holder.get('followup')):
                 # Never defer a live waiter behind two paired turns. A missed
                 # handoff expires even if preprocessing or audit I/O stalls.
                 live = [w for w in self._queue.values() if w['kind'] in (RECOGNITION, CONFIRMATION, WAKEUP)]
-                if not any(w.get('deferred') for w in live):
+                if not any(w.get('deferred') for w in live) and (
+                        holder.get('followup') or not any(w.get('pending') for w in live)):
                     for waiter in live:
                         waiter['deferred'] = True
-                    self._handoff = (holder['handoff'], now + EMBED_HANDOFF)
+                    if holder.get('handoff'):
+                        self._handoff = (holder['handoff'], now + EMBED_HANDOFF)
             if self._busy_live:
                 self._last_live_activity = time.monotonic()
             self._busy_live = False
@@ -274,16 +285,18 @@ class InferenceLock:
                               (now - holder["started"]) * 1000, holder["blocked"])
 
     @contextmanager
-    def local_gpu_work(self, *, continuity_in=None):
+    def local_gpu_work(self, *, continuity_in=None, pending=False):
         """Prefer a pending identity sample, never hold the mutex over tracking or I/O."""
         token = object()
         self._local.trial = token
+        self._local.pending = pending
         self._local.urgent_at = None if continuity_in is None else _clock() + continuity_in
         try:
             with self._work_as(CONFIRMATION):
                 yield
         finally:
             self._local.trial = None
+            self._local.pending = False
             self._local.urgent_at = None
             with self._condition:
                 if self._handoff and self._handoff[0] is token:
@@ -748,8 +761,8 @@ class FaceEngine:
     def live_activity(self):
         return self._lock.live_activity()
 
-    def local_gpu_work(self, *, continuity_in=None):
-        return self._lock.local_gpu_work(continuity_in=continuity_in)
+    def local_gpu_work(self, *, continuity_in=None, pending=False):
+        return self._lock.local_gpu_work(continuity_in=continuity_in, pending=pending)
 
     def model_work(self):
         # Liveness shares the same scheduler as detection/embedding.

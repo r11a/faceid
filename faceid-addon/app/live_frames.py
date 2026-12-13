@@ -153,6 +153,8 @@ class LiveFrameReader:
         self.generation = 0
         self.sequence = 0
         self.decoded = None
+        self.motion_enabled = False
+        self._motion_frames = deque(maxlen=20)
         self.position_arrived = None
         self.invalid_clock = False
         self.clock_reason = None
@@ -255,6 +257,7 @@ class LiveFrameReader:
         if not self.invalid_clock:
             with self.lock:
                 self.generation+=1;self.decoded=None
+                self._motion_frames.clear()
             self.invalid_clock=True
 
     def start(self):
@@ -275,6 +278,21 @@ class LiveFrameReader:
             if self.stopped.is_set() or self.state != "streaming" or time.monotonic() - self.received > self.max_age:
                 return None
             return self.latest
+
+    def motion_path(self, start, end, generation):
+        """Small, volatile grayscale previews only. Never input to the face models."""
+        with self.lock:
+            if not self.motion_enabled or generation != self.generation or self.stopped.is_set():
+                return []
+            return [(at, small) for gen, at, small in self._motion_frames
+                    if gen == generation and start <= at <= end]
+
+    @staticmethod
+    def _motion_preview(frame):
+        h, w = frame.shape[:2]
+        scale = min(640 / w, 480 / h, 1.)
+        small = cv2.resize(frame, (max(1, round(w*scale)), max(1, round(h*scale))), interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
     def motion_image(self):
         """Borrow a decoded frame for scheduling only. Evidence still needs frame_record."""
@@ -357,6 +375,7 @@ class LiveFrameReader:
         with self.lock:
             self.latest = None
             self.decoded = None
+            self._motion_frames.clear()
             capture = getattr(self, '_capture', None)
         if isinstance(capture, VaapiCapture):
             capture.release()  # Unblock a read waiting on the FFmpeg pipe.
@@ -396,6 +415,7 @@ class LiveFrameReader:
             with self.lock:
                 self.state, self.latest = "connecting", None
                 self.decoded = None
+                self._motion_frames.clear()
                 self.generation += 1
             started = time.monotonic()
             end_reason = 'open_failed'
@@ -446,7 +466,10 @@ class LiveFrameReader:
                     if first_usable is None:
                         first_usable = now
                         self._note_first_usable(now - started)
+                    small = self._motion_preview(frame) if self.motion_enabled else None
                     with self.lock:
+                        if small is not None and self.motion_enabled and not self.stopped.is_set():
+                            self._motion_frames.append((self.generation, now, small))
                         if self.timestamp_origin is None:self.timestamp_origin=position
                         self.sequence += 1
                         self.decoded = {'sequence':self.sequence,'generation':self.generation,
@@ -476,6 +499,7 @@ class LiveFrameReader:
                         self.generation += 1
                     self.state, self.latest = "unavailable", None
                     self.decoded = None
+                    self._motion_frames.clear()
                 if capture is not None:
                     if not self.stopped.is_set() or getattr(capture, 'frames', 0):
                         _gpu_result(self.url, capture)

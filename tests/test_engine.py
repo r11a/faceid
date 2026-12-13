@@ -231,6 +231,24 @@ class EngineTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("FACEID_ENGINE_MODEL_ROOT"), "requires cached buffalo_l models")
 class EnginePackageContractTests(unittest.TestCase):
+    def test_intermediate_motion_does_not_accumulate_subpixel_drift(self):
+        import insightface
+        from app.live_frames import LiveFrameReader
+        from app.native_source import _continuous_motion
+
+        image = cv2.imread(str(Path(insightface.__file__).parent / "data/images/t1.jpg"))
+        patch = image[252:433, 450:590]
+        path = []
+        for n in range(13):
+            frame = np.full((1080, 1920, 3), 45, np.uint8)
+            x, y = 250 + n*49, 475 + round(6*np.sin(n))
+            frame[y:y+181, x:x+140] = patch
+            path.append((n*.12, LiveFrameReader._motion_preview(frame)))
+        start, end = (266, 491, 373, 638), (x+16, y+16, x+123, y+163)
+        self.assertEqual(_continuous_motion(path, start, end, frame.shape), 'continuous')
+        path[6] = (path[6][0], np.zeros_like(path[6][1]))
+        self.assertNotEqual(_continuous_motion(path, start, end, frame.shape), 'continuous')
+
     def test_actual_buffalo_l_inference_preserves_detection_and_embedding_contract(self):
         import insightface
         from insightface.app import FaceAnalysis
