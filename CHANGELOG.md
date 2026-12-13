@@ -1,3 +1,10 @@
+## 7.5.9 - Adaptive local recognition and approach timing (testing)
+
+- For an isolated local GPU camera, the face size in pixels, growth, sharpness, pose and quality tune the short burst. After two weak or distant samples without rapid growth or a pending vote, return to the configured sampling rate. Keep processing usable images at any distance.
+- The first clear face can request priority for embedding and a fast follow-up even after the initial burst expires. Existing continuity deadlines, waiting-camera fairness and pending confirmations remain in effect.
+- Health shows per-camera median, P95 and coverage for first detection and first clear associated frame to confirmation. Both clocks start at server frame arrival. A sole continuous in-zone detection can precede wake-up. Only timing carries forward. Clear means usable, at least 64 px, score at least 0.60 and passing existing sharpness and pose checks. Missing quality samples are excluded. The previous wake-up metric remains in the API.
+- No changes to identity thresholds, independent confirmation samples, liveness policy, model precision, camera trust or access outputs.
+
 ## 7.5.8 - Local walker continuity and GPU confirmation priority (testing)
 
 - A local GPU camera can follow a lone walker across a gap between detections using a short in-memory sequence of small grayscale previews. Ambiguity, missing frames, competing tracks or an inconsistent endpoint prevent recovery.

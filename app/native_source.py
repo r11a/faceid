@@ -173,6 +173,7 @@ class Watcher:
         self.thread = None
         self._idle_view = None
         self._single_frame = False
+        self._approach = None  # Only a clock + box, never identity evidence.
         self.people = []
         self.empty_since = None
         self.skipped = 0
@@ -244,11 +245,28 @@ class Watcher:
         used = {id(face) for _, face in pairs}
         return pairs, crossed, [face for face in door if id(face) not in used]
 
+    def _observe_approach(self, faces, shape, arrival):
+        """Time an unambiguous small face in the ROI before a local wake-up."""
+        old, self._approach = self._approach, None
+        if (not self.local_only or self.shadow or self.people or len(faces) != 1
+                or not self._door_faces(faces, shape, 0)):
+            return
+        box = _bbox(faces[0])
+        start = arrival
+        if (old and not self.missing_frame and old[2] == shape[:2]
+                and self.last_frame_at is not None and 0 < arrival-self.last_frame_at <= ABSENCE_MAX_GAP
+                and _near(old[1], box)):
+            start = old[0]
+        self._approach = (start, box, shape[:2])
+
+    def _event_state(self, person):
+        events = getattr(getattr(self.source, 'processor', None), 'events', None)
+        return (events.get(person.event) or {}) if isinstance(events, dict) else {}
+
     def _pending(self, person):
         if not person.event or not person.streak or self.missing_frame:
             return False
-        events = getattr(getattr(self.source, 'processor', None), 'events', None)
-        state = events.get(person.event) if isinstance(events, dict) else None
+        state = self._event_state(person)
         if not state or state.get('done') or not state.get('direct_local') or not state.get('local_only'):
             return False
         votes = getattr(state.get('decision'), 'observations', None)
@@ -286,6 +304,7 @@ class Watcher:
             self.end('stream_unavailable', now)
         previous = self.last_frame_at
         door = self._door_faces(faces, shape)
+        self._observe_approach(faces, shape, arrival)
         pairs, crossed, new = self._match(door)
         motion_event = None
         if self.local_only and not self.shadow and new and self.people:
@@ -336,6 +355,8 @@ class Watcher:
             # requires fresh, distinct post-trigger samples.
             if self.local_only and not self.shadow and now >= self.quiet_until:
                 self._start(person, self._box(face, shape, frame_time), frame_time, now, image)
+        if door:
+            self._approach = None
         self.state = 'no_face' if not door else 'face' if len(door) == 1 else 'faces'
         # 7.3.1: the door area is empty only without any face in it (also a small one).
         if door or self._door_faces(faces, shape, 0):
@@ -351,6 +372,7 @@ class Watcher:
         """No new frame this turn: after STALE_SECONDS the stream counts as unavailable."""
         self.empty_since = None
         self.missing_frame = True
+        self._approach = None
         reference = self.last_frame_at if self.last_frame_at is not None else self.started_at
         if reference is None:
             self.started_at = reference = now
@@ -390,6 +412,7 @@ class Watcher:
     def end(self, reason, now=None):
         """End every open sighting on this camera (stream lost, camera changed, error)."""
         self.empty_since = None
+        self._approach = None
         for person in self.people:
             self._end(person, reason, now)
         self.people = []
@@ -418,9 +441,26 @@ class Watcher:
         now = self.source.clock()
         if candidates is None:
             candidates = self._priority_candidates()
-        return bool(candidates) or any(p.event and p.streak and p.checks < CONFIRM_CHECKS
-                   and 0 <= now - p.opened <= CONFIRM_WINDOW and not self.source.recognized(p.event)
-                   for p in self.people)
+        if candidates:
+            return True
+        for person in self.people:
+            if not person.event or not person.streak or self.source.recognized(person.event):
+                continue
+            state = self._event_state(person)
+            if state.get('done'):
+                continue
+            # Only tune the extra burst for a lone local face. Ordinary
+            # sampling and every usable sample remain available at any size.
+            if len(self.people) == 1 and self._single_frame and state.get('direct_local'):
+                if (state.get('quality_burst_at') is not None
+                        and state['quality_burst_at'] == self.last_frame_at
+                        and 0 <= now - self.last_frame_at < ABSENCE_MAX_GAP):
+                    return True
+                if state.get('distant_streak', 0) >= 2 and not self._pending(person):
+                    continue
+            if person.checks < CONFIRM_CHECKS and 0 <= now - person.opened <= CONFIRM_WINDOW:
+                return True
+        return False
 
     def _detect(self, engine, *, confirming=False):
         backend_generation = None
@@ -813,6 +853,8 @@ class NativeSource:
         if watcher.local_only and not watcher.shadow:
             if kind == 'new':
                 sight['local_arrival'] = watcher.last_frame_at
+                if getattr(watcher, '_approach', None) is not None:
+                    sight['first_detection'] = watcher._approach[0]
             elif kind == 'update':
                 # A confirmed track may stay visible for much longer than the
                 # split window. Only refresh its own still-current visit.

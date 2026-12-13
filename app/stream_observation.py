@@ -23,7 +23,8 @@ from . import event_sources
 from .decision import DecisionAccumulator
 from .face_tracks import FaceTracker
 from .quality import measure_face_quality
-from .subject_association import anchor_grade, single_anchor, usable_faces, mutual_assignments, overlapping_indices
+from .subject_association import (anchor_grade, local_frame_grade, single_anchor, usable_faces,
+                                  mutual_assignments, overlapping_indices)
 from .recognition_capture import active as capture_active, emit as capture_emit, preview as capture_preview
 from .resources import camera_tag as resource_camera_tag
 
@@ -319,6 +320,11 @@ class StreamObservations:
                 if key in old:st[key]=old[key]
         if direct_local:
             st['direct_local'] = True
+            # Relative offsets use the same monotonic timeline as the trigger.
+            # The earlier sighting does not backdate the session or its evidence.
+            first = sight.get('first_detection')
+            if type(first) in (float, int) and 0 <= first <= arrival:
+                st['detection_lead'] = arrival - first
         self._record_start(eid,camera,st)
         with self.lock:
             if eid in self.sessions or (not rearm and eid in self.seen):
@@ -464,6 +470,8 @@ class StreamObservations:
         st.pop('stream_decision', None)
         st['stream_samples']=0;st.pop('stream_deadline',None);st.pop('stream_proof',None)
         session['track']=None
+        for field in ('quality_frame_offset', 'quality_burst_at', 'distant_streak', 'last_face_px'):
+            st.pop(field, None)
         if session['reason']!=reason:self.note(session,'evidence_reset',reason)
 
     def _quality(self, image, face, profile):
@@ -996,11 +1004,46 @@ class StreamObservations:
         with state['processing_lock']:
             self.processor._process_face(track, state, record['image'], face, quality=quality, source='stream_camera')
 
+    def _local_quality(self, session, record, quality, grade):
+        """Time only a fresh, unambiguously associated face, before gallery matching."""
+        st = session['st']
+        arrived = record['arrived']
+        if grade == 'ready' and 'quality_frame_offset' not in st:
+            st['quality_frame_offset'] = arrived - session['started']
+            if not st.get('quality_burst_used'):
+                st['quality_burst_at'] = arrived
+                st['quality_burst_used'] = True
+        # Keep the burst when a small face is rapidly approaching. Slow only
+        # speculative repeats of two consecutive weak or distant samples.
+        px = getattr(quality, 'face_px', 0)
+        previous = st.get('last_face_px', 0)
+        growing = previous > 0 and px >= previous * 1.1
+        st['last_face_px'] = px
+        st['distant_streak'] = (st.get('distant_streak', 0) + 1
+                                if grade in ('weak', 'distant') and not growing else 0)
+        if getattr(self.processor, 'timing_diagnostics', False) is True:
+            _LOGGER.info('Local quality event=%s sequence=%s grade=%s face_px=%s score=%s sharpness=%s '
+                         'frontal=%s pitch=%s growing=%s offset_ms=%.1f',
+                         session['eid'], record['sequence'], grade or 'unavailable', px,
+                         getattr(quality, 'score', None), getattr(quality, 'sharpness', None),
+                         getattr(quality, 'frontal', None), getattr(quality, 'pitch', None),
+                         growing, (arrived-session['started'])*1000)
+
     def _associate(self, camera, sessions, fresh, reader, record, usable, *, early=False, found_count=None, covered=()):
         image = record['image']
         timed = getattr(self.processor.engine, 'supports_embedding_timing', False) is True
         capture = timed and capture_active(self.processor, camera)
-        measure = timed and any(s.get('direct_local') for s in fresh)
+        local = any(s.get('direct_local') for s in fresh)
+        measure = timed and local
+        grades = {id(f): local_frame_grade(q) for f, q in usable} if local else {}
+        if (local and len(fresh) == len(sessions) == len(usable) == found_count == 1
+                and grades[id(usable[0][0])] == 'ready' and getattr(reader, 'gpu_decoding', False)
+                and str(getattr(self.processor.engine, 'native_device', '')).startswith('GPU')
+                and not fresh[0]['st'].get('quality_priority_used')):
+            prefer = getattr(self.processor.engine, 'prefer_local_embedding', None)
+            if prefer:
+                prefer()
+                fresh[0]['st']['quality_priority_used'] = True
         embed_wait = embed_compute = 0.0
         pair = getattr(self.processor.engine, 'embed_local_pair', None)
         paired = None
@@ -1154,6 +1197,7 @@ class StreamObservations:
                 st.setdefault('stream_deadline',record['arrived']+10)
                 if s.get('direct_local'):
                     st['local_sample_at'] = record['arrived']
+                    self._local_quality(s, record, qualities[id(face)], grades[id(face)])
                 st['walk_sample_at'] = s['wall_started'] + (record['arrived'] - s['started'])
                 st['stream_proof']={'session':s['token'],'generation':record['generation'],'track':track,
                                     'box_epoch':box_epoch if rule == 'frigate_box' and s.get('source') != event_sources.NATIVE else old_proof.get('box_epoch')}

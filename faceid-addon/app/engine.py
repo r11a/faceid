@@ -303,6 +303,13 @@ class InferenceLock:
                     self._handoff = None
                     self._condition.notify_all()
 
+    def prefer_local_embedding(self):
+        # Same bounded queue priority and fairness checks as a follow-up.
+        # Applies only inside this local GPU turn, with no priority escalation
+        # for Frigate, archival work, CPU inference or other threads.
+        if getattr(self._local, 'trial', None) is not None and self._kind() == CONFIRMATION:
+            self._local.pending = True
+
     def expect_embedding(self):
         # Only called by the detector while it owns the engine.
         token = getattr(self._local, 'trial', None)
@@ -763,6 +770,9 @@ class FaceEngine:
 
     def local_gpu_work(self, *, continuity_in=None, pending=False):
         return self._lock.local_gpu_work(continuity_in=continuity_in, pending=pending)
+
+    def prefer_local_embedding(self):
+        self._lock.prefer_local_embedding()
 
     def model_work(self):
         # Liveness shares the same scheduler as detection/embedding.

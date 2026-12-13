@@ -84,6 +84,26 @@ def anchor_grade(details):
     return strong, rank
 
 
+def _anchor_details(quality):
+    return {'anchor_' + name: getattr(quality, attribute)
+            for name, attribute in (('face_px', 'face_px'), ('sharpness', 'sharpness'),
+                                    ('frontal', 'frontal'), ('quality', 'score'), ('pitch', 'pitch'))
+            if getattr(quality, attribute, None) is not None}
+
+
+def local_frame_grade(quality):
+    """Scheduling hint only. Never change eligibility or consult an identity score."""
+    details = _anchor_details(quality)
+    if len(details) != 5 or not all(np.isfinite(value) for value in details.values()):
+        return None
+    if not quality.usable:
+        return 'weak'
+    if quality.face_px < ANCHOR_STRONG_MIN_FACE_PX:
+        return 'distant'
+    strong, _ = anchor_grade(details)
+    return 'ready' if strong and quality.score >= .60 else 'weak'
+
+
 def single_anchor(engine, image, profile, *, min_face_px, min_quality, diagnostics=None):
     """Extract exactly one usable subject; crop-local coordinates have no ROI."""
     found = (engine.detect_faces(image) if hasattr(engine, 'detect_faces')
@@ -94,11 +114,7 @@ def single_anchor(engine, image, profile, *, min_face_px, min_quality, diagnosti
         _diagnostics(diagnostics, reason='anchor_face_ambiguous_or_low_quality')
         return None, 'anchor_face_ambiguous_or_low_quality'
     face, quality = usable[0]
-    _diagnostics(diagnostics, **{'anchor_' + name: getattr(quality, attribute)
-                                 for name, attribute in (('face_px', 'face_px'), ('sharpness', 'sharpness'),
-                                                         ('frontal', 'frontal'), ('quality', 'score'),
-                                                         ('pitch', 'pitch'))
-                                 if getattr(quality, attribute, None) is not None})
+    _diagnostics(diagnostics, **_anchor_details(quality))
     if hasattr(engine, 'embed_face'):
         engine.embed_face(image, face)
     observation = FaceTracker._observation(face)
