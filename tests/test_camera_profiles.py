@@ -7,6 +7,24 @@ from app.camera_profiles import CameraProfiles
 
 
 class CameraProfilesTests(unittest.TestCase):
+    def test_observation_profile_and_revision_use_one_current_read(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            profiles = CameraProfiles(Path(folder) / 'profiles.json')
+            with patch.object(profiles, '_read', side_effect=[
+                {'front': {'direct_rtsp_url': 'rtsp://fixture/main', 'enabled': True}},
+                {'front': {'enabled': False}}]) as read:
+                profile, url, revision = profiles.observation_config('front')
+                self.assertEqual(read.call_count, 1)
+                self.assertTrue(profile['direct_rtsp_configured'])
+                self.assertNotIn('direct_rtsp_url', profile)
+                self.assertEqual(url, 'rtsp://fixture/main')
+                updated, url, second = profiles.observation_config('front')
+                self.assertNotEqual(second, revision)
+                self.assertFalse(updated['enabled'])
+                self.assertFalse(updated['direct_rtsp_configured'])
+                self.assertEqual(url, '')
+
     def test_stream_profiles_report_and_save_event_mode(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'camera_profiles.json'

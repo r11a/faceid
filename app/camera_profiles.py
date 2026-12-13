@@ -143,7 +143,11 @@ class CameraProfiles:
                     for name,value in self._read().items() if isinstance(value,dict)}
 
     def get(self, camera: str) -> dict:
-        stored = self.all().get(camera) or {}
+        with self._lock:
+            stored = self._read().get(camera)
+        return self._profile(camera, stored if isinstance(stored, dict) else {})
+
+    def _profile(self, camera, stored):
         mode = _stored_mode(stored)
         recognition_mode = stored.get("recognition_mode", "event")
         if stored.get("observation_source", "snapshots") != "snapshots":
@@ -152,7 +156,7 @@ class CameraProfiles:
             "camera": camera,
             "observation_source": stored.get('observation_source','snapshots'),
             "trust_local_video_network": stored.get('trust_local_video_network',False) is True,
-            "direct_rtsp_configured": stored.get('direct_rtsp_configured',False),
+            "direct_rtsp_configured": bool(stored.get('direct_rtsp_url')),
             "enabled": bool(stored.get("enabled", True)),
             "min_face_px": int(stored.get("min_face_px", self.default_min_face_px)),
             "role": stored.get("role", "observation"),
@@ -452,8 +456,9 @@ class CameraProfiles:
     def observation_config(self, camera):
         """Internal only: never return this credential-bearing record from an API."""
         with self._lock:
+            # Resolve the profile and revision from the same fresh read.
             stored=self._read().get(camera) or {}
-            profile=self.get(camera)
+            profile=self._profile(camera, stored)
             revision=hashlib.sha256(json.dumps(stored,sort_keys=True).encode()).hexdigest()
             return profile, stored.get('direct_rtsp_url',''), revision
 

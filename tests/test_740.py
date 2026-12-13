@@ -136,6 +136,48 @@ class SchedulerTest(unittest.TestCase):
             held.set()
             release.wait(3)
 
+    def test_confirmation_precedence_is_bounded_and_fifo(self):
+        lock = InferenceLock()
+        lock._queue = {i: dict(kind=kind, arrived=10.) for i,kind in enumerate(
+            ('recognition', 'wakeup', 'confirmation', 'confirmation'))}
+        self.assertEqual(lock._next(10.01), 2)
+        self.assertEqual(lock._next(10.25), 0)
+        self.assertEqual(lock._next(10.31), 1)
+
+    def test_detector_handoff_expires_and_releases_on_error(self):
+        lock = InferenceLock()
+        with self.assertRaisesRegex(ValueError, "stop"):
+            with lock.local_gpu_work():
+                with lock.wakeup_work(), lock('detect'):
+                    lock.expect_embedding()
+                now = time.perf_counter()
+                lock._queue = {3: dict(kind='wakeup', arrived=now)}
+                self.assertIsNone(lock._next(now))
+                self.assertEqual(lock._next(now + 0.05), 3)
+                raise ValueError("stop")
+        self.assertEqual(lock._next(now), 3)
+        lock._queue.clear()
+        self.assertEqual(lock._kind(), 'recognition')
+
+    def test_active_gpu_identity_precedes_idle_camera_without_stalling_it(self):
+        lock = InferenceLock(wakeup_max_wait=1)
+        order = []
+        def wake():
+            with lock.wakeup_work(), lock('detect'):
+                order.append("idle")
+        with ThreadPoolExecutor(1) as pool, patch.object(engine_module, 'EMBED_HANDOFF', 1):
+            with lock.local_gpu_work():
+                with lock.wakeup_work(), lock('detect'):
+                    waiting = pool.submit(wake)
+                    wait_for(lambda: len(lock._queue) == 1)
+                    lock.expect_embedding()
+                with lock('embed'):
+                    order.append("identity")
+            waiting.result(timeout=2)
+        self.assertEqual(order, ['identity', 'idle'])
+        self.assertFalse(lock.live_activity()['active'])
+        self.assertEqual(lock.report()['cameras']['-']['confirmation']['calls'], 1)
+
     def test_recognition_goes_before_a_waiting_wakeup_check(self):
         lock = InferenceLock(wakeup_max_wait=5)
         held, release, order = (threading.Event(), threading.Event(), [])

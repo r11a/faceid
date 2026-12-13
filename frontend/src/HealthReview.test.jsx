@@ -29,6 +29,12 @@ describe("actual health contract", () => {
     const html = renderToStaticMarkup(<HealthPage />);
     for (const value of ["Axis", "725 ms", "1290 ms", "FP16"]) expect(html).toContain(value);
   });
+  it("shows local GPU wait separately from model compute", () => {
+    resources({health:{performance:{native_model_wait:{samples:6,p50_ms:17,p95_ms:51},
+      native_model_compute:{samples:6,p50_ms:144,p95_ms:207}}}, "system-report":{}});
+    const html = renderToStaticMarkup(<HealthPage />);
+    for (const value of ["המתנה למנוע", "17 ms", "51 ms", "144 ms", "207 ms"]) expect(html).toContain(value);
+  });
   const operator = {data:{role:'operator',enforced:true,tabs:['health-center','automations','calibration','users']}};
   it('gives operators a useful basic status without requesting the private system report', () => {
     resources({health:{status:'ok',version:'7.0.0',queue:2}});
