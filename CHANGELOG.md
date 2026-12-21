@@ -1,3 +1,8 @@
+## 7.9.2 - Merge overlapping tracks in SMART history
+
+- Group overlapping confirmations for the same person, camera and visit before pagination, even when their start times differ by more than three seconds. An actual return after the overlap can still appear separately.
+- Applies to retained events on read. Preserves raw records, corrections, night sampling, recognition settings and access controls.
+
 ## 7.9.1 - Separate passages and night approach sampling
 
 - SMART person history and the recent route show returns to the same camera even during a quiet notification window. Consecutive confirmations within three seconds in the same visit stay together. The gallery, audit trail and access request deduplication keep their existing behavior.

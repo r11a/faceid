@@ -32,10 +32,17 @@ def _visit_visible(date_to: bool = False, *, passages: bool = False) -> str:
              "AND n.event_id>events.event_id)")
     bound = " AND COALESCE(n.start_ts,n.updated_ts)<=?" if date_to else ""
     if passages:
-        # A visit may suppress repeat notifications for minutes. Collapse
-        # only contiguous sightings here, before applying LIMIT/OFFSET.
+        # A long track may contain several shorter ones. Look at the
+        # furthest end reached so far within this person's camera visit.
+        # The short split allowance applies to starts only, never to exits.
         bound += (" AND n.camera=events.camera AND n.person=events.person"
-                  f" AND COALESCE(n.start_ts,n.updated_ts)<=COALESCE(events.start_ts,events.updated_ts)+{LOCAL_VISIT_GAP}")
+                  " AND COALESCE(n.start_ts,n.updated_ts)<=MAX("
+                  f"COALESCE(events.start_ts,events.updated_ts)+{LOCAL_VISIT_GAP},"
+                  "COALESCE((SELECT MAX(p.end_ts) FROM events p"
+                  " WHERE p.visit_event_id=events.visit_event_id"
+                  " AND p.camera=events.camera AND p.person=events.person"
+                  f" AND {_visit_member('p')}"
+                  " AND COALESCE(p.start_ts,p.updated_ts)<=COALESCE(events.start_ts,events.updated_ts)),0))")
     return (f"(CASE WHEN {_visit_member('events')} THEN NOT EXISTS (SELECT 1 FROM events n "
             f"WHERE n.visit_event_id=events.visit_event_id AND {_visit_member('n')} "
             f"AND ({newer}){bound}) "

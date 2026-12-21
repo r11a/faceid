@@ -59,6 +59,21 @@ class ImageDeliveryTests(unittest.TestCase):
         corrected = self.client.get(separate.replace('Alex', 'Sam')).json()['events']
         self.assertEqual([(r['event_id'],r['score']) for r in corrected], [('d', None)])
 
+    def test_person_history_merges_overlaps_but_preserves_a_return_after_exit(self):
+        for eid, start, end in [('first', 10, 15.2), ('split', 13.6, 17.4),
+                                ('return', 18, 40), ('inside', 24, 25), ('last', 34, 36)]:
+            self.audit.start_event(eid, 'door', start)
+            self.audit.finalize(eid, 'recognized', person='Alex', score=.78, end_ts=end,
+                                occurrence='arrival' if eid=='first' else 'presence_update', visit_event_id='first')
+        url = '/api/activity?wall=true&status=recognized&person=Alex&include_presence_updates=true'
+        def ids(suffix=''):
+            return [r['event_id'] for r in self.client.get(url + suffix).json()['events']]
+        self.assertEqual(ids(), ['last', 'split'])
+        self.assertEqual(ids('&date_to=12'), ['first'])
+        self.assertEqual(ids('&limit=1&offset=1'), ['split'])
+        self.audit.set_ground_truth('return', '__unknown__')
+        self.assertEqual(ids(), ['last', 'inside', 'split'])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
