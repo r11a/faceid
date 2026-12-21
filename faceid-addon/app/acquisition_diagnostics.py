@@ -271,18 +271,27 @@ def register_acquisition_routes(app, processor, static_dir):
                 'diagnostic_only_runtime':getattr(processor,'diagnostic_only',False) is True}
 
     @app.get('/api/acquisition-diagnostics/monitor')
-    async def monitor(request: Request, preview_event: str = ''):
+    async def monitor(request: Request, preview_event: str = '', preview_camera: str = ''):
         """Read existing stream sessions only. Never probe cameras or start capture here."""
         await require_pairing_admin(request)
         manager = getattr(processor, 'stream_observations', None)
-        if preview_event and manager:
-            manager.request_preview(preview_event)
         sessions = manager.report() if manager else {}
         active = sessions.get('active', [])
         recent = sessions.get('recent', [])[-24:]
-        names = set(camera_sources()) | set(getattr(processor, 'cameras', ()) or ())
+        if preview_camera and not preview_event:
+            preview_event = next((s['event_id'] for s in active if s['camera'] == preview_camera), '')
+        if preview_event and manager:
+            manager.request_preview(preview_event)
+        sources = camera_sources()
+        names = set(sources) | set(getattr(processor, 'cameras', ()) or ())
         names.update(s['camera'] for s in [*active, *recent])
-        return JSONResponse({'cameras': sorted(names), 'active': active, 'recent': recent},
+        fields = ('event_id', 'camera', 'source', 'timeline', 'active_backend', 'native_device',
+                  'samples', 'identity_state', 'access_submitted')
+        def timeline(rows):
+            return [{key: row[key] for key in fields if key in row} for row in rows]
+        streams = sorted(name for name, source in sources.items() if source != 'snapshots')
+        return JSONResponse({'cameras': sorted(names), 'streams': streams,
+                             'active': timeline(active), 'recent': timeline(recent)},
                             headers={'Cache-Control': 'private, no-store'})
 
     @app.get('/api/acquisition-diagnostics/preview/{kind}')

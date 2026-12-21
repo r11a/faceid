@@ -51,9 +51,13 @@ export function MonitorPage({navigate}) {
   const [error,setError]=useState("");
   const walk=useResource("setup/walk-test",{poll:2000});
   const [preview,setPreview]=useState("");
-  const monitor=useResource("acquisition-diagnostics/monitor?"+query({preview_event:preview}),{poll:1200});
+  const monitor=useResource("acquisition-diagnostics/monitor?"+query({preview_camera:preview,preview_event:preview && pick}),{poll:1200});
   const test=walk.error?null:walk.data;
-  const camera=requested || (test?.active && test.camera) || monitor.data?.cameras?.[0] || "";
+  const camera=requested || (test?.active && test.camera) || monitor.data?.active?.[0]?.camera ||
+    monitor.data?.recent?.at(-1)?.camera || monitor.data?.streams?.[0] || monitor.data?.cameras?.[0] || "";
+  useEffect(()=>{
+    if (!requested && camera && !walk.loading && !monitor.loading) selectCamera(camera);
+  },[requested,camera,walk.loading,monitor.loading]);
   const rows=monitorRows(monitor.data,camera);
   const current=pick ? rows.find(e=>e.event_id===pick) : rows[0];
   const active=Boolean(current && monitor.data?.active?.includes(current));
@@ -67,7 +71,7 @@ export function MonitorPage({navigate}) {
     try{
       if(running)await setupApi("walk-test/stop",{camera,started_at:test.started_at});
       else await setupApi("walk-test",{camera,seconds:120});
-      select(""); setPreview("");
+      select("");
     }catch(e){setError(e.message)}
     finally {await walk.reload();setBusy(false)}
   };
@@ -86,16 +90,17 @@ export function MonitorPage({navigate}) {
     {same && test.results?.length>0 && <div className="fi-pane"><h2>תוצאות בדיקת ההליכה {running?"הנוכחית":"האחרונה"}</h2><WalkResults results={test.results}/></div>}
     <div className="fi-profile fi-monitor">
       <div className="fi-pane">
-        <div className="fi-line"><h2>מעקבים מהזרם</h2><button className="text-button" onClick={()=>{select("");setPreview("");monitor.reload()}}><RefreshCw/>למעקב האחרון</button></div>
+        <div className="fi-line"><h2>מעקבים מהזרם</h2><button className="text-button" onClick={()=>{select("");monitor.reload()}}><RefreshCw/>למעקב האחרון</button></div>
+        <button className="button secondary" disabled={!camera} aria-pressed={!!preview} onClick={()=>{selectCamera(camera);setPreview(preview?"":camera)}}><ScanFace/>{preview?"סגירת תצוגה":"הצגת מעקב פנים"}</button>
+        {preview && <small>{pick?"התצוגה נעולה למעקב הנבחר":"התצוגה תעקוב אחרי האירוע הפעיל במצלמה"} · התמונות זמניות, עד שלוש דקות</small>}
         {monitor.loading ? <Loading/> : !rows.length ? <p>ממתינים למעקב מהמצלמה. היסטוריית המעקב המפורטת זמינה במצלמות עם זרם חי.</p> :
-          <select value={current?.event_id||""} aria-label="מעקב" onChange={e=>{select(e.target.value);setPreview("")}}>
+          <select value={current?.event_id||""} aria-label="מעקב" onChange={e=>select(e.target.value)}>
             {!current && <option value="">המעקב כבר אינו זמין</option>}
             {rows.map(e=><option key={e.event_id} value={e.event_id}>{monitor.data.active?.includes(e)?"פעיל":"הסתיים"} · {e.event_id}</option>)}
           </select>}
         {current && <>
-          <div className="fi-line"><span>{active?"מעקב פעיל":"מעקב שהסתיים"} · {current.samples} דגימות</span>
-            <button className="text-button" aria-pressed={!!preview} onClick={()=>{select(current.event_id);setPreview(preview?"":current.event_id)}}><ScanFace/>{preview?"סגירת תצוגה":"הצגת מעקב פנים"}</button></div>
-          {preview===current.event_id && <div className="fi-previews">{[["live","תמונת הקלט"],["associated","הפנים ששויכו למעקב"],["anchor","תמונת העוגן"]].map(([kind,title])=><Preview key={preview+kind+active} id={preview} title={title} kind={kind} active={active}/>)}</div>}
+          <div className="fi-line"><span>{active?"מעקב פעיל":"מעקב שהסתיים"} · {current.samples} דגימות</span></div>
+          {preview===camera && <div className="fi-previews">{[["live","תמונת הקלט"],["associated","הפנים ששויכו למעקב"],["anchor","תמונת העוגן"]].map(([kind,title])=><Preview key={current.event_id+kind+active} id={current.event_id} title={title} kind={kind} active={active}/>)}</div>}
           <details><summary>פרטי המנוע</summary><p dir="ltr">{current.active_backend} · {current.native_device} · {current.source}</p></details>
         </>}
       </div>

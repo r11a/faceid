@@ -59,6 +59,9 @@ it("observes without enabling a preview or starting a walk on mount", async()=>{
   expect(words(renderer.root)).toContain("דגימה התקבלה");
   expect(renderer.root.findAllByType("img")).toHaveLength(0);
   expect(fixtures.setup).not.toHaveBeenCalled();
+  await click("הצגת מעקב פנים");
+  expect(renderer.root.findAllByType("img").map(x=>x.props.src)).toContain("api/acquisition-diagnostics/operational-preview/abc/associated?v=0");
+  expect(fixtures.setup).not.toHaveBeenCalled();
   await click("התחלת בדיקה");
   expect(fixtures.setup).toHaveBeenCalledWith("walk-test",{camera:"Door",seconds:120});
 });

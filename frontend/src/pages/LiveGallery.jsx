@@ -52,7 +52,7 @@ function PassageHistory({ initial, navigate, session, onView, onBack, waiting })
   const [chosen, setChosen] = useState(null);
   const [until] = useState(() => Math.max(Date.now()/1000, eventTime(initial)));
   const history = useResource("activity?" + query({wall: true, status: "recognized", person: initial.person, date_to: until, limit: size, offset: page * size}));
-  const directory = useResource("users", {enabled:hasPermission(session,"users")});
+  const directory = useResource("users?compact=true", {enabled:hasPermission(session,"users")});
   const matches = (directory.data?.users || []).filter(p => p.name === initial.person);
   const profile = matches.length === 1 ? matches[0] : null;
   const events = (history.data?.events || []).filter(e => e.person === initial.person);

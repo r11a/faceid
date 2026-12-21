@@ -56,8 +56,9 @@ export function CalibrationPage({ session, navigate } = {}) {
       {session?.data?.role==="admin" && <button className="button secondary" onClick={()=>navigate("monitor")}>בדיקת הליכה</button>}</div>
     </section>
     <Panel className="recommendation-card"><span className="recommendation-icon"><Sparkles /></span><div><span className="eyebrow">המלצת המערכת</span>
-      <h2>{recommended ? `סף זיהוי ${setting(recommended.threshold)} · פער ${setting(recommended.margin)}` : "להשאיר את ההגדרות הנוכחיות"}</h2>
-      <details open={!!recommended}><summary>השוואת דיוק והגדרות</summary><table><thead><tr><th /><th>עכשיו</th>{recommended && <th>מוצע</th>}</tr></thead><tbody>{rows.map(([label, value]) => <tr key={label}><th>{label}</th><td>{value(current)}</td>{recommended && <td>{value(recommended)}</td>}</tr>)}</tbody></table></details>
+      <h2>{!recommended ? "להשאיר את ההגדרות הנוכחיות" : safe ? `המלצה · סף זיהוי ${setting(recommended.threshold)} · פער ${setting(recommended.margin)}` : "השוואה ראשונית בלבד"}</h2>
+      <p>פעיל כעת · סף זיהוי {setting(current.threshold)} · פער {setting(current.margin)}</p>
+      <details open={!!recommended && safe}><summary>השוואת דיוק והגדרות</summary><table><thead><tr><th /><th>עכשיו</th>{recommended && <th>{safe?"מוצע":"לבדיקה"}</th>}</tr></thead><tbody>{rows.map(([label, value]) => <tr key={label}><th>{label}</th><td>{value(current)}</td>{recommended && <td>{value(recommended)}</td>}</tr>)}</tbody></table></details>
       <p>{!recommended ? "לא נמצאה הגדרה בטוחה שמשפרת את התוצאות. המלצה לא תוצע אם היא מוסיפה טעות בשם או זר שקיבל שם."
         : safe ? "ההשוואה מבוססת על האירועים שאומתו. היא אינה בודקת חיות או הרשאות כניסה." : "השוואה ראשונית. אי אפשר להחיל אותה לפני שיש מספיק אירועים."}</p></div>
       {canAdmin && recommended && (confirming ? <div role="group" aria-label="אישור שינוי כיול"><p>להחיל סף {setting(recommended.threshold)} ופער {setting(recommended.margin)}?</p><button className="button primary" disabled={saving||!safe} onClick={apply}>אישור שינוי</button><button className="button secondary" disabled={saving} onClick={()=>setConfirming(false)}>ביטול</button></div> : <button className="button primary" disabled={!safe} onClick={()=>setConfirming(true)}><Check />החלת ההמלצה</button>)}</Panel>

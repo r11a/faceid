@@ -18,6 +18,14 @@ from app.access_control import AccessControl
 from app.image_delivery import ImageDelivery
 
 class ImageDeliveryTests(unittest.TestCase):
+    def test_passage_profile_lookup_skips_all_person_statistics_and_coaching(self):
+        self.gallery.persons = Mock(return_value={'alex': {'name':'Alex','count':2,'files':['private.jpg']}})
+        with patch('app.webui.gallery_coach_report') as coach, patch.object(self.audit, 'person_statistics') as stats:
+            response = self.client.get('/api/users?compact=true')
+            self.assertEqual(response.json(), {'users':[{'name':'Alex','slug':'alex','count':2}]})
+            coach.assert_not_called()
+            stats.assert_not_called()
+
     def test_wall_uses_bounded_activity_without_proposing_identities(self):
         self.audit.start_event('visible', 'door', 2)
         self.audit.finalize('visible', 'ambiguous', person='Alex', score=.55)

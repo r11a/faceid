@@ -131,6 +131,8 @@ describe("actual health contract", () => {
     const page=report=>renderToStaticMarkup((resources({calibration:report}),<CalibrationPage />));
     const current={threshold:.5,margin:.08,...numbers},recommended={threshold:.6,margin:.1,...numbers,false_identifications:0,false_identification_rate:0};
     const early=page({ready:true,security_ready:false,current,recommended});
+    expect(early).toContain('פעיל כעת · סף זיהוי 0.50 · פער 0.08');
+    expect(early).toContain('השוואה ראשונית בלבד');
     for(const words of ['20 / 100','10 / 30','נותרו 80 אירועים','1 · 10%','0 · 0%','0.50','0.60'])expect(early).toContain(words);
     expect(early).toMatch(/disabled=""[^>]*>.*החלת ההמלצה/);
     expect(page({ready:true,security_ready:true,current,recommended})).not.toContain('disabled=""');

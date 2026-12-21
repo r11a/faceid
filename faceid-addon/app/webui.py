@@ -190,7 +190,11 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         return {"ok": True, "slug": slug, "name": body.name.strip()}
 
     @app.get("/api/users")
-    def users_overview():
+    def users_overview(compact: bool = False):
+        if compact:
+            # Linking a passage to a profile needs no gallery analysis or history totals.
+            return {"users": [{"slug": slug, "name": p["name"], "count": p.get("count", 0)}
+                              for slug, p in gallery.persons().items()]}
         coach = {
             item["slug"]: item for item in gallery_coach_report(gallery)["people"]
         }

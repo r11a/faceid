@@ -126,6 +126,12 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             reader.request_preview.assert_not_called()
             await endpoint(request(b'', 'GET'), '39')
             reader.request_preview.assert_called_once_with('39')
+            reader.report.return_value['active'] = [
+                {'camera':'Lobby', 'event_id':'40', 'reader':{'private':'omitted'}},
+                {'camera':'Enterance', 'event_id':'41'}]
+            response = await endpoint(request(b'', 'GET'), preview_camera='Enterance')
+            reader.request_preview.assert_called_with('41')
+            self.assertNotIn('reader', json.loads(response.body)['active'][0])
 
     async def test_timestamp_route_requires_engine_and_uses_configured_restream(self):
         body = json.dumps({'camera':'Enterance','source':'timestamp_comparison'}).encode()
