@@ -5,7 +5,8 @@ import { LiveGallery, lastRoute, matchLabel } from "./pages/LiveGallery.jsx";
 import { MonitorPage } from "./pages/Monitor.jsx";
 
 const fixtures = vi.hoisted(()=>({ rows:[], test:{}, setup:vi.fn(), reload:vi.fn() }));
-vi.mock("./api.js",()=>({assetUrl:s=>s, query:args=>new URLSearchParams(args).toString()}));
+vi.mock("./api.js",()=>({assetUrl:s=>s, query:vi.fn(args=>new URLSearchParams(args).toString())}));
+import { query } from "./api.js";
 vi.mock("./pages/Daily.jsx",()=>({EventModal:"event-modal"}));
 vi.mock("./pages/Setup.jsx",()=>({setupApi:fixtures.setup}));
 vi.mock("./hooks.js",()=>({
@@ -48,9 +49,20 @@ it("holds the visual order during pause and catches up on resume",async()=>{
   await click("חזרה לחי");
   expect(button("Sue")).toBeDefined();
 });
-it("limits the recent sequence to five minutes and merges adjacent cameras",()=>{
+it("requests separate returns only for the person view and opens each shot independently",async()=>{
+  fixtures.rows.push({...fixtures.rows[0],event_id:"again",start_ts:35,occurrence:"presence_update"});
+  await mount(<LiveGallery/>);
+  expect(query).not.toHaveBeenCalledWith(expect.objectContaining({include_presence_updates:true}));
+  await click("Anna");
+  expect(query).toHaveBeenCalledWith(expect.objectContaining({person:"Anna",wall:true,status:"recognized",include_presence_updates:true}));
+  const rows=renderer.root.findByProps({className:"fi-history"}).findAllByType("button");
+  expect(rows).toHaveLength(2);
+  await act(()=>rows[1].props.onClick());
+  expect(renderer.root.findByProps({className:"fi-full"}).findByType("img").props.src).toBe("again");
+});
+it("limits the recent sequence to five minutes and preserves returns at the same camera",()=>{
   const route=lastRoute([["A",800],["A",750],["B",590],["C",400]].map(([camera,start_ts])=>({camera,start_ts})));
-  expect(route.map(r=>r.camera)).toEqual(["B","A"]);
+  expect(route.map(r=>r.camera)).toEqual(["B","A","A"]);
   expect(matchLabel({score:.87})).toEqual("לא מזוהה");
   expect(matchLabel({person:"Alex",score:null,verified:1})).toEqual("אימות ידני");
 });

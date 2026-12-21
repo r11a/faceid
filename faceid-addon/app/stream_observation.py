@@ -578,7 +578,7 @@ class StreamObservations:
         # The two first_*_offset diagnostics survive a reset. They never enter
         # a vote, a timing decision, a tracking association or a liveness check.
         for field in ('quality_frame_offset', 'quality_burst_at', 'distant_streak', 'last_face_px',
-                      'local_sample_at', 'last_grade', 'pose_ready'):
+                      'local_sample_at', 'last_grade', 'pose_ready', 'night_probe_at', 'night_probe_px'):
             st.pop(field, None)
         if session['reason']!=reason:self.note(session,'evidence_reset',reason)
 
@@ -973,13 +973,14 @@ class StreamObservations:
         if native_test is not None:native_test.note_live_faces(camera,found,record)
         # Reject irrelevant faces before the expensive recognition embedding.
         trace_local = detected is not None and getattr(self.processor, 'timing_diagnostics', False) is True
-        diagnostics={} if trace_local or capture_active(self.processor,camera) else None
+        local_scene = (detected is not None and len(sessions) == 1 and sessions[0]['direct_local']
+                       and (record.get('whole_picture', True) or not sessions[0]['st'].get('local_only')))
+        diagnostics={} if local_scene or trace_local or capture_active(self.processor,camera) else None
         usable=usable_faces(image,found,sessions[0]['profile'],
             min_face_px=self.processor.min_face_px,min_quality=self.processor.min_face_quality,diagnostics=diagnostics,
             # An isolated *crop* cannot establish that the entire scene has
             # one face. Keep the existing full-image night gates on that path.
-            local_lighting=(detected is not None and len(sessions) == 1 and sessions[0]['direct_local']
-                            and (record.get('whole_picture', True) or not sessions[0]['st'].get('local_only'))))
+            local_lighting=local_scene)
         if trace_local and found:
             _LOGGER.info('Local input camera=%s sequence=%s minimum_px=%s largest_px=%s lit_night=%s buffered=%s night_gate=%s',
                          camera, record['sequence'], diagnostics.get('minimum_face_px'),
@@ -1011,8 +1012,22 @@ class StreamObservations:
                     st['retry_at'] = record['arrived']
                     if trace_local:
                         _LOGGER.info('Local retry camera=%s sequence=%s reason=unusable_followup',camera,record['sequence'])
+                # Only the existing isolated night-size gate can request another
+                # full scan. Drop all decisions even when the face is growing.
+                recent_px = st.get('night_probe_px', ())
                 self.reset(s,'no_usable_face' if not usable else 'overcrowded_frame')
+                if (local_scene and st.get('local_only') and len(found) == 1 and not usable
+                        and diagnostics.get('night_gate') == 'size'):
+                    # Box sizes jitter by a pixel while walking. Compare with
+                    # the last three scans, without retaining a frame or vote.
+                    px = diagnostics['largest_face_px']
+                    st['night_probe_px'] = (*recent_px[-2:], px)
+                    if recent_px and px > min(recent_px) and not diagnostics.get('detection_rejected_count'):
+                        st['night_probe_at'] = record['arrived']
             return
+        for s in fresh:
+            s['st'].pop('night_probe_px', None)
+            s['st'].pop('night_probe_at', None)
         covered={id(found[i]) for i in overlapping_indices(found)}
         if len(sessions) == 1 and sessions[0]['anchor'] is None:
             s = sessions[0]

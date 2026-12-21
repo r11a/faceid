@@ -4,6 +4,11 @@ from __future__ import annotations
 import threading
 import time
 
+# Native sighting lifetime and the reporting gap for short track splits.
+HOLD_SECONDS = 2.0     # valid frames without a face before the sighting ends
+STALE_SECONDS = 1.0    # no fresh frame for this long: stream unavailable
+LOCAL_VISIT_GAP = HOLD_SECONDS + STALE_SECONDS
+
 
 class RecognitionSessionTracker:
     """Classify a recognition as an arrival, camera move, or quiet update.

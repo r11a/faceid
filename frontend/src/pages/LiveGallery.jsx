@@ -22,7 +22,7 @@ export function lastRoute(rows) {
   const stops = [];
   for (const row of rows) {
     if (stops.length && eventTime(stops[0]) - eventTime(row) > 300) break;
-    if (stops.at(-1)?.camera !== row.camera) stops.push(row);
+    stops.push(row);
     if (stops.length === 5) break;
   }
   return stops.reverse();
@@ -51,7 +51,7 @@ function PassageHistory({ initial, navigate, session, onView, onBack, waiting })
   const [page, setPage] = useState(0);
   const [chosen, setChosen] = useState(null);
   const [until] = useState(() => Math.max(Date.now()/1000, eventTime(initial)));
-  const history = useResource("activity?" + query({wall: true, status: "recognized", person: initial.person, date_to: until, limit: size, offset: page * size}));
+  const history = useResource("activity?" + query({wall: true, status: "recognized", person: initial.person, include_presence_updates: true, date_to: until, limit: size, offset: page * size}));
   const directory = useResource("users?compact=true", {enabled:hasPermission(session,"users")});
   const matches = (directory.data?.users || []).filter(p => p.name === initial.person);
   const profile = matches.length === 1 ? matches[0] : null;
@@ -73,7 +73,7 @@ function PassageHistory({ initial, navigate, session, onView, onBack, waiting })
           {profile && <button className="button secondary" onClick={()=>navigate("people?"+query({profile:profile.slug}))}><UserRound />כרטיס אדם מלא</button>}
           {matches.length>1 && <p>יש כמה אנשים בשם הזה. היסטוריית השמות משותפת ואין שיוך ודאי לפרופיל יחיד.</p>}
         </div>
-        <div className="fi-pane"><div className="fi-line"><h2>היסטוריית מעברים</h2><span>עמוד {page+1}</span></div>
+        <div className="fi-pane"><div className="fi-line"><h2>היסטוריית מעברים</h2><span>{events.length} בעמוד {page+1}</span></div>
           <div className="fi-history">{events.map((e,i) => <React.Fragment key={e.event_id}>
             {(!i || dateOf(e).toDateString() !== dateOf(events[i-1]).toDateString()) && <div className="fi-day">{day.format(dateOf(e))}</div>}
             <button aria-pressed={e.event_id===selected?.event_id} onClick={()=>setChosen(e.event_id)}><span className="fi-thumb"><Shot row={e}/></span><bdi>{e.camera}</bdi><time dir="ltr">{time.format(dateOf(e))}</time><span>{matchLabel(e)}</span></button>

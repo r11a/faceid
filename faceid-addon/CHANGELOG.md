@@ -1,3 +1,9 @@
+## 7.9.1 - Separate passages and night approach sampling
+
+- SMART person history and the recent route show returns to the same camera even during a quiet notification window. Consecutive confirmations within three seconds in the same visit stay together. The gallery, audit trail and access request deduplication keep their existing behavior.
+- On local-only GPU cameras, a growing face below the night size requirement can briefly extend full-frame sampling. Rejected frames still clear all identity evidence. The extra checks stop after the bounded acquisition window.
+- Recognition thresholds, night quality and size rules, model precision, liveness requirements and door policies are unchanged. Historical passages are read directly from retained events without a database migration.
+
 ## 7.9.0 - SMART live gallery and recognition monitor
 
 - Start in a live recognition gallery with camera and identity filters, pause, compact view and bounded 480 px previews. The previous dashboard and all management tools remain available.

@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .realtime import RevisionFeed
+from .presence import LOCAL_VISIT_GAP
 
 log = logging.getLogger(__name__)
 
@@ -20,7 +21,7 @@ def _visit_member(alias: str) -> str:
             f"AND ({alias}.ground_truth IS NULL OR {alias}.ground_truth={alias}.person)")
 
 
-def _visit_visible(date_to: bool = False) -> str:
+def _visit_visible(date_to: bool = False, *, passages: bool = False) -> str:
     """6.12.2: lists show each visit once, as its latest recognition (within the dates).
 
     Rows without a visit keep the 6.12.1 rule (repeats hidden); a recognition corrected
@@ -30,6 +31,11 @@ def _visit_visible(date_to: bool = False) -> str:
              "(COALESCE(n.start_ts,n.updated_ts)=COALESCE(events.start_ts,events.updated_ts) "
              "AND n.event_id>events.event_id)")
     bound = " AND COALESCE(n.start_ts,n.updated_ts)<=?" if date_to else ""
+    if passages:
+        # A visit may suppress repeat notifications for minutes. Collapse
+        # only contiguous sightings here, before applying LIMIT/OFFSET.
+        bound += (" AND n.camera=events.camera AND n.person=events.person"
+                  f" AND COALESCE(n.start_ts,n.updated_ts)<=COALESCE(events.start_ts,events.updated_ts)+{LOCAL_VISIT_GAP}")
     return (f"(CASE WHEN {_visit_member('events')} THEN NOT EXISTS (SELECT 1 FROM events n "
             f"WHERE n.visit_event_id=events.visit_event_id AND {_visit_member('n')} "
             f"AND ({newer}){bound}) "
@@ -633,7 +639,7 @@ class AuditStore:
         date_to: float | None = None, query: str | None = None,
         include_presence_updates: bool = False,
         confirmed_identity: bool = False, identity_names: list[str] | None = None,
-        wall: bool = False,
+        wall: bool = False, passages: bool = False,
     ):
         # Dashboard filters describe confirmed people, not recognition candidates.
         identity = "CASE WHEN ground_truth IS NOT NULL THEN NULLIF(ground_truth, '__unknown__') WHEN status='recognized' THEN person END"
@@ -642,7 +648,7 @@ class AuditStore:
             confirmed_identity = True
             clauses.append("(status IN ('recognized','unknown','ambiguous') OR ground_truth IS NOT NULL)")
         if not include_presence_updates:
-            clauses.append(_visit_visible(date_to is not None))
+            clauses.append(_visit_visible(date_to is not None, passages=passages))
             if date_to is not None:
                 params.append(float(date_to))
         if confirmed_identity and status == "recognized":
