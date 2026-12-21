@@ -190,7 +190,11 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         return {"ok": True, "slug": slug, "name": body.name.strip()}
 
     @app.get("/api/users")
-    def users_overview():
+    def users_overview(compact: bool = False):
+        if compact:
+            # Linking a passage to a profile needs no gallery analysis or history totals.
+            return {"users": [{"slug": slug, "name": p["name"], "count": p.get("count", 0)}
+                              for slug, p in gallery.persons().items()]}
         coach = {
             item["slug"]: item for item in gallery_coach_report(gallery)["people"]
         }
@@ -875,9 +879,23 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         person: str | None = None, camera: str | None = None,
         date_from: float | None = None, date_to: float | None = None,
         q: str | None = None, include_presence_updates: bool = False,
+        wall: bool = False,
     ):
         if processor.audit is None:
             return {"events": [], "scenarios": []}
+        if wall:
+            if status not in (None, "recognized", "unknown"):
+                raise HTTPException(400, "Invalid wall filter")
+            result = processor.audit.search_events(
+                wall=True, limit=limit, offset=offset, person=person, camera=camera,
+                status=status, date_from=date_from, date_to=date_to,
+            )
+            if not person:
+                profiles = getattr(processor, "camera_profiles", None)
+                result["cameras"] = sorted(set(profiles.all() if profiles else ()) |
+                                           set(getattr(processor, "cameras", ()) or ()) |
+                                           {row["camera"] for row in result["events"]})
+            return result
         result = processor.audit.search_events(
             limit=limit, offset=offset, status=status, person=person,
             camera=camera, date_from=date_from, date_to=date_to, query=q,
@@ -887,7 +905,8 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         return result
 
     @app.get("/api/activity/{event_id}/image")
-    async def activity_image(event_id: str, thumbnail: bool = False, original: bool = False):
+    async def activity_image(event_id: str, thumbnail: bool = False, original: bool = False,
+                             tile: bool = False):
         """Proxy and cache a review image without exposing Frigate credentials. The clearer later
         picture is shown when there is one; `original` is always the picture of the recognition."""
         if processor.audit is None:
@@ -908,7 +927,7 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         headers = {"Cache-Control": "private, no-cache" if event_id.startswith(("faceid-", "native-")) else "private, max-age=86400"}
         if thumbnail:
             try:
-                content = await run_in_threadpool(image_delivery.thumbnail, cached)
+                content = await run_in_threadpool(image_delivery.thumbnail, cached, tile=tile)
             except (OSError, ValueError):
                 raise HTTPException(404, "The event image is no longer available") from None
             return Response(content, media_type="image/jpeg", headers=headers)

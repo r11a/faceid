@@ -59,12 +59,12 @@ export function useResource(path, { poll = 0, enabled = true, realtime = false }
     const hidden = () => typeof document !== "undefined" && document.hidden === true;
     const timer = poll ? window.setInterval(() => { if (!hidden()) load(); }, poll) : null;
     const shown = () => { if (!hidden()) load(); };
-    if (poll && typeof document !== "undefined") document.addEventListener?.("visibilitychange", shown);
-    const unsubscribe = realtime ? subscribeRealtime(load) : null;
+    if ((poll || realtime) && typeof document !== "undefined") document.addEventListener?.("visibilitychange", shown);
+    const unsubscribe = realtime ? subscribeRealtime(() => { if (!hidden()) load(); }) : null;
     return () => {
       loader.dispose(); request.current = null;
       window.clearInterval(timer); unsubscribe?.();
-      if (poll && typeof document !== "undefined") document.removeEventListener?.("visibilitychange", shown);
+      if ((poll || realtime) && typeof document !== "undefined") document.removeEventListener?.("visibilitychange", shown);
     };
   }, [path, enabled, load, poll, realtime]);
   return { ...resourceState(state, path, enabled), reload: load,
@@ -72,11 +72,12 @@ export function useResource(path, { poll = 0, enabled = true, realtime = false }
 }
 
 
-export function eventImageUrl(event, { thumbnail = false, original = false } = {}) {
+export function eventImageUrl(event, { thumbnail = false, original = false, tile = false } = {}) {
   const src = event.image || (event.event_id ? `api/activity/${encodeURIComponent(event.event_id)}/image` : "");
   if (!src || /^(data|blob):/i.test(src)) return src;
   const params = [];
   if (thumbnail && /^\/?api\/activity\/[^/?#]+\/image(?:[?#]|$)/.test(src)) params.push("thumbnail=true");
+  if (tile && thumbnail) params.push("tile=true");
   if (original) params.push("original=true");
   if (/^(faceid|native)-/.test(event.event_id || "") && Number.isFinite(event.updated_ts)) params.push(`faceid_version=${event.updated_ts}`);
   if (!params.length) return src;

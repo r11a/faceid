@@ -11,6 +11,37 @@ from app.audit import AuditStore
 
 
 class AuditStoreTests(unittest.TestCase):
+    def test_wall_only_shows_confirmed_names_and_matching_scores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AuditStore(Path(tmp) / 'audit.db')
+            for i, status in enumerate(('recognized', 'ambiguous', 'unknown', 'recognized')):
+                store.start_event(str(i), 'Lobby', i + 1)
+                store.finalize(str(i), status, person='Alex', score=.78)
+            store.start_event('pending', 'Lobby', 6)
+            store.set_ground_truth('3', 'Dana')
+            page = store.search_events(wall=True, limit=2)
+            self.assertTrue(page['more'])
+            self.assertEqual([(e['person'], e['score']) for e in page['events']],
+                             [('Dana', None), (None, None)])
+            alex = store.search_events(wall=True, person='Alex')['events']
+            self.assertEqual([(e['event_id'], e['score']) for e in alex], [('0', .78)])
+            store.set_ground_truth('0', '__unknown__')
+            unknown = store.search_events(wall=True, status='unknown')['events']
+            self.assertEqual([e['event_id'] for e in unknown], ['2', '1', '0'])
+            self.assertTrue(all(e['person'] is None and e['score'] is None for e in unknown))
+
+    def test_wall_groups_visits_preserves_cutoff_and_stable_page_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AuditStore(Path(tmp) / 'audit.db')
+            for eid, camera, ts, visit in [('a','Door',1,'a'), ('b','Door',2,'a'), ('c','Lobby',2,'c')]:
+                store.start_event(eid, camera, ts)
+                store.finalize(eid, 'recognized', person='Alex', visit_event_id=visit)
+            def ids(**filters):
+                return [e['event_id'] for e in store.search_events(wall=True, **filters)['events']]
+            self.assertEqual(ids(), ['c', 'b'])
+            self.assertEqual(ids(limit=1, offset=1), ['b'])
+            self.assertEqual(ids(camera='Door', person='Alex', date_to=1.5), ['a'])
+
     def test_native_evidence_replacement_updates_browser_revision(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmp:

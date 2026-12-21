@@ -1,9 +1,9 @@
 import React, { Component, useEffect, useMemo, useRef, useState } from "react";
 import { version as VERSION } from "../package.json";
 import {
-  Activity, AlertTriangle, BookOpenCheck, Bot, Camera, ChevronDown, ChevronLeft,
+  Activity, AlertTriangle, BookOpenCheck, Bot, Camera, ChevronLeft,
   ClipboardCheck, DoorOpen, Gauge, Home, Images, MessageCircle, Moon, Search, Settings,
-  ShieldCheck, Sparkles, Sun, UserPlus, Users, WandSparkles, Wrench, X,
+  ShieldCheck, Sparkles, Sun, UserPlus, Users, WandSparkles, Wrench, X, ScanFace, ScanLine,
 } from "lucide-react";
 import { useResource } from "./hooks.js";
 import { hasPermission } from "./permissions.js";
@@ -11,6 +11,8 @@ import { AlertCenter } from "./AlertCenter.jsx";
 import { ToastProvider } from "./ui.jsx";
 import { EventsPage, PeoplePage, ReviewPage } from "./pages/Daily.jsx";
 import { DashboardPage } from "./pages/Home.jsx";
+import { LiveGallery } from "./pages/LiveGallery.jsx";
+import { MonitorPage } from "./pages/Monitor.jsx";
 import { FacesPage } from "./pages/Faces.jsx";
 import { Access1Page } from "./pages/Access1.jsx";
 import { CamerasPage, GuestsPage, LivenessPage } from "./pages/Security.jsx";
@@ -21,6 +23,8 @@ import { SetupPage } from "./pages/Setup.jsx";
 import { ResourcesPage } from "./pages/Resources.jsx";
 
 const pages = {
+  gallery: { title: "זיהויים", subtitle: "גלריה חיה ומעברים לפי אדם", icon: ScanFace, component: LiveGallery },
+  monitor: { title: "בדיקות זיהוי", subtitle: "מעקב פנים ובדיקת הליכה", icon: ScanLine, component: MonitorPage },
   home: { title: "מבט כללי", subtitle: "אירועים ומיקומים אחרונים", icon: Home, component: DashboardPage },
   review: { title: "דורש טיפול", subtitle: "אישור מהיר של אירועים לא ודאיים", icon: ClipboardCheck, component: ReviewPage },
   events: { title: "אירועים ותחקור", subtitle: "חיפוש, קליפים ומסלולים", icon: Activity, component: EventsPage },
@@ -43,22 +47,26 @@ const pages = {
 };
 
 const destinations = [
+  { id: "gallery", title: "זיהויים", icon: ScanFace, pages: ["gallery"] },
   { id: "home", title: "בית", icon: Home, pages: ["home"] },
   { id: "events", title: "פעילות", icon: Activity, pages: ["events", "review", "faces"] },
   { id: "people", title: "אנשים", icon: Users, pages: ["people"] },
   { id: "live", title: "מצלמות", icon: Camera, pages: ["live"] },
+  { id: "monitor", title: "בדיקות", icon: ScanLine, pages: ["monitor"] },
+  { id: "calibration", title: "כיול", icon: Sparkles, pages: ["calibration"] },
 ];
 const activityViews = [["events", "אירועים"], ["review", "לבדיקה"], ["faces", "חיפוש פנים"]];
 const settingsGroups = [
   ["מערכת וחיבורים", ["settings", "setup", "automations", "bots"]],
   ["כניסה והרשאות", ["access1", "guests", "liveness"]],
-  ["אבחון ושירות", ["health", "resources"]],
+  ["אבחון ושירות", ["monitor", "calibration", "health", "resources"]],
 ];
 
-const pageTabs = { home: 'dashboard', events: 'activity', review: 'unknowns', people: 'users', faces: 'users',
+const pageTabs = { gallery: 'activity', home: 'dashboard', events: 'activity', review: 'unknowns', people: 'users', faces: 'users',
   live: 'intercom', liveness: 'liveness', guests: 'guests', automations: 'automations', health: 'health-center', calibration: 'calibration' };
 function permittedPage(id, session) {
   if (!session) return false;
+  if (id === 'monitor') return session.data?.role === 'admin' && !session.error && !session.loading;
   // Standalone: no messaging bots (offline) and no Home Assistant roles (inside the bots page).
   if (id === 'bots' && session.data?.edition === 'standalone') return false;
   if (id === 'management') return ['guests', 'liveness', 'automations', 'health', 'calibration'].some(key => hasPermission(session, pageTabs[key]));
@@ -78,7 +86,7 @@ function ManagementMenu({ navigate, session }) {
   const [filter, setFilter] = useState("");
   const matches = id => permittedPage(id, session) && `${pages[id].title} ${pages[id].subtitle}`.includes(filter.trim());
   const groups = settingsGroups.map(([group, ids]) => [group, ids.filter(matches)]).filter(([, ids]) => ids.length);
-  const advanced = ["calibration", "learning", "advanced"].filter(matches);
+  const advanced = ["learning", "advanced"].filter(matches);
   return <section className="workspace-directory">
     <header className="settings-heading"><h1>הגדרות מערכת</h1><label><Search /><input type="search" aria-label="חיפוש בהגדרות" placeholder="חיפוש בהגדרות" value={filter} onChange={event => setFilter(event.target.value)} /></label></header>
     <div className="settings-groups">{groups.map(([group, ids]) => <section key={group}>
@@ -104,7 +112,7 @@ function WalkTestNotice({ session, navigate }) {
 }
 
 function readRoute() {
-  return location.hash.replace(/^#?\/?/, "") || "home";
+  return location.hash.replace(/^#?\/?/, "") || "gallery";
 }
 function resolvePage(route) {
   const key = route.split(/[/?]/)[0];
@@ -130,21 +138,15 @@ function OperatorClock() {
 
 function Shell() {
   const [route, setRoute] = useState(readRoute);
-  const page = resolvePage(route);
+  const requested = resolvePage(route);
   const [theme, setTheme] = useState(savedTheme);
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState("");
   const searchInput = useRef(null);
-  const workspaceMenu = useRef(null);
-  useEffect(() => {
-    const closeMenu = event => {
-      if (workspaceMenu.current?.open && !workspaceMenu.current.contains(event.target)) workspaceMenu.current.open = false;
-    };
-    window.addEventListener("pointerdown", closeMenu);
-    return () => window.removeEventListener("pointerdown", closeMenu);
-  }, []);
   const health = useResource("health", { poll: 15000 });
   const session = useResource("session", { poll: 15000 });
+  const page = !location.hash && !permittedPage(requested, session)
+    ? destinations.find(d => permittedPage(d.id, session))?.id || requested : requested;
   useEffect(() => {
     const onHash = () => setRoute(readRoute());
     const onKey = event => {
@@ -167,20 +169,18 @@ function Shell() {
     searchInput.current?.focus();
     return () => previous?.focus?.();
   }, [searchOpen]);
-  // A blank installation opens the setup wizard once; an upgrade keeps its dashboard.
+  // A blank installation opens the setup wizard once; the original dashboard remains available on its own route.
   const setupOpened = useRef(false);
   useEffect(() => {
     if (setupOpened.current || health.data?.setup?.state !== "fresh" || !permittedPage('setup', session)) return;
     setupOpened.current = true;
-    if (page === "home") navigate("setup");
+    if (page === "home" || page === "gallery") navigate("setup");
   }, [health.data, page, session.data]);
   function navigate(target) {
-    if (workspaceMenu.current) workspaceMenu.current.open = false;
     location.hash = `/${target}`;
     setRoute(target); setSearchOpen(false); setSearch("");
   }
   const destination = destinations.find(item => item.pages.includes(page));
-  const WorkspaceIcon = destination?.icon || Settings;
   const CurrentPage = pages[page].component;
   const reviewCount = health.error ? null : health.data?.queue;
   const searchResults = useMemo(() => {
@@ -194,7 +194,7 @@ function Shell() {
     <a className="skip-content" href="#workspace-content" onClick={event => { event.preventDefault(); document.getElementById("workspace-content")?.focus(); }}>דלג לתוכן</a>
     <header className="workspace-header">
       <button className="workspace-brand" onClick={() => navigate("home")} aria-label="FaceID — חזרה למבט כללי">
-        <svg className="workspace-brand-symbol" viewBox="0 0 78 48" aria-hidden="true"><path d="M36 23C24 3 5 5 5 24s19 22 31 1l7-12C54-4 73 5 73 24s-19 22-30 5L36 18" fill="none" stroke="currentColor" strokeWidth="7" strokeLinecap="round" /></svg><span className="workspace-brand-name">HOME<span>ii</span><small>FaceID</small></span>
+        <span className="smart-logo" aria-hidden="true" /><span className="smart-product">FaceID</span>
       </button>
       <OperatorClock />
       <div className="workspace-tools">
@@ -202,19 +202,16 @@ function Shell() {
         <button className="icon-button" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} aria-label={theme === "dark" ? "מעבר למצב בהיר" : "מעבר למצב כהה"}>{theme === "dark" ? <Sun /> : <Moon />}</button>
       </div>
       <div className="operator-context">
-        <details className="destination-picker" ref={workspaceMenu} onKeyDown={event => {
-          if (event.key === "Escape" && workspaceMenu.current.open) { event.stopPropagation(); workspaceMenu.current.open = false; workspaceMenu.current.querySelector("summary").focus(); }
-        }}>
-          <summary aria-label="בחירת מרחב עבודה"><span className="operator-disc"><WorkspaceIcon /></span><strong>{destination?.title || "הגדרות"}</strong><ChevronDown /></summary>
+        {hasPermission(session, 'users') && <AlertCenter session={session} />}
+      </div>
+    </header>
+    <aside className="smart-rail">
       <nav className="workspace-primary-nav" aria-label="אזורים ראשיים">
         {destinations.filter(item => permittedPage(item.id, session)).map(item => { const Icon = item.icon; return <button key={item.id} className={destination?.id === item.id ? "active" : ""} aria-current={destination?.id === item.id ? "page" : undefined} onClick={() => navigate(item.id)}><Icon /><span>{item.title}</span></button>; })}
       </nav>
-        </details>
-        {hasPermission(session, 'users') && <AlertCenter session={session} />}
-        {permittedPage('management', session) && <button className="icon-button workspace-settings" onClick={() => navigate("management")} title="הגדרות מערכת" aria-label="הגדרות מערכת" aria-current={!destination ? "page" : undefined}><Settings /></button>}
-      </div>
-    </header>
-    {page !== "setup" && <WalkTestNotice session={session} navigate={navigate} />}
+      {permittedPage('management', session) && <button className="smart-settings" onClick={() => navigate("management")} aria-label="הגדרות מערכת" aria-current={!destination ? "page" : undefined}><Settings /><span>ניהול</span></button>}
+    </aside>
+    {page !== "setup" && page !== "monitor" && <WalkTestNotice session={session} navigate={navigate} />}
     <main className="workspace-content" id="workspace-content" tabIndex={-1}>
       {destination?.id === "events" && <nav className="workspace-subnav" aria-label="תצוגות פעילות">
         {activityViews.filter(([id]) => permittedPage(id, session)).map(([id, label]) => <button key={id} className={page === id ? "active" : ""} aria-current={page === id ? "page" : undefined} onClick={() => navigate(id)}>

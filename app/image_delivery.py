@@ -68,10 +68,11 @@ class ImageDelivery:
         stat = path.stat()
         return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
 
-    def thumbnail(self, path):
+    def thumbnail(self, path, *, tile=False):
+        edge = 480 if tile else 160
         with self._thumbnail_locks[hash(path) % len(self._thumbnail_locks)]:
             revision = self._revision(path)
-            key = path, revision
+            key = path, revision, edge
             with self._cache_lock:
                 content = self._thumbnails.get(key)
                 if content is not None:
@@ -83,8 +84,8 @@ class ImageDelivery:
                 raise ValueError('Evidence image is unreadable')
             height, width = image.shape[:2]
             content = original
-            if max(height, width) > 160:
-                scale = 160 / max(height, width)
+            if max(height, width) > edge:
+                scale = edge / max(height, width)
                 image = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))),
                                    interpolation=cv2.INTER_AREA)
                 ok, encoded = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 85])

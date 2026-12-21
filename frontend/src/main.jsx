@@ -10,6 +10,7 @@ import "./home-workspace.css";
 import "./daily-workspace.css";
 import "./workspace.css";
 import "./resources.css";
+import "./smart.css";
 
 createRoot(document.getElementById("root")).render(
   <React.StrictMode><App /></React.StrictMode>,

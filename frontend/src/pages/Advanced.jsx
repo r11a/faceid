@@ -15,16 +15,20 @@ const calibrationErrors = {
   recommendation_changed: "הנתונים או ההגדרות השתנו. בדקו את ההמלצה המעודכנת.",
 };
 
-export function CalibrationPage({ session } = {}) {
+export function CalibrationPage({ session, navigate } = {}) {
   const canAdmin = hasPermission(session, '*');
   const report = useResource("calibration");
   const toast = useToast();
   const data = report.data || {};
   const { current = {}, recommended } = data;
+  const [confirming, setConfirming] = useState(false);
+  const [saving, setSaving] = useState(false);
   const apply = async () => {
+    if (!canAdmin || !data.security_ready || !recommended || saving) return;
+    setSaving(true);
     try { await api("calibration/apply", { method: "POST", headers: { "X-Access1-Pairing": "1" }, body: JSON.stringify({ threshold: recommended.threshold, margin: recommended.margin }) }); toast("הכיול המומלץ הוחל"); }
     catch (error) { toast(calibrationErrors[error.message] || error.message, "error"); }
-    report.reload();
+    setConfirming(false); setSaving(false); report.reload();
   };
   if (report.loading) return <Loading />;
   if (report.error) return <ErrorState error={report.error} retry={report.reload} />;
@@ -40,14 +44,24 @@ export function CalibrationPage({ session } = {}) {
     ["זרים שקיבלו שם", item => `${amount(item.false_accepts)} · ${percent(item.far)}`],
   ];
   return <>
-    <PageHeader eyebrow="כיול זהות" title={safe ? "יש מספיק אירועים להמלצה" : "נדרשים עוד אימותים"} description="השוואה של סף הזיהוי והפער לפי אירועים שאימתת. היא בודקת זהות בלבד, ולא את בדיקת החיוּת או את רצף התמונות שדלת דורשת." />
-    <div className="calibration-status"><div className={`calibration-ring ${safe ? "ready" : ""}`} style={{ "--progress": `${Math.min(100, count)}%` }}><strong>{count}</strong><span>מתוך 100</span></div><div><h2>{known} אנשים מוכרים · {strangers} זרים</h2><p>להחלת המלצה נדרשים לפחות 100 אירועים נפרדים, מהם 30 של אנשים מוכרים ו־30 של זרים, ממצלמות ומתנאי תאורה שונים. גם אז המספרים אינם מוכיחים אבטחה. תמונות מאותו אירוע נספרות פעם אחת.</p>{unusable > 0 && <p>עוד {unusable} אירועים אומתו אך אינם נספרים: אין בהם מספיק תמונות שבהן הושוו פנים.</p>}{!data.ready && <p role="note">יש פחות מ־20 אירועים, או פחות מ־5 מכל סוג. ההשוואה ראשונית בלבד.</p>}</div></div>
+    <PageHeader eyebrow="איכות הזיהוי" title="כיול דיוק" description="מאמתים אירועים אמיתיים, בוחנים את ההשפעה ורק אז בוחרים אם לשנות הגדרות." />
+    <section className="fi-pane fi-calibration">
+      <div className="fi-line"><h2>{safe ? "יש מספיק אירועים להמלצה" : "נדרשים עוד אימותים"}</h2><span>ההגדרות נשארות בתוקף עד לאישור מנהל</span></div>
+      <div className="fi-goals">{[["אירועים נפרדים",count,100],["אירועים של מוכרים",known,30],["אירועים של זרים",strangers,30]].map(([name,value,target])=>
+        <div key={name}><label>{name}<bdi>{value} / {target}</bdi><progress value={Math.min(value,target)} max={target} /></label>
+        <small>{value>=target?"היעד הושג":`נותרו ${target-value} אירועים`}</small></div>)}</div>
+      <p>בחרו אירועים ממצלמות שונות, ביום ובלילה. פתחו תמונה ואשרו מי עבר או סמנו אדם לא מוכר. כל אירוע נספר פעם אחת.</p>
+      {unusable>0 && <p>ב־{unusable} אירועים נוספים אין מספיק תמונות להשוואה.</p>}
+      <div className="button-row">{hasPermission(session,"activity") && hasPermission(session,"users") && <button className="button primary" onClick={()=>navigate("events")}><ClipboardCheck/>אימות אירועים</button>}
+      {session?.data?.role==="admin" && <button className="button secondary" onClick={()=>navigate("monitor")}>בדיקת הליכה</button>}</div>
+    </section>
     <Panel className="recommendation-card"><span className="recommendation-icon"><Sparkles /></span><div><span className="eyebrow">המלצת המערכת</span>
-      <h2>{recommended ? `סף זיהוי ${setting(recommended.threshold)} · פער ${setting(recommended.margin)}` : "להשאיר את ההגדרות הנוכחיות"}</h2>
-      <table><thead><tr><th /><th>עכשיו</th>{recommended && <th>מוצע</th>}</tr></thead><tbody>{rows.map(([label, value]) => <tr key={label}><th>{label}</th><td>{value(current)}</td>{recommended && <td>{value(recommended)}</td>}</tr>)}</tbody></table>
+      <h2>{!recommended ? "להשאיר את ההגדרות הנוכחיות" : safe ? `המלצה · סף זיהוי ${setting(recommended.threshold)} · פער ${setting(recommended.margin)}` : "השוואה ראשונית בלבד"}</h2>
+      <p>פעיל כעת · סף זיהוי {setting(current.threshold)} · פער {setting(current.margin)}</p>
+      <details open={!!recommended && safe}><summary>השוואת דיוק והגדרות</summary><table><thead><tr><th /><th>עכשיו</th>{recommended && <th>{safe?"מוצע":"לבדיקה"}</th>}</tr></thead><tbody>{rows.map(([label, value]) => <tr key={label}><th>{label}</th><td>{value(current)}</td>{recommended && <td>{value(recommended)}</td>}</tr>)}</tbody></table></details>
       <p>{!recommended ? "לא נמצאה הגדרה בטוחה שמשפרת את התוצאות. המלצה לא תוצע אם היא מוסיפה טעות בשם או זר שקיבל שם."
-        : safe ? "חושב מהאירועים שאימתת. מומלץ להחיל ולבחון שבוע נוסף." : "השוואה ראשונית. אי אפשר להחיל אותה לפני שיש מספיק אירועים."}</p></div>
-      {canAdmin && recommended && <button className="button primary" disabled={!safe} onClick={apply}><Check />החלת ההמלצה</button>}</Panel>
+        : safe ? "ההשוואה מבוססת על האירועים שאומתו. היא אינה בודקת חיות או הרשאות כניסה." : "השוואה ראשונית. אי אפשר להחיל אותה לפני שיש מספיק אירועים."}</p></div>
+      {canAdmin && recommended && (confirming ? <div role="group" aria-label="אישור שינוי כיול"><p>להחיל סף {setting(recommended.threshold)} ופער {setting(recommended.margin)}?</p><button className="button primary" disabled={saving||!safe} onClick={apply}>אישור שינוי</button><button className="button secondary" disabled={saving} onClick={()=>setConfirming(false)}>ביטול</button></div> : <button className="button primary" disabled={!safe} onClick={()=>setConfirming(true)}><Check />החלת ההמלצה</button>)}</Panel>
   </>;
 }
 
