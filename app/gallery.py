@@ -119,6 +119,20 @@ def _changes_people(method):
     return guarded
 
 
+def rank_candidates(cache, embedding, top_k, limit=2):
+    """Top-k cosine scores shared by the locked gallery and offline replay."""
+    candidates = []
+    for slug, entry in cache.items():
+        if len(entry["files"]) == 0:
+            continue
+        sims = entry["emb"] @ embedding
+        k = min(top_k, len(sims))
+        score = float(np.sort(sims)[-k:].mean())
+        candidates.append((slug, entry["name"], score))
+    candidates.sort(key=lambda item: item[2], reverse=True)
+    return candidates[:max(1, int(limit))]
+
+
 class Gallery:
     def __init__(self, data_dir: Path, top_k: int = 3, max_per_person: int = 40):
         self.persons_dir = data_dir / "persons"
@@ -722,16 +736,7 @@ class Gallery:
     def match_candidates(self, embedding: np.ndarray, limit: int = 2):
         """Return the best people in score order so callers can enforce a margin."""
         with self._lock:
-            candidates = []
-            for slug, e in self._cache.items():
-                if len(e["files"]) == 0:
-                    continue
-                sims = e["emb"] @ embedding
-                k = min(self.top_k, len(sims))
-                score = float(np.sort(sims)[-k:].mean())
-                candidates.append((slug, e["name"], score))
-            candidates.sort(key=lambda item: item[2], reverse=True)
-            return candidates[:max(1, int(limit))]
+            return rank_candidates(self._cache, embedding, self.top_k, limit)
 
     # ---------- Ignore-Liste (Negativ-Anker) ----------
 

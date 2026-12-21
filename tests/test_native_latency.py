@@ -245,6 +245,139 @@ class NativeLatencyTests(unittest.TestCase):
         for missing in (None, float('nan')):
             self.assertIsNone(local_frame_grade(replace(self.good, pitch=missing)))
 
+    def test_focus_is_only_between_whole_checks_on_a_current_unambiguous_local_approach(self):
+        from unittest.mock import patch
+        w = self._gpu_watcher()
+        self.gallery.match_candidates.return_value = []
+        self.m._quality = lambda *args: replace(self.good, face_px=42)
+        self._deliver_local(w, 1, 12)
+        st = self.m.sessions[w.active]['st']
+        self.assertEqual(st['last_grade'], 'distant')
+        start = w.searched_at = w.last_frame_at
+        now = [start + .18]
+        self.m.native.clock = lambda: now[0]
+        frame = dict(self.reader.record, sequence=2, pts_ms=1400, arrived=now[0])
+        full = ((), True)
+        self.assertEqual(w._local_region(frame), ((w.people[0].bbox,), False))
+        for bad in (dict(generation=2), dict(sequence=1), dict(pts_ms=1000), dict(pts_ms=float('nan')),
+                    dict(pts_ms=None), dict(pts_ms='missing'), dict(pts_ms=True),
+                    dict(arrived=start), dict(image=frame['image'][:80])):
+            self.assertEqual(w._local_region(dict(frame, **bad)), full)
+        self.assertEqual(w._local_region({k:v for k,v in frame.items() if k != 'pts_ms'}), full)
+        for name, value in [('local_only', False), ('shadow', True), ('missing_frame', True),
+                            ('_single_frame', False), ('last_backend_generation', 2), ('last_pts', None),
+                            ('last_pts', 'missing'), ('last_pts', float('nan'))]:
+            with patch.object(w, name, value):
+                self.assertEqual(w._local_region(frame), full)
+        with patch.object(self.reader, 'gpu_decoding', False):
+            self.assertEqual(w._local_region(frame), full)
+        with patch.dict(st, candidate_starts={'alice': (start,42)}):
+            self.assertEqual(w._local_region(frame), full)
+        # Engines without the 320 model keep the original call, no callback.
+        self.engine.supports_region_selection = False
+        self.engine.detect_frame_record = Mock(return_value=(dict(frame), []))
+        w._detect(self.engine, confirming=True)
+        self.assertEqual(set(self.engine.detect_frame_record.call_args.kwargs), {'admit'})
+        self.assertEqual(w.focus_checks, 0)
+        self.assertEqual(w.searched_at, now[0])
+        w.searched_at = start
+        # The image was early enough when queued but the lock took too long.
+        now[0] = start + .51
+        self.assertEqual(w._local_region(frame), full)
+
+    def test_focus_never_hides_a_second_walker_at_the_due_whole_scan(self):
+        w = self._gpu_watcher()
+        self.gallery.match_candidates.return_value = []
+        self.m._quality = lambda *args: replace(self.good, face_px=40)
+        self._deliver_local(w, 1, 12)
+        start = w.searched_at = w.last_frame_at
+        now = [start + .18]
+        self.m.native.clock = lambda: now[0]
+        self.engine.supports_region_selection = True
+        self.engine.backend_generation = 0
+        self.reader.record = dict(self.reader.record, sequence=2, pts_ms=1400,
+                                  image=self.reader.record['image']+1, arrived=now[0])
+
+        def detect(reader, *, admit, select_region):
+            record = reader.frame_record()
+            self.assertTrue(admit(record))
+            around, whole = select_region(record)
+            self.assertTrue(around)
+            self.assertFalse(whole)
+            return dict(record, whole_picture=whole), [self.face(2,bbox=[12,10,57,80])]
+        self.engine.detect_frame_record = detect
+        record, faces, backend = w._detect(self.engine, confirming=True)
+        self.assertEqual(w.report()['focus_checks'], 1)
+        self.assertEqual(w.searched_at, start)
+        from unittest.mock import patch
+        with patch('time.monotonic', side_effect=lambda: now[0]):
+            w._dispatch_detection(record, faces, backend, self.engine, now[0])
+            self.assertEqual(w.rate(), w.fps)
+            self.assertEqual(w._local_region(dict(record,sequence=3,pts_ms=1600,arrived=now[0]+.16)),
+                             ((), True))
+            self.assertIsNone(self.m.sessions[w.active].get('vote_reference'))
+            w.stop_event = Mock()
+            w.stop_event.wait.side_effect = lambda dt: now.__setitem__(0, now[0]+dt)
+            w._wait_next(now[0], lambda: now[0])
+            self.assertAlmostEqual(now[0], start + 1/w.fps)
+            self._send(w, 3, self.face(3,bbox=[12,10,57,80]), self.face(4,bbox=[310,10,370,80],other=True))
+            self.assertEqual(w.wakes, 2)
+            self.assertFalse(any(s['st']['done'] for s in self.m.sessions.values()))
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_late_pose_or_size_change_gets_only_one_speculative_look(self):
+        for mode in ('pose', 'growth'):
+            w = self._gpu_watcher()
+            self.gallery.match_candidates.return_value = []
+            for n in range(1, 7):
+                before = n in (1,2,4,5)
+                bad_angle = mode == 'pose' and before
+                px = 43 if mode == 'growth' and not before else 38
+                self.m._quality = lambda *a: replace(self.good, face_px=px, pitch=.5 if bad_angle else .1)
+                self._deliver_local(w,n,12)
+                if n >= 2:
+                    self.assertEqual(w.rate(), CONFIRM_FPS if n == 3 else w.fps)
+            st = self.m.sessions[w.active]['st']
+            self.assertNotIn('first_seen_quality_offset', st)
+            self.assertFalse(st['done'])
+            self.assertTrue(self.integration._queue.empty())
+            w.end('face_left')
+            self.m.native.release('front')
+
+    def test_diagnostic_clocks_survive_reset_without_any_identity_evidence(self):
+        w = self._gpu_watcher()
+        self.p.record_native_quality = Mock()
+        self.p.record_native_frame = Mock()
+        self.engine.supports_embedding_timing = True
+        def embed(image, face, *, timings):
+            timings.update(embedding_scheduler_wait=.007, embedding_compute=.032)
+            return face
+        self.engine.embed_face = embed
+        import numpy as np
+        start = time.monotonic()
+        self.reader.record = dict(sequence=1, generation=1, pts_ms=1000, arrived=start, detection_blocked_by='faces',
+                                  detection_scheduler_wait_ms=13., detection_compute_ms=61.,
+                                  image=np.ones((100, 640, 3), np.uint8))
+        w._dispatch_detection(self.reader.record, [self.face(1)], 0, self.engine, start)
+        self.p.record_native_quality.assert_called_once_with('front', 'ready')
+        self.p.record_native_frame.assert_called_once()
+        values = dict(self.p.record_native_frame.call_args.kwargs)
+        self.assertGreaterEqual(values.pop('age_ms'), 0)
+        self.assertEqual(values, dict(detect_wait_ms=13., detect_ms=61., embed_wait_ms=7., embed_ms=32.,
+                                      faces=1, detect_blocker='faces'))
+        s = self.m.sessions[w.active]
+        self.assertTrue(s['st']['decision'].observations)
+        self.m.reset(s,'face_track_changed')
+        for key in ('candidate_starts','quality_frame_offset','local_sample_at','pose_ready','last_grade'):
+            self.assertNotIn(key, s['st'])
+        self.assertFalse(s['st']['decision'].observations)
+        self._deliver_local(w, 2, 12)
+        self.assertFalse(s['st']['done'])
+        self.assertEqual(s['st']['first_seen_quality_offset'], 0.)
+        self.assertEqual(s['st']['first_usable_offset'], 0.)
+        self.assertEqual(len(s['st']['decision'].observations), 1)
+        self.assertTrue(self.integration._queue.empty())
+
     def test_local_clocks_keep_same_window_and_never_make_up_a_quality_time(self):
         state = dict(native_event=True, camera='front', local_only=True, direct_local=True,
                      mqtt_received_monotonic=2, confirmed_monotonic=4, detection_lead=1.5)

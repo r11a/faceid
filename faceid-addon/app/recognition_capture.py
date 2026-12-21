@@ -54,7 +54,7 @@ READER_SAMPLE = ('state', 'generation', 'reopens', 'lag_ms', 'drift_ms', 'read_w
                  'decoder', 'drift_ms_per_s', 'pool')
 READER_POOLS = (('frigate', ('frigate', 'live_frames')),
                 ('faceid_watcher', ('stream_observations', 'native', 'pool')))
-SCHEDULER_KINDS = {'recognition', 'wakeup', 'background', 'shadow'}
+SCHEDULER_KINDS = {'recognition', 'confirmation', 'wakeup', 'background', 'shadow'}
 SCHEDULER_NUMBERS = ('calls', 'skipped', 'wait_p50_ms', 'wait_p95_ms', 'compute_p50_ms', 'compute_p95_ms')
 NUMBERS.add('drift_ms_per_s')
 REOPEN_FIELDS = ('reason', 'connected_s', 'generation_before', 'retry_in_s', 'lag_ms',
@@ -150,6 +150,10 @@ def _blocker(value):
 def _scheduler_snapshot(scheduler):
     result = {key: scheduler[key] for key in ('wakeup_max_wait_ms', 'shadow_max_wait_ms')
               if _number(scheduler.get(key))}
+    overlap = scheduler.get('overlap')
+    if isinstance(overlap, dict):
+        result['overlap'] = {'enabled': overlap.get('enabled') is True,
+                             **{k: overlap[k] for k in ('pairs', 'active') if _number(overlap.get(k))}}
     result['cameras'] = {}
     cameras = scheduler.get('cameras')
     for camera, kinds in list(cameras.items())[:16] if isinstance(cameras, dict) else []:

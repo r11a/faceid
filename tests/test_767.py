@@ -430,6 +430,21 @@ class AroundDetectorTests(unittest.TestCase):
                 self.assertEqual((len(self.parts), self.whole), (1, [(1080, 1920, 3)]))
                 self.assertIn([100, 300, 200, 420], [face.bbox.tolist() for face in faces])
 
+    def test_ambiguous_live_square_expands_and_retains_the_small_neighbour(self):
+        self.assertTrue(self.engine.supports_region_selection)
+        self.near = [self.THERE, [239, 110, 291, 170]]
+        self.far = [[905, 398, 1004, 521]]
+        self.reader.decoded = {'sequence': 10, 'generation': 1, 'arrived': time.monotonic(),
+                               'image': np.zeros((1080, 1920, 3), np.uint8), '_structured': True}
+        def select_region(frame):
+            self.assertIn('processing_started_monotonic', frame)
+            self.assertEqual(frame['sequence'], 10)
+            return (self.PLACE,), False
+        record, found = self.engine.detect_frame_record(self.reader, select_region=select_region)
+        self.assertTrue(record['whole_picture'])
+        self.assertEqual((len(self.parts), len(self.whole)), (1, 1))
+        self.assertEqual([f.bbox.tolist() for f in found], [self.far[0], [1029, 410, 1081, 470]])
+
     def test_a_small_face_the_whole_picture_misses_is_still_followed(self):
         self.near = [self.THERE]
         self.far = []                               # 64 pixel faces: found in 4 of 10 whole pictures, in every square
@@ -456,6 +471,7 @@ class AroundDetectorTests(unittest.TestCase):
 
     def test_without_the_square_every_search_takes_the_whole_picture(self):
         self.engine._around_detector = None
+        self.assertFalse(self.engine.supports_region_selection)
         self.search(self.PLACE)
         self.assertEqual((self.whole, self.parts), ([(1080, 1920, 3)], []))
         self.assertFalse(self.engine.health()['around_face'])

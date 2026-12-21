@@ -113,11 +113,12 @@ class _NamedEntry:
         return self.lock
 
     def __exit__(self, *args):
-        self.lock._release()
+        self.lock._release(failed=args[0] is not None)
 
 
 class InferenceLock:
-    """Serialize the models: queued live frames precede clip work (unchanged), and since
+    """Serialize model access by default. On validated GPU sessions allow a single
+    detect/embed pair on independent cameras. Queued live frames precede clip work, and since
     6.12.1 recognition precedes FaceID's own wake-up checks, which never yield longer than
     WAKEUP_MAX_WAIT; shadow measurements come last and are skipped when the queue is busy."""
     def __init__(self, *, wakeup_max_wait=WAKEUP_MAX_WAIT):
@@ -125,6 +126,7 @@ class InferenceLock:
         self._busy = False
         self._live_waiters = 0          # recognition and wake-up waiters (keep background out)
         self._live_reservations = 0
+        self._live_io = 0
         self._busy_live = False
         self._last_live_activity = time.monotonic()
         self._local = threading.local()
@@ -132,7 +134,9 @@ class InferenceLock:
         self._handoff = None
         self._tickets = itertools.count()
         self._queue = {}                # ticket -> waiter
-        self._holder = None
+        self._holders = []
+        self._overlap = False
+        self._pairs = 0
         self.stats = SchedulerStats()
 
     def __call__(self, call):
@@ -153,8 +157,21 @@ class InferenceLock:
 
     def _next(self, now):
         """The waiter that may take the engine now (None: nobody yet)."""
-        if self._busy or not self._queue:
+        if not self._queue or (self._busy and not self._overlap):
             return None
+        # Preserve all priority/fairness rules. Never pass a blocked head of
+        # queue or chain a second pair while one of the first two is running.
+        ticket = self._priority(now)
+        if ticket is None or not self._busy:
+            return ticket
+        holder = self._holders[0]
+        waiter = self._queue[ticket]
+        if (not holder.get('paired') and holder.get('lane') and waiter.get('lane')
+                and holder['lane'] != waiter['lane'] and holder['camera'] != waiter['camera']):
+            return ticket
+        return None
+
+    def _priority(self, now):
         if self._handoff and now < self._handoff[1]:
             # The detector and its own first embedding request share a turn.
             return next((ticket for ticket, waiter in self._queue.items()
@@ -202,7 +219,7 @@ class InferenceLock:
         kind = self._queue[ticket]["kind"]
         if kind == WAKEUP and rank >= 0 and self._live_reservations:
             return None                 # a recognition sample is between its model calls
-        if kind in (BACKGROUND, SHADOW) and (self._live_waiters or self._live_reservations):
+        if kind in (BACKGROUND, SHADOW) and (self._live_waiters or self._live_reservations or self._live_io):
             return None
         return ticket
 
@@ -216,6 +233,12 @@ class InferenceLock:
             arrived = _clock()
             ticket = next(self._tickets)
             waiter = self._queue[ticket] = {"kind": kind, "arrived": arrived, "blocked": {}}
+            # Only explicitly tagged, independent camera work qualifies. Mixed
+            # calls (faces), PAD, anchors, diagnostics and clips stay exclusive.
+            if (self._overlap and live and camera != "-" and call in ("detect", "embed")
+                    and not getattr(self._local, "operation", None)
+                    and not getattr(self._local, "background", False)):
+                waiter.update(lane=call, camera=camera)
             if call == 'detect' and kind == WAKEUP:
                 waiter['motion'] = getattr(self._local, 'motion', False)
             if call in ('detect', 'embed') and kind == CONFIRMATION:
@@ -257,6 +280,8 @@ class InferenceLock:
                         if other['kind'] in (WAKEUP, RECOGNITION, CONFIRMATION):
                             other['deferred'] = True
                 self._handoff = None
+                if self._holders:
+                    self._charge_waiters(now)
                 self._busy = True
                 self._busy_live = live
                 waited = (now - arrived) * 1000
@@ -264,31 +289,59 @@ class InferenceLock:
                 gap = waited - sum(blocked.values())
                 if gap >= 1:            # the engine was free but this call yielded its turn
                     blocked["yielded"] = gap
-                self._holder = {"label": f"{label}@{camera}", "camera": camera, "kind": kind,
-                                "started": now, "waited": waited, "blocked": blocked}
+                holder = {"label": f"{label}@{camera}", "camera": camera, "kind": kind,
+                          "lane": waiter.get("lane"), "started": now, "waited": waited, "blocked": blocked}
+                if self._holders:
+                    self._holders[0]["paired"] = holder["paired"] = True
+                    self._pairs += 1
+                self._holders.append(holder)
                 # Charge the deferral at release, once for the whole turn.
                 # Charging an urgent detect here used to block its own embed.
-                self._holder['followup'] = call == 'detect' and (waiter.get('pending', False) or urgent)
+                holder['followup'] = call == 'detect' and (waiter.get('pending', False) or urgent)
                 if waiter.get('motion'):
-                    self._holder['motion_ticket'] = ticket
-                self._local.holder = self._holder
+                    holder['motion_ticket'] = ticket
+                self._local.holder = holder
             finally:
                 self._queue.pop(ticket, None)
                 if live:
                     self._live_waiters -= 1
-                if not admitted:
+                if not admitted or (self._overlap and waiter.get("lane")):
                     self._condition.notify_all()
         return self
 
-    def _release(self):
+    def _charge_waiters(self, now):
+        # Count each interval once even when two calls overlap. Prefer the
+        # actual model which this waiter needs, then the first active holder.
+        for waiter in self._queue.values():
+            holder = next((h for h in self._holders if h["lane"] == waiter.get("lane")), self._holders[0])
+            duration = now - max(waiter["arrived"], holder["started"], waiter.get("charged", 0))
+            if duration > 0:
+                blocked = waiter["blocked"]
+                blocked[holder["label"]] = blocked.get(holder["label"], 0.0) + duration * 1000
+            waiter["charged"] = now
+
+    def drain_on_failure(self):
+        """One failing holder owns recovery. Do not swap a session still in use."""
         with self._condition:
-            holder, now = self._holder, _clock()
-            if holder is not None:
-                for waiter in self._queue.values():
-                    overlap = now - max(waiter["arrived"], holder["started"])
-                    if overlap > 0:
-                        waiter["blocked"][holder["label"]] = waiter["blocked"].get(holder["label"], 0.0) + overlap * 1000
-            if holder and (holder.get('handoff') or holder.get('followup')):
+            owner = getattr(self._local, "holder", None)
+            if owner and owner.get("cancelled"):
+                return False  # both calls failed; let the first one recover
+            self._overlap = False
+            for other in self._holders:
+                if other is not owner:
+                    other["cancelled"] = True
+            self._condition.notify_all()
+            while any(other is not owner for other in self._holders):
+                self._condition.wait()
+            return True
+
+    def _release(self, *, failed=False):
+        with self._condition:
+            holder, now = self._local.holder, _clock()
+            self._charge_waiters(now)
+            self._holders.remove(holder)
+            self._local.holder = None
+            if not failed and not holder.get("cancelled") and (holder.get('handoff') or holder.get('followup')):
                 # Never defer a live waiter behind two paired turns. A missed
                 # handoff expires even if preprocessing or audit I/O stalls.
                 live = [w for w in self._queue.values() if w['kind'] in (RECOGNITION, CONFIRMATION, WAKEUP)]
@@ -298,19 +351,18 @@ class InferenceLock:
                         waiter['deferred'] = True
                     if holder.get('handoff'):
                         self._handoff = (holder['handoff'], now + EMBED_HANDOFF)
-            if holder and 'motion_ticket' in holder:
+            if 'motion_ticket' in holder:
                 for ticket, waiter in self._queue.items():
                     if ticket < holder['motion_ticket'] and waiter['kind'] == WAKEUP:
                         waiter['deferred'] = True
             if self._busy_live:
                 self._last_live_activity = time.monotonic()
-            self._busy_live = False
-            self._busy = False
-            self._holder = None
+            self._busy_live = self._busy = bool(self._holders)  # a remaining pair member is always live
             self._condition.notify_all()
-        if holder is not None:
-            self.stats.record(holder["camera"], holder["kind"], holder["waited"],
-                              (now - holder["started"]) * 1000, holder["blocked"])
+        self.stats.record(holder["camera"], holder["kind"], holder["waited"],
+                          (now - holder["started"]) * 1000, holder["blocked"])
+        if not failed and holder.get("cancelled"):
+            raise RuntimeError("inference_backend_changed")
 
     @contextmanager
     def local_gpu_work(self, *, continuity_in=None, pending=False, motion=False):
@@ -383,8 +435,12 @@ class InferenceLock:
             self._local.operation = previous
 
     def report(self):
+        with self._condition:
+            overlap = {"enabled": self._overlap, "pairs": self._pairs,
+                       "active": len(self._holders) == 2}
         return {"wakeup_max_wait_ms": round(self._wakeup_max_wait * 1000),
                 "shadow_max_wait_ms": round(SHADOW_MAX_WAIT * 1000),
+                "overlap": overlap,
                 "cameras": self.stats.report()}
 
     @contextmanager
@@ -393,19 +449,43 @@ class InferenceLock:
         # This does not hold the inference mutex during HTTP or audit I/O.
         with self._condition:
             self._live_reservations += 1
+            self._local.reservations = getattr(self._local, "reservations", 0) + 1
             self._last_live_activity = time.monotonic()
         try:
             yield
         finally:
             with self._condition:
                 self._live_reservations -= 1
+                self._local.reservations -= 1
                 self._last_live_activity = time.monotonic()
+                self._condition.notify_all()
+
+    @contextmanager
+    def live_io(self):
+        """While a camera waits for network I/O, let live scans use the
+        accelerator. Other cameras keep their reservations. Clips still wait."""
+        held = getattr(self._local, "reservations", 0)
+        if not held:
+            yield
+            return
+        with self._condition:
+            self._live_reservations -= held
+            self._live_io += held
+            self._local.reservations = 0
+            self._condition.notify_all()
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._live_reservations += held
+                self._live_io -= held
+                self._local.reservations = held
                 self._condition.notify_all()
 
     def live_activity(self):
         """Foreground demand only; background indexing cannot keep itself busy."""
         with self._condition:
-            return {"active": bool(self._busy_live or self._live_waiters or self._live_reservations),
+            return {"active": bool(self._busy_live or self._live_waiters or self._live_reservations or self._live_io),
                     "last_activity_monotonic": self._last_live_activity}
 
     @contextmanager
@@ -425,6 +505,11 @@ class FaceEngine:
     supports_embedding_timing = True
     AROUND_FACES = 2.6        # 7.6.7: side of the square searched around a followed face, in face sizes
     _around_detector = None   # set while OpenVINO runs; without it the whole picture is searched
+
+    @property
+    def supports_region_selection(self):
+        return self._around_detector is not None
+
     def __init__(self, det_size: int = 640, providers=None, backend: str = "auto",
                  cpu_threads: int | None = None, cpu_allow_spinning: bool | None = None, native_cache_dir=None, gpu_precision: str = "f16"):
         from insightface.app import FaceAnalysis
@@ -544,6 +629,10 @@ class FaceEngine:
             self._select_native(native_devices)
             if self.native_device is not None:
                 self._release_onnx_copies()
+                if self.native_precision == "f16" and self.native_device.startswith("GPU"):
+                    from .native_openvino import prepare_overlap
+                    self._lock._overlap = prepare_overlap(self.app.models, self._around_detector)
+                    log.info("OpenVINO cross-camera detection/embedding overlap enabled=%s", self._lock._overlap)
         if self.native_device is None:
             self._prepare_embedding()
         self.startup_seconds = time.perf_counter() - started
@@ -645,6 +734,9 @@ class FaceEngine:
         # Called under the inference scheduler. Never retry the failed call.
         failed_device = self.native_device
         if failed_device is None:
+            return
+        scheduler = getattr(self, "_lock", None)
+        if scheduler and not scheduler.drain_on_failure():
             return
         requested_device = getattr(self, "_native_requested", None) or failed_device
         failed_precision = getattr(self, "native_precision", None)
@@ -821,6 +913,9 @@ class FaceEngine:
     def live_work(self):
         return self._lock.live_work()
 
+    def live_io(self):
+        return self._lock.live_io()
+
     def live_activity(self):
         return self._lock.live_activity()
 
@@ -834,7 +929,7 @@ class FaceEngine:
         # Liveness shares the same scheduler as detection/embedding.
         return self._lock
 
-    def detect_frame_record(self, reader, *, admit=None, preferred=None, around=(), whole=True):
+    def detect_frame_record(self, reader, *, admit=None, preferred=None, around=(), whole=True, select_region=None):
         """Admit latest distinct input after scheduling, before costly detection.
 
         Local arrival age applies when processing starts, not after inference.
@@ -845,6 +940,8 @@ class FaceEngine:
         picture does not show is also searched in a square around its last place. With
         ``whole`` false the square of the one followed face comes first and is enough when it
         shows that face; the record's ``whole_picture`` says what was searched.
+        An optional select_region callback chooses (around, whole) on the
+        admitted frame after queueing. A cached full scan remains authoritative.
         """
         queued = time.perf_counter()
         with self._lock("detect"):
@@ -889,6 +986,8 @@ class FaceEngine:
             compute_started = time.perf_counter()
             failed = False
             try:
+                if select_region is not None:
+                    around, whole = select_region(record)
                 found, record['whole_picture'] = self._search(record['image'], around, whole)
             except Exception:
                 failed = True
@@ -931,11 +1030,13 @@ class FaceEngine:
         near = {}
         if around and not whole:
             near[0], cut = self._detect_around(bgr, around[0])
-            if not cut and any(self._at(face, around[0], .5) for face in near[0]):
+            if not cut and len(near[0]) == 1 and self._at(near[0][0], around[0], .5):
                 return near[0], False
         found = self._detect_faces(bgr)
         for number, box in enumerate(around):
-            if not any(self._at(face, box, .5) for face in found):
+            # A small neighbour visible only in the square must still count
+            # when the full-frame search finds the followed face.
+            if number in near or not any(self._at(face, box, .5) for face in found):
                 faces = near[number] if number in near else self._detect_around(bgr, box)[0]
                 found = found + [face for face in faces if not any(self._at(face, other.bbox) for other in found)]
         return found, True

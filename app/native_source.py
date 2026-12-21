@@ -334,6 +334,8 @@ class Watcher:
         self.detect_ms = None
         self.looked_at, self.looked = -math.inf, 0      # 7.6.20: see `_still_here`
         self.searched_at = -math.inf    # 7.6.7: the last picture that was searched as a whole
+        self._full_due = None           # a local crop may not postpone the next normal whole scan
+        self.focus_checks = 0
         self.dispatch_lock = threading.RLock()
 
     # ---- decisions (no I/O except the source callbacks) ----
@@ -750,8 +752,9 @@ class Watcher:
             # Only tune the extra burst for a lone local face. Ordinary
             # sampling and every usable sample remain available at any size.
             if len(self.people) == 1 and self._single_frame and state.get('direct_local'):
-                if (state.get('quality_burst_at') is not None
-                        and state['quality_burst_at'] == self.last_frame_at
+                if (self.last_frame_at is not None
+                        and self.last_frame_at in (state.get('quality_burst_at'), state.get('approach_burst_at'))
+                        and state.get('local_sample_at') == self.last_frame_at
                         and 0 <= now - self.last_frame_at < ABSENCE_MAX_GAP):
                     return True
                 if state.get('distant_streak', 0) >= 2 and not self._pending(person):
@@ -769,6 +772,40 @@ class Watcher:
         square = (confirming and len(self.people) == 1 and self.people[0].streak and not self.missing_frame
                   and self.source.clock() - self.searched_at < 1 / self._ceiling())
         return {'around': [person.bbox for person in self.people], 'whole': not square}
+
+    def _newer_pts(self, record):
+        pts = record.get('pts_ms')
+        return (type(pts) in (int, float) and type(self.last_pts) in (int, float)
+                and math.isfinite(pts) and 0 < self.last_pts < pts)
+
+    def _local_region(self, record):
+        """One focused look between whole scans, after waiting for the detector.
+
+        Use the 320 detector on original pixels only for one unambiguous,
+        unconfirmed local approach. Never crop two consecutive pictures, a
+        pending vote, or a new generation. The engine falls back to the full
+        frame on a miss, clipping or ambiguity in the square.
+        """
+        full = (), True
+        if (not self._gpu_trial() or self.missing_frame or not self._single_frame
+                or len(self.people) != 1 or not self.last_frame or self.last_frame_at is None
+                or self.last_frame_at != self.searched_at
+                or not 0 <= self.source.clock() - self.searched_at < 1 / self._ceiling()
+                or record['generation'] != self.last_frame[0] or record['sequence'] <= self.last_frame[1]
+                or self.last_backend_generation != getattr(self.source.processor.engine, 'backend_generation', 0)
+                or self._vote_shape != record['image'].shape[:2]
+                or not 0 < record['arrived'] - self.last_frame_at <= .70
+                or not self._newer_pts(record)):
+            return full
+        person = self.people[0]
+        state = self._event_state(person)
+        if (not person.event or not person.streak or person.settled or state.get('done')
+                or not state.get('local_only') or not state.get('direct_local')
+                or state.get('local_sample_at') != self.last_frame_at
+                or state.get('last_grade') not in ('distant', 'weak')
+                or state.get('candidate_starts') or self._pending(person)):
+            return full
+        return (person.bbox,), False
 
     def _detect(self, engine, *, confirming=False):
         backend_generation = None
@@ -789,7 +826,7 @@ class Watcher:
             if (candidate and candidate['generation'] == self.last_frame[0]
                     and candidate['sequence'] > self.last_frame[1]
                     and 0 < candidate['arrived'] - self.last_frame_at <= .70
-                    and math.isfinite(candidate['pts_ms']) and candidate['pts_ms'] > self.last_pts):
+                    and self._newer_pts(candidate)):
                 preferred = candidate
         queued = time.perf_counter()
         live_work = getattr(engine, 'live_work', None)
@@ -803,6 +840,9 @@ class Watcher:
             detect_record = getattr(engine, 'detect_frame_record', None)
             if detect_record is not None:
                 selection = {'preferred': preferred} if preferred is not None else self._selection(confirming)
+                if (confirming and not selection and getattr(engine, 'supports_region_selection', False) is True
+                        and self._gpu_trial()):
+                    selection = {'select_region': self._local_region}
                 record, faces = detect_record(self.reader, admit=admit, **selection)
             else:
                 record = self.reader.frame_record()
@@ -817,6 +857,10 @@ class Watcher:
             self.detect_ms = round((time.perf_counter() - queued) * 1000, 1)
             if record.get('whole_picture', True):
                 self.searched_at = record['arrived']
+                self._full_due = None
+            elif self._gpu_trial():
+                self.focus_checks += 1
+                self._full_due = self.searched_at + 1 / self._ceiling()
         return record, faces, backend_generation
 
     def _dispatch_detection(self, record, faces, backend_generation, engine, now):
@@ -848,12 +892,12 @@ class Watcher:
         # Only two consecutive, current observations of one visible walker
         # may use a short-lived reference. Any miss or change breaks the link.
         predecessor = None
-        if (self._gpu_trial() and self._single_frame and len(self.people) == len(faces) == 1
+        if (record.get('whole_picture', True) and self._gpu_trial()
+                and self._single_frame and len(self.people) == len(faces) == 1
                 and not self.missing_frame and self.last_frame and self.last_frame_at is not None
                 and self._vote_shape == record['image'].shape[:2]
                 and record['generation'] == self.last_frame[0] and record['sequence'] > self.last_frame[1]
-                and self.last_pts is not None and math.isfinite(record['pts_ms'])
-                and record['pts_ms'] > self.last_pts and 0 < record['arrived'] - self.last_frame_at <= .70):
+                and self._newer_pts(record) and 0 < record['arrived'] - self.last_frame_at <= .70):
             predecessor = self.last_frame[1]
         self.last_frame = (record['generation'], record['sequence'])
         self.last_pts = record.get('pts_ms')
@@ -987,12 +1031,15 @@ class Watcher:
         self._motion_wake = False
         rate = self.rate()
         ceiling = self._ceiling()
+        deadline = began + 1.0 / rate
+        if self._full_due is not None:
+            deadline = min(deadline, self._full_due)
+            self._full_due = None
         # An isolated failed follow-up gets one quick replacement as well.
         # Probe metadata without copying or decoding; normal admission still
         # checks generation, freshness, sequence, PTS and the pixel digest.
         if (self.last_frame is not None and hasattr(type(self.reader), 'frame_key')
                 and (self._priority_candidates() or self._retry_due())):
-            deadline = began + 1.0 / rate
             for _ in range(12):
                 left = deadline - clock()
                 if left <= 0:
@@ -1007,7 +1054,6 @@ class Watcher:
                 and rate < ceiling and not self.people and self.reader is not None):
             probe_at = began + max(0.25, 1.0 / ceiling)
             preview = getattr(type(self.reader), 'motion_image', None) if self._on_gpu() else None
-            deadline = began + 1.0 / rate
             # At 2 Hz a person can enter just after the 500 ms probe. Check
             # the latest decoded image until the ordinary idle tick, never
             # borrowing GPU time or postponing that tick for another preview.
@@ -1029,7 +1075,7 @@ class Watcher:
                     log.debug('Motion preview unavailable for %s', self.camera, exc_info=True)
                     return
                 probe_at = max(clock(), probe_at) + 0.125
-        self.stop_event.wait(max(0.0, began + 1.0 / rate - clock()))
+        self.stop_event.wait(max(0.0, deadline - clock()))
         if self.local_only or self.last_frame is None or not hasattr(type(self.reader), 'frame_key'):
             return
         # 7.6.7: a camera can send fewer pictures than there are checks. While somebody is being
@@ -1056,6 +1102,7 @@ class Watcher:
         return {'camera': self.camera, 'mode': 'shadow' if self.shadow else 'native', 'state': self.state,
                 'fps': self.rate(), 'wakes': self.wakes, 'last_wake': self.last_wake,
                 'focus_px': self._focus_px() if self._gpu_trial() else None,
+                'focus_checks': self.focus_checks,
                 'focus_samples': len(self._vote_sizes),
                 'detect_ms': self.detect_ms, 'event_open': self.active is not None and not self.shadow,
                 'people': sum(person.event is not None for person in self.people), 'skipped': self.skipped}
