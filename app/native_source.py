@@ -40,16 +40,15 @@ from . import access1_sightings, event_sources, live_frames
 from .face_tracks import FaceTracker
 from .camera_profiles import MAX_NATIVE_CAMERAS, TRIGGER_FPS
 from .quality import picture_rank
+from .presence import HOLD_SECONDS, STALE_SECONDS, LOCAL_VISIT_GAP
 from .resources import camera_tag as resource_camera_tag
 from .subject_association import ANCHOR_STRONG_MIN_FACE_PX
 from .vaapi_source import VaapiCapture
 
 log = logging.getLogger(__name__)
 
-HOLD_SECONDS = 2.0     # valid frames without a face before the sighting ends
 AWAY_SECONDS = 10.0    # valid frames without this person, beside others, before a new door request;
                        # Access1 refuses a repeated one within 10 s of the last
-STALE_SECONDS = 1.0    # no fresh frame for this long: stream unavailable
 VISIT_MAX_GAP = 300.0  # 7.6.10: after this long without valid video a Camera Path visit starts anew
 RESTORED_CLAIM = "restored-after-restart"   # 7.6.11: a claim taken from the request journal
 ABSENCE_MAX_GAP = 1.5  # allow scheduling jitter at the one-Hz active rate
@@ -756,6 +755,12 @@ class Watcher:
             # Only tune the extra burst for a lone local face. Ordinary
             # sampling and every usable sample remain available at any size.
             if len(self.people) == 1 and self._single_frame and state.get('direct_local'):
+                # A lone approaching face may outlast the initial burst before
+                # reaching the night minimum. No priority, crop or vote credit.
+                if (self.last_frame_at is not None and state.get('night_probe_at') == self.last_frame_at
+                        and person.checks < 3 * CONFIRM_CHECKS and 0 <= now - person.opened <= 2 * CONFIRM_WINDOW
+                        and 0 <= now - self.last_frame_at < ABSENCE_MAX_GAP):
+                    return True
                 if (self.last_frame_at is not None
                         and self.last_frame_at in (state.get('quality_burst_at'), state.get('approach_burst_at'))
                         and state.get('local_sample_at') == self.last_frame_at
@@ -1484,7 +1489,7 @@ class NativeSource:
         with self.claim_lock:
             visits = self.local_visits.setdefault(camera, {})
             for key, (_, last) in list(visits.items()):
-                if not 0 <= observed - last <= HOLD_SECONDS + STALE_SECONDS:
+                if not 0 <= observed - last <= LOCAL_VISIT_GAP:
                     visits.pop(key)
             root = visits.get(slug, (event_id, None))[0]
             visits[slug] = (root, observed)

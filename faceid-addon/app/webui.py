@@ -889,6 +889,7 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
             result = processor.audit.search_events(
                 wall=True, limit=limit, offset=offset, person=person, camera=camera,
                 status=status, date_from=date_from, date_to=date_to,
+                passages=bool(person) and status == "recognized" and include_presence_updates,
             )
             if not person:
                 profiles = getattr(processor, "camera_profiles", None)

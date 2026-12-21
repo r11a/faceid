@@ -188,6 +188,54 @@ class NativeLatencyTests(unittest.TestCase):
         face.bbox = [8,8,96,99]
         self.assertEqual(len(accepted()),1)
 
+    def test_growing_night_face_schedules_bounded_full_scans_without_votes(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app.native_source import CONFIRM_CHECKS, CONFIRM_WINDOW
+
+        w = self._gpu_watcher()
+        self.profiles.update('front', min_face_px=24, night_min_face_px=40, role='entry')
+        self.p.timing_diagnostics = False
+        start = time.monotonic()
+        with patch('app.subject_association.time.localtime', return_value=SimpleNamespace(tm_hour=22)), \
+                patch('time.monotonic') as clock, patch.object(w.source, 'clock', clock), \
+                patch('app.subject_association.measure_face_quality') as measure:
+            def send(n, px, *, rejected=False):
+                clock.return_value = start + n * .16
+                def quality(*args, diagnostics, **kwargs):
+                    diagnostics.update(size_rejected=True, detection_rejected=rejected)
+                    return replace(self.good, face_px=px, usable=False)
+                measure.side_effect = quality
+                self._send(w, n, self.face(n, bbox=[12,10,12+px,55]))
+            send(1, 25)
+            send(2, 26)
+            person = w.people[0]
+            person.checks = CONFIRM_CHECKS
+            st = self.m.sessions[w.active]['st']
+            self.assertEqual(st.get('night_probe_at'), w.last_frame_at, (st.get('night_probe_px'), measure.call_count))
+            self.assertEqual(w.rate(), CONFIRM_FPS)
+            self.assertFalse(w._priority_candidates())
+            self.assertNotIn('last_grade', st)
+            self.reader.gpu_decoding = False
+            self.assertFalse(w._confirming())
+            self.reader.gpu_decoding = True
+            send(3, 25)
+            self.assertFalse(w._confirming())
+            send(4, 27, rejected=True)
+            self.assertFalse(w._confirming())
+            send(5, 29)
+            send(6, 28)  # one-pixel wobble after sustained growth
+            self.assertTrue(w._confirming())
+            person.checks = 3 * CONFIRM_CHECKS
+            self.assertFalse(w._confirming())
+            person.checks = CONFIRM_CHECKS
+            person.opened -= 2 * CONFIRM_WINDOW
+            self.assertFalse(w._confirming())
+            self.assertFalse(st['decision'].observations)
+            self.assertFalse(st['done'])
+            self.gallery.match_candidates.assert_not_called()
+            self.assertTrue(self.integration._queue.empty())
+
     def test_illuminated_night_visit_still_needs_two_independent_matches(self):
         import numpy as np
         from types import SimpleNamespace

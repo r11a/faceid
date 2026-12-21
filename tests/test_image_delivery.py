@@ -38,6 +38,27 @@ class ImageDeliveryTests(unittest.TestCase):
         self.assertNotIn('scenarios', response.json())
         self.assertEqual(self.client.get('/api/activity?wall=true&status=processing').status_code, 400)
 
+    def test_person_passages_separate_returns_before_paging_and_keep_short_splits_together(self):
+        for eid, ts in [('a', 10), ('b', 13), ('c', 14), ('d', 21), ('e', 39), ('f', 39)]:
+            self.audit.start_event(eid, 'door', ts)
+            self.audit.finalize(eid, 'recognized', person='Alex', score=.78,
+                                occurrence='arrival' if eid=='a' else 'presence_update', visit_event_id='a')
+        url = '/api/activity?wall=true&status=recognized&person=Alex'
+        def ids(path):
+            return [row['event_id'] for row in self.client.get(path).json()['events']]
+        separate = url + '&include_presence_updates=true'
+        self.assertEqual(ids(url), ['f'])
+        self.assertEqual(ids(separate), ['f', 'd', 'c'])
+        self.assertEqual(ids(separate + '&date_to=13'), ['b'])
+        self.assertEqual(ids(separate + '&limit=1&offset=1'), ['d'])
+        self.assertTrue(self.client.get(separate + '&limit=2').json()['more'])
+        self.assertEqual(ids('/api/activity?wall=true&include_presence_updates=true'), ['f'])
+        self.assertEqual(len(ids('/api/activity?include_presence_updates=true')), 6)
+        self.audit.set_ground_truth('d', 'Sam')
+        self.assertEqual(ids(separate), ['f', 'c'])
+        corrected = self.client.get(separate.replace('Alex', 'Sam')).json()['events']
+        self.assertEqual([(r['event_id'],r['score']) for r in corrected], [('d', None)])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
