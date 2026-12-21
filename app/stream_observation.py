@@ -25,8 +25,9 @@ from .decision import DecisionAccumulator
 from .engine import crop_face
 from .face_tracks import FaceTracker
 from .quality import measure_face_quality, picture_rank
-from .subject_association import (anchor_grade, local_frame_grade, single_anchor, usable_faces,
-                                  mutual_assignments, overlapping_indices)
+from .subject_association import (ANCHOR_PITCH_LIMITS, ANCHOR_MIN_FRONTAL, anchor_grade,
+                                  local_frame_grade, single_anchor, usable_faces, mutual_assignments,
+                                  overlapping_indices)
 from .recognition_capture import active as capture_active, emit as capture_emit, preview as capture_preview
 from .resources import camera_tag as resource_camera_tag
 
@@ -574,8 +575,10 @@ class StreamObservations:
             st.pop('candidate_starts', None)
             st.pop('pending_face_samples', None)
             st.pop('rebound_frame_offset', None)
+        # The two first_*_offset diagnostics survive a reset. They never enter
+        # a vote, a timing decision, a tracking association or a liveness check.
         for field in ('quality_frame_offset', 'quality_burst_at', 'distant_streak', 'last_face_px',
-                      'local_sample_at'):
+                      'local_sample_at', 'last_grade', 'pose_ready'):
             st.pop(field, None)
         if session['reason']!=reason:self.note(session,'evidence_reset',reason)
 
@@ -937,7 +940,8 @@ class StreamObservations:
             return
         self._capture_frame(sessions,record,reader)
         if record.get('processing_rejected'):return
-        if not math.isfinite(record['pts_ms']) or record['pts_ms']<=0:
+        pts = record.get('pts_ms')
+        if type(pts) not in (float, int) or not math.isfinite(pts) or pts <= 0:
             for s in sessions:capture_emit(self.processor,s['eid'],camera,'stream_frame_rejected',reason='invalid_pts')
             return
         if not 0<=record.get('processing_age_ms',float('inf'))<=1000:
@@ -972,7 +976,10 @@ class StreamObservations:
         diagnostics={} if trace_local or capture_active(self.processor,camera) else None
         usable=usable_faces(image,found,sessions[0]['profile'],
             min_face_px=self.processor.min_face_px,min_quality=self.processor.min_face_quality,diagnostics=diagnostics,
-            local_lighting=detected is not None and len(sessions) == 1 and sessions[0]['direct_local'])
+            # An isolated *crop* cannot establish that the entire scene has
+            # one face. Keep the existing full-image night gates on that path.
+            local_lighting=(detected is not None and len(sessions) == 1 and sessions[0]['direct_local']
+                            and (record.get('whole_picture', True) or not sessions[0]['st'].get('local_only'))))
         if trace_local and found:
             _LOGGER.info('Local input camera=%s sequence=%s minimum_px=%s largest_px=%s lit_night=%s buffered=%s night_gate=%s',
                          camera, record['sequence'], diagnostics.get('minimum_face_px'),
@@ -1182,8 +1189,14 @@ class StreamObservations:
         """Time only a fresh, unambiguously associated face, before gallery matching."""
         st = session['st']
         arrived = record['arrived']
-        if grade == 'ready' and 'quality_frame_offset' not in st:
-            st['quality_frame_offset'] = arrived - session['started']
+        offset = arrived - session['started']
+        st.setdefault('first_usable_offset', offset)
+        if grade == 'ready':
+            st.setdefault('first_seen_quality_offset', offset)
+            st.setdefault('quality_frame_offset', offset)
+        quality_sample = getattr(self.processor, 'record_native_quality', None)
+        if quality_sample and grade:
+            quality_sample(session['camera'], grade)
         focus = self._focus_frame(st, record, quality, grade)
         if focus and not st.get('quality_burst_used'):
             st['quality_burst_at'] = arrived
@@ -1193,6 +1206,19 @@ class StreamObservations:
         px = getattr(quality, 'face_px', 0)
         previous = st.get('last_face_px', 0)
         growing = previous > 0 and px >= previous * 1.1
+        if st.get('local_only') and 'focus_px' in record:
+            # One extra look at a turning or approaching subject after the
+            # initial burst. Only geometry and existing pose bounds are used.
+            # A pose change is never evidence, nor a reason to relax a gate.
+            pitch = getattr(quality, 'pitch', None)
+            facing = (pitch is not None and ANCHOR_PITCH_LIMITS[0] <= pitch <= ANCHOR_PITCH_LIMITS[1]
+                      and getattr(quality, 'frontal', 0) >= ANCHOR_MIN_FRONTAL)
+            turned = st.get('pose_ready') is False and facing and px >= previous
+            if (not focus and grade in ('weak', 'distant') and st.get('distant_streak', 0) >= 2
+                    and (turned or (growing and facing))):
+                st.setdefault('approach_burst_at', arrived)
+            st['pose_ready'] = bool(facing) if grade else None
+            st['last_grade'] = grade
         st['last_face_px'] = px
         st['distant_streak'] = (st.get('distant_streak', 0) + 1
                                 if grade in ('weak', 'distant') and not growing else 0)
@@ -1250,11 +1276,17 @@ class StreamObservations:
             detect_compute = record['detection_compute_ms']
             self.processor.record_timing('native_model_wait', detect_wait / 1000 + embed_wait)
             self.processor.record_timing('native_model_compute', detect_compute / 1000 + embed_compute)
+            age_ms = (time.monotonic()-record['arrived'])*1000
+            frame_sample = getattr(self.processor, 'record_native_frame', None)
+            if frame_sample:
+                frame_sample(camera, detect_wait_ms=detect_wait, detect_ms=detect_compute,
+                             embed_wait_ms=embed_wait*1000, embed_ms=embed_compute*1000,
+                             age_ms=age_ms, faces=len(usable), detect_blocker=record.get('detection_blocked_by'))
             if getattr(self.processor, 'timing_diagnostics', False) is True:
                 _LOGGER.info('Local timing camera=%s sequence=%s faces=%d detect_wait_ms=%.1f detect_ms=%.1f '
                              'embed_wait_ms=%.1f embed_ms=%.1f frame_age_ms=%.1f',
                              camera, record['sequence'], len(usable), detect_wait, detect_compute,
-                             embed_wait*1000, embed_compute*1000, (time.monotonic()-record['arrived'])*1000)
+                             embed_wait*1000, embed_compute*1000, age_ms)
         with self.lock:
             sessions=[s for s in sessions if self.valid(s) is None]
             if early and (not sessions or not sessions[0]['early_allowed']):
@@ -1400,7 +1432,6 @@ class StreamObservations:
                 st.setdefault('stream_deadline',record['arrived']+10)
                 if s.get('direct_local'):
                     st['local_sample_at'] = record['arrived']
-                    self._local_quality(s, record, qualities[id(face)], grades[id(face)])
                 st['walk_sample_at'] = s['wall_started'] + (record['arrived'] - s['started'])
                 st['stream_proof']={'session':s['token'],'generation':record['generation'],'track':track,
                                     'box_epoch':box_epoch if rule == 'frigate_box' and s.get('source') != event_sources.NATIVE else old_proof.get('box_epoch')}
@@ -1409,6 +1440,8 @@ class StreamObservations:
                     if not self.processing_valid(s):
                         self.reset(s, 'expired_followup')
                         continue
+                if s.get('direct_local'):
+                    self._local_quality(s, record, qualities[id(face)], grades[id(face)])
                 if rule == 'anchor' and s['source'] == event_sources.FRIGATE:
                     st['archive_live_reference'] = s['anchor'].copy()
                 if s.get('direct_local') and not st['attempts']:
@@ -1436,7 +1469,7 @@ class StreamObservations:
                         self.note(s,'identity_sample',outcome)
                         # Only the first actual vote after an unconfirmed
                         # approach. Never promote an already used reference.
-                        if (single and 'focus_px' in record and not st.get('done')
+                        if (single and 'focus_px' in record and record.get('whole_picture', True) and not st.get('done')
                                 and outcome == 'recognized_candidate' and previous_count > 0
                                 and qualities[id(face)].score >= .65
                                 and all(o['status'] in ('ambiguous','unknown') for o in observations[:-1])):

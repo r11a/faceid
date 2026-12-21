@@ -25,7 +25,7 @@ class ClipAnalyzer:
         self, engine, frigate, *, max_frames: int = 24, max_samples: int = 8,
         min_face_px: int = 48, min_quality: float = 0.35,
         track_similarity: float = 0.55, diversity_similarity: float = 0.995,
-        media_store=None, max_faces_per_frame: int = 4, frame_distributor=None,
+        media_store=None, max_faces_per_frame: int = 4, frame_distributor=None, before_frame=None,
     ):
         self.engine = engine
         self.frigate = frigate
@@ -38,6 +38,7 @@ class ClipAnalyzer:
         self.media_store = media_store
         self.max_faces_per_frame = max(1, min(int(max_faces_per_frame), 12))
         self.frame_distributor = frame_distributor
+        self.before_frame = before_frame
 
     def analyze(self, event_id: str, reference_embedding=None, *, min_face_px=None, roi=None, subject_only=False) -> list[FaceSample]:
         effective_min_face_px = int(min_face_px or self.min_face_px)
@@ -63,14 +64,34 @@ class ClipAnalyzer:
             except OSError:
                 pass
 
-    def _frame_faces(self, frame, roi, reference, subject_only):
-        faces = self.engine.faces(frame)
+    def _ranked_faces(self, frame, roi, reference, subject_only, min_face_px):
+        if self.before_frame is not None:
+            self.before_frame()
+        # A subject match must still consider every competing identity, including
+        # low quality faces and faces outside the ROI. Only ordinary clips can
+        # defer embedding until after ranking and the per-frame memory cap.
+        separate = not subject_only and getattr(self.engine, "supports_embedding_timing", False) is True
+        generation = getattr(self.engine, "backend_generation", 0)
+        faces = self.engine.detect_faces(frame) if separate else self.engine.faces(frame)
         if subject_only:
             if reference is None:return []
             col = mutual_assignments([reference], faces)[0]
             if col is None:return []
             faces = [faces[col]]
-        return self._within_roi(faces, frame, roi)
+        measured = []
+        for face in self._within_roi(faces, frame, roi):
+            quality = measure_face_quality(frame, face, min_face_px=min_face_px or self.min_face_px,
+                                           min_quality=self.min_quality)
+            if quality.usable:
+                measured.append((quality.score, quality, face))
+        measured.sort(key=lambda item: item[0], reverse=True)
+        selected = measured[:self.max_faces_per_frame]
+        if separate:
+            for _, _, face in selected:
+                self.engine.embed_face(frame, face)
+            if generation != getattr(self.engine, "backend_generation", 0):
+                return []
+        return selected
 
     def _analyze_file(self, path: str, reference_embedding=None, min_face_px=None, roi=None, subject_only=False) -> list[FaceSample]:
         cap = cv2.VideoCapture(path)
@@ -87,21 +108,8 @@ class ClipAnalyzer:
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     continue
-                measured = []
-                faces = self._frame_faces(frame, roi, reference_embedding, subject_only)
-                for face in faces:
-                    quality = measure_face_quality(
-                        frame, face, min_face_px=min_face_px or self.min_face_px,
-                        min_quality=self.min_quality,
-                    )
-                    if not quality.usable:
-                        continue
-                    measured.append((quality.score, quality, face))
-                # A pathological detector result must not retain hundreds of copies
-                # of a 4K frame until the event finishes.
-                measured.sort(key=lambda item: item[0], reverse=True)
                 encoded = None
-                for _, quality, face in measured[:self.max_faces_per_frame]:
+                for _, quality, face in self._ranked_faces(frame, roi, reference_embedding, subject_only, min_face_px):
                     if encoded is None:
                         ok, buffer = cv2.imencode(
                             ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 88]
@@ -149,15 +157,7 @@ class ClipAnalyzer:
     def _analyze_frames(self, frames, reference_embedding=None, min_face_px=None, roi=None, subject_only=False) -> list[FaceSample]:
         tracks: list[dict] = []
         for frame_index, frame in frames:
-            measured = []
-            faces = self._frame_faces(frame, roi, reference_embedding, subject_only)
-            for face in faces:
-                quality = measure_face_quality(frame, face, min_face_px=min_face_px or self.min_face_px,
-                                               min_quality=self.min_quality)
-                if quality.usable:
-                    measured.append((quality.score, quality, face))
-            measured.sort(key=lambda item: item[0], reverse=True)
-            for _, quality, face in measured[:self.max_faces_per_frame]:
+            for _, quality, face in self._ranked_faces(frame, roi, reference_embedding, subject_only, min_face_px):
                 track = self._track_for(tracks, face.normed_embedding)
                 tracks[track]["embeddings"].append(face.normed_embedding)
                 tracks[track]["samples"].append(FaceSample(frame.copy(), face, quality, int(frame_index), track))

@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 from contextlib import nullcontext
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from statistics import median
 
 import paho.mqtt.client as mqtt
@@ -92,6 +92,9 @@ class EventProcessor:
         self._timing_lock = threading.Lock()
         self._timings = {}
         self._native_live_timings = OrderedDict()
+        self._native_samples = OrderedDict()
+        self._clip_yield_until = 0.0
+        self._clip_yields = 0
         self.events: dict[str, dict] = {}  # event_id -> Zustand
         self.mqtt_diagnostics = MQTTDiagnostics()
         self.recognition_capture = RecognitionCapture(self)
@@ -150,6 +153,7 @@ class EventProcessor:
             min_face_px=self.min_face_px,
             min_quality=self.min_face_quality,
             frame_distributor=frame_distributor,
+            before_frame=self._pace_archive,
         )
 
     def _update_policy(self):
@@ -676,7 +680,47 @@ class EventProcessor:
 
     _native_stages = ("native_live_to_recognition", "native_detection_to_recognition",
                       "native_quality_to_recognition", "native_candidate_to_recognition",
-                      "native_rebound_to_recognition")
+                      "native_rebound_to_recognition", "native_first_quality_to_recognition",
+                      "native_usable_to_recognition", "native_detection_to_candidate")
+    _frame_metrics = ("wait", "detect_wait", "embed_wait", "detect", "embed", "age")
+
+    def _sample_window(self, camera):
+        # Called under _timing_lock. Camera names can change during the process lifetime.
+        if camera not in self._native_samples:
+            self._native_samples[camera] = (deque(maxlen=128), deque(maxlen=128))
+            if len(self._native_samples) > MAX_NATIVE_CAMERAS:
+                self._native_samples.popitem(last=False)
+        self._native_samples.move_to_end(camera)
+        return self._native_samples[camera]
+
+    def record_native_frame(self, camera, *, detect_wait_ms, detect_ms, embed_wait_ms,
+                            embed_ms, age_ms, faces, detect_blocker=None):
+        # One row per frame (there may be several faces). No identity, images or event IDs.
+        row = (detect_wait_ms + embed_wait_ms, detect_wait_ms, embed_wait_ms, detect_ms, embed_ms, age_ms)
+        if not all(math.isfinite(x) and x >= 0 for x in row):
+            return
+        with self._timing_lock:
+            blocker = detect_blocker if detect_blocker in (
+                "detect", "embed", "faces", "background", "yielded", "wakeup",
+                "shadow", "liveness", "model", "confirmation", "recognition") else None
+            self._sample_window(camera)[0].append((*row, blocker, faces))
+            if row[0] > 50:
+                self._clip_yield_until = time.monotonic() + 1.0
+
+    def record_native_quality(self, camera, grade):
+        if grade in ("distant", "weak", "ready"):
+            with self._timing_lock:
+                self._sample_window(camera)[1].append(grade)
+
+    def _pace_archive(self):
+        # Only the recorded clip worker yields. No frame, proof or live sample is discarded.
+        # Bound the pause even if other cameras remain busy indefinitely.
+        with self._timing_lock:
+            delay = min(0.04, self._clip_yield_until - time.monotonic())
+            if delay > 0:
+                self._clip_yields += 1
+        if delay > 0:
+            time.sleep(delay)
 
     def _record_recognition_timing(self, eid, st, source, live_capture):
         # Stream sessions reuse this clock field at session creation, including
@@ -703,7 +747,14 @@ class EventProcessor:
                 if resumed is not None and 0 < resumed <= elapsed:
                     rebound = elapsed - resumed
             # Keep all clocks aligned over the same 128 confirmations.
-            row = (elapsed, detection, quality, candidate, rebound)
+            def since_first(key):
+                offset = st.get(key)
+                if st.get("direct_local") and offset is not None and 0 <= offset <= elapsed:
+                    return elapsed - offset
+                return None
+            approach = detection - candidate if detection is not None and candidate is not None else None
+            row = (elapsed, detection, quality, candidate, rebound, since_first("first_seen_quality_offset"),
+                   since_first("first_usable_offset"), approach)
             timings = zip(self._native_stages, row)
             camera = st["camera"]
             with self._timing_lock:
@@ -731,7 +782,18 @@ class EventProcessor:
         with self._timing_lock:
             samples = {name: sorted(values) for name, values in self._timings.items() if values}
             native = {camera: list(values) for camera, values in self._native_live_timings.items()}
+            frames = {camera: (list(rows), list(grades))
+                      for camera, (rows, grades) in self._native_samples.items()}
+            pacing = {"active": self._clip_yield_until > time.monotonic(), "yields": self._clip_yields}
         report = summarize(samples)
+        report["native_frames"] = {
+            camera: {**summarize({name: sorted(row[i] for row in rows)
+                                  for i, name in enumerate(self._frame_metrics)}),
+                     "grades": dict(Counter(grades)), "over_50_ms": sum(row[0] > 50 for row in rows),
+                     "detection_blockers": dict(Counter(row[-2] for row in rows if row[1] > 50 and row[-2])),
+                     "multi_face_frames": sum(row[-1] > 1 for row in rows)}
+            for camera, (rows, grades) in frames.items()}
+        report["archive_pacing"] = pacing
         for index, stage in enumerate(self._native_stages):
             report[stage] = summarize({
                 camera: sorted(row[index] * 1000 for row in rows if row[index] is not None)
@@ -1033,7 +1095,8 @@ class EventProcessor:
             # association_frame checks the event/camera before AND after its
             # cropped, unannotated image request. No gallery match takes place.
             anchor_fetch_started = time.perf_counter()
-            image, reason = fetch_anchor(self.frigate, eid, st["camera"])
+            with self.engine.live_io() if hasattr(self.engine, "live_io") else nullcontext():
+                image, reason = fetch_anchor(self.frigate, eid, st["camera"])
             capture_emit(self, eid, st['camera'], 'anchor_fetch', accepted=image is not None,
                          attempts=st['snapshot_anchor_attempts'], reason=reason,
                          duration_ms=max(0, time.perf_counter() - anchor_fetch_started) * 1000)
@@ -1218,7 +1281,8 @@ class EventProcessor:
                 return
             st["live_fetches"] = st.get("live_fetches", 0) + 1
             with timing_stage(self, eid, "live_image_fetch"):
-                img = self.frigate.live_event_frame(eid)
+                with self.engine.live_io() if hasattr(self.engine, "live_io") else nullcontext():
+                    img = self.frigate.live_event_frame(eid)
             if img is None:
                 self.record_timing("snapshot_fetch", time.perf_counter() - fetch_started)
                 capture_emit(self, eid, st['camera'], 'snapshot_acquisition', source='secure_live_snapshot',
@@ -1292,13 +1356,15 @@ class EventProcessor:
         st["candidate_live"] = live_access
         st["attempts"] += 1
         st["context_frame"] = img
-        # Live access selects by ROI/quality before computing any embeddings.
+        # Keep the complete detection set for ambiguity tests. Recognition of a
+        # rejected face is unnecessary, including on non-access Frigate frames.
+        separate = (hasattr(self.engine, "detect_faces") and
+                    (live_access or getattr(self.engine, "supports_embedding_timing", False) is True))
+        generation = getattr(self.engine, "backend_generation", 0)
         with timing_stage(self, eid, "face_detection"):
-            found = (self.engine.detect_faces(img)
-                     if live_access and hasattr(self.engine, "detect_faces")
-                     else self.engine.faces(img))
+            found = self.engine.detect_faces(img) if separate else self.engine.faces(img)
         capture_emit(self, eid, st['camera'], 'detection_result', source=source,
-                     candidate_count=len(found), reason='detection_only' if live_access else 'detection_and_embedding')
+                     candidate_count=len(found), reason='detection_only' if separate else 'detection_and_embedding')
         if source == "live_camera" and any(
             other_eid != eid and other.get("camera") == st["camera"]
             and not other.get("ended") and not other.get("end_time")
@@ -1392,6 +1458,13 @@ class EventProcessor:
                     self._snapshot_reset(eid, st, "association_changed_during_processing")
         else:
             quality, face = max(usable, key=lambda item: item[0].score)
+            if separate:
+                with timing_stage(self, eid, "face_embedding"):
+                    self.engine.embed_face(img, face)
+                if generation != getattr(self.engine, "backend_generation", 0):
+                    capture_emit(self, eid, st['camera'], 'sample_rejected', source=source,
+                                 reason="inference_backend_changed")
+                    return
             self._process_face(eid, st, img, face, quality=quality, source=source)
 
     def _audit_writer(self):

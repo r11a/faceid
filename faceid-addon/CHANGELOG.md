@@ -1,3 +1,12 @@
+## 7.8.0 - Home Assistant multi-camera recognition pilot
+
+- Share GPU time between independent cameras. On eligible native FP16 devices a startup check compares synchronous outputs with a concurrent detector and an independent identity request. Unsupported configurations stay serial. A backend failure drains in-flight work before recovery.
+- Give live work time during Frigate image fetches and pace recorded analysis briefly when the live queue is busy. Filter non-access frames before calculating embeddings. Retain the full set of competing faces for subject-bound evidence.
+- Track one unambiguous local approach with focused checks at original pixel density between full scans. Resume full-frame detection on a miss or ambiguity and preserve the periodic full view. Use distance, pose and growth to time retries. No change to match thresholds, confirmations, liveness, door eligibility or Frigate settings.
+- Health shows camera timing, coverage of first-quality measurements, evidence of distant or weak faces, queue delays, background pacing and GPU overlap. Diagnostic clocks never contribute identity evidence.
+- Replay fixed video locally with the developer tool in docs/offline-replay.md. The optional INT8 comparison is offline only. No quantized model or calibration data is installed in the add-on.
+- Back up before upgrading. This is a recognition pilot. Keep the 7.7.0 access precautions and verify field results before relying on it for entry. Access1 requires compatible camera-pool support and explicit per-camera approval. Roll back through the Home Assistant backup if needed.
+
 ## 7.7.0 - Home Assistant local recognition pilot
 
 - Integrates the 7.6.21 HA test build. A new person taking a recognized person's place can start an independent event on the first qualifying image. Existing match thresholds and confirmation requirements stay in force.

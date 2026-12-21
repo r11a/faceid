@@ -24,6 +24,20 @@ function resources(values) {
 }
 
 describe("actual health contract", () => {
+  it("separates camera wait, coverage and automatic GPU activity with no fabricated matches", () => {
+    const duration = {samples: 6, p50_ms: 430, p95_ms: 560};
+    resources({health: { engine: {scheduler: {overlap: {enabled:true,pairs:7}}},
+      performance: { native_frames: {
+        Axis: { wait: duration, grades:{distant:8,ready:2} },
+        Face: { wait: {samples:1,p50_ms:0,p95_ms:99}, grades:{} }
+      }, native_detection_to_recognition: {Axis:duration},
+      native_first_quality_to_recognition: {Axis:{samples:1,p95_ms:263}}
+    }}, "system-report": {}});
+    const html = renderToStaticMarkup(<HealthPage />);
+    for (const v of ["תזמון GPU אוטומטי", "רוב הפנים רחוקות", "המתנה למנוע בעומס",
+      "ממתין לזיהוי ראשון", "263 ms", "1 מתוך 6", "חישובים חופפים בין מצלמות מאז ההפעלה · 7"]) expect(html).toContain(v);
+    expect(html).not.toContain("NaN");
+  });
   it("names damaged people and offers the way out of damaged camera settings", async () => {
     resources({ health: {}, "system-report": {} });
     expect(renderToStaticMarkup(<HealthPage />)).not.toContain("פגו");

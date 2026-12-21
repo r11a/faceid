@@ -26,6 +26,46 @@ const FALLBACK_LABELS = {
   openvino_cpu_runtime_failed: "מנוע OpenVINO במעבד הפסיק לפעול במהלך הזיהוי",
 };
 
+function NativeSummary({ performance = {}, scheduler }) {
+  const frames = Object.entries(performance.native_frames || {});
+  if (!frames.length) return null;
+  const overlap = scheduler?.overlap;
+  const ms = n => Number.isFinite(n) ? Math.round(n) + " ms" : "—";
+  return <Panel>
+    <div className="panel-heading"><h2>זיהוי לפי מצלמה</h2>
+      <small>{overlap?.enabled ? "תזמון GPU אוטומטי" : "תזמון רגיל"}</small></div>
+    <div className="metrics-grid compact">{frames.map(([camera, row]) => {
+      const time = performance.native_detection_to_recognition?.[camera];
+      const { ready = 0, distant = 0, weak = 0 } = row.grades || {};
+      const grades = ready + distant + weak;
+      const notes = [];
+      if (grades >= 5 && distant > grades / 2) notes.push("רוב הפנים רחוקות");
+      if (grades >= 5 && weak > grades / 2) notes.push("כדאי לבדוק זווית ותאורה");
+      if (row.wait?.samples >= 5 && row.wait.p95_ms > 50) notes.push("המתנה למנוע בעומס");
+      if (!notes.length) notes.push(time ? "חציון מגילוי עד זיהוי" : "ממתין לזיהוי ראשון");
+      return <Metric key={camera} label={camera} value={ms(time?.p50_ms)} note={notes.join(" · ")} />;
+    })}</div>
+    <details><summary>פירוט זמנים ועומס</summary>
+      <p>חציון מגילוי עד אישור. פירוט העומס מבוסס על עד 128 תמונות אחרונות לכל מצלמה. ההמתנה לגלאי עשויה להתחיל לפני בחירת התמונה.</p>
+      {overlap?.enabled && <p>חישובים חופפים בין מצלמות מאז ההפעלה · {overlap.pairs || 0}</p>}
+      <p>השהיות קצרות של ניתוח הקלטות לטובת זיהוי חי · {performance.archive_pacing?.yields || 0}</p>
+      {frames.map(([camera, row]) => {
+        const before = performance.native_detection_to_candidate?.[camera];
+        const quality = performance.native_first_quality_to_recognition?.[camera];
+        const total = performance.native_detection_to_recognition?.[camera]?.samples || 0;
+        const { ready = 0, distant = 0, weak = 0 } = row.grades || {};
+        return <div key={camera} className="setting-row"><div><b>{camera} · {row.wait?.samples || 0} תמונות</b>
+          <span>המתנה למנוע P95 {ms(row.wait?.p95_ms)} · לגלאי {ms(row.detect_wait?.p95_ms)} · לזהות {ms(row.embed_wait?.p95_ms)}</span>
+          <span>חציון חישוב · גילוי {ms(row.detect?.p50_ms)} · זהות {ms(row.embed?.p50_ms)}</span>
+          <span>דגימות פנים · {distant} רחוקות · {weak} חלשות · {ready} איכותיות</span>
+          <span>חציון עד להתאמה הראשונה {ms(before?.p50_ms)} · {before?.samples || 0} מתוך {total} זיהויים</span>
+          <span>מהתמונה האיכותית הראשונה עד אישור P95 {ms(quality?.p95_ms)} · {quality?.samples || 0} מתוך {total} זיהויים</span>
+        </div></div>;
+      })}
+    </details>
+  </Panel>;
+}
+
 function NativeTiming({ camera, timing, performance }) {
   const detection = performance.native_detection_to_recognition?.[camera];
   const quality = performance.native_quality_to_recognition?.[camera];
@@ -86,6 +126,7 @@ export function HealthPage({ session } = {}) {
     <PageHeader eyebrow="תקינות" title="תקינות המערכת" description={checks.every(([, ok]) => ok) ? "כל הרכיבים תקינים" : "יש רכיבים שדורשים בדיקה"} actions={<button className="button secondary" onClick={() => { health.reload(); report.reload(); }}><RefreshCw />בדיקה מחדש</button>} />
     <div className="metrics-grid"><Metric icon={Gauge} label="תור בדיקה" value={h.queue || 0} note="תמונות ממתינות לאישור" tone={h.queue > 100 ? "amber" : "green"} /><Metric icon={Activity} label="בעיבוד עכשיו" value={h.processing || 0} note={`${h.open_events || 0} אירועים פתוחים`} tone="turquoise" /><Metric icon={Users} label="אנשים" value={h.persons || 0} note="גלריות פעילות" tone="purple" /><Metric icon={Database} label="עבודות רקע" value={h.pending_jobs?.length || h.pending_jobs || 0} note="פעולות ארוכות שנשמרות" tone="amber" /></div>
     <Panel className="health-list"><div className="panel-heading"><div><span className="eyebrow">שירותים</span><h2>בדיקת חיבורים</h2></div></div>{checks.map(([name, ok, note]) => <div className="health-row" key={name}><span className={ok ? "good" : "bad"}>{ok ? <CheckCircle2 /> : <AlertTriangle />}</span><div><b>{name}</b><small>{note}</small></div><Badge tone={ok ? "success" : "danger"}>{ok ? "תקין" : "דורש טיפול"}</Badge></div>)}{h.camera_settings_damaged && <button className="button danger-ghost" onClick={startCamerasOver}>התחלה מחדש של הגדרות המצלמות</button>}</Panel>
+    <NativeSummary performance={h.performance} scheduler={engine.scheduler} />
     <Panel><details><summary>מדידות מהירות ומנוע</summary><p>InsightFace {engine.runtime?.insightface || "—"} · {engine.model_pack || "—"} · {provider || "לא דווח"}{engine.native_precision && ` · ${engine.native_precision === "f16" ? "FP16" : engine.native_precision === "f32" ? "FP32" : engine.native_precision}`}</p><div className="metrics-grid compact"><Metric label="עיבוד תמונה — חציון" value={engine.inference?.p50_ms == null ? "—" : `${Math.round(engine.inference.p50_ms)} ms`} /><Metric label="עיבוד תמונה — P95" value={engine.inference?.p95_ms == null ? "—" : `${Math.round(engine.inference.p95_ms)} ms`} note={`${engine.inference?.samples || 0} מדידות · ${engine.inference?.failures || 0} שגיאות`} /><Metric label="המתנת תמונות בתור — P95" value={h.performance?.snapshot_queue_wait?.p95_ms == null ? "—" : `${Math.round(h.performance.snapshot_queue_wait.p95_ms)} ms`} /><Metric label="קליפים בתור נפרד" value={h.performance?.clip_queue ?? "—"} />{Object.entries(h.performance?.native_live_to_recognition || {}).map(([camera, timing]) => <NativeTiming key={camera} camera={camera} timing={timing} performance={h.performance} />)}{[["native_model_wait", "המתנה למנוע"], ["native_model_compute", "חישוב במנוע"]].map(([key, label]) => {
       const timing = h.performance?.[key];
       return timing?.samples ? <Metric key={key} label={`זיהוי מקומי · ${label}`} value={`${Math.round(timing.p50_ms)} ms`} note={`חציון לפריים · P95 ${Math.round(timing.p95_ms)} ms · ${timing.samples} מדידות`} /> : null;

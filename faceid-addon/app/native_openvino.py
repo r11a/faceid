@@ -2,6 +2,7 @@
 from copy import copy
 from functools import partial
 from importlib.util import find_spec
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 import time
@@ -88,8 +89,10 @@ class NativeSession:
             batch = self.input.partial_shape[0]
             self.fixed_single = batch.is_static and batch.get_length() == 1
 
-        # One synchronous request per static detector. The engine serializes
-        # inference. Borrow input only for this call and own each output once.
+        # One request per static model. Only an engine that validated the
+        # independent requests at startup may opt into asynchronous dispatch.
+        self.static_shape = tuple(shape) if shape is not None else None
+        self.async_mode = False
         self.request = None
         if shape is not None and len(self.outputs) == 9 and hasattr(self.compiled, "create_infer_request"):
             self.request = self.compiled.create_infer_request()
@@ -110,7 +113,13 @@ class NativeSession:
 
         def infer(batch):
             inputs = {self.input: batch}
-            if self.request is not None:
+            if self.async_mode:
+                # The caller owns this model's slot until the output copy.
+                # A different camera can run the other model while we wait.
+                self.request.start_async(inputs, share_inputs=True)
+                self.request.wait()
+                result = self.request.results
+            elif self.request is not None:
                 try:
                     result = self.request.infer(inputs, share_inputs=True, share_outputs=True)
                 except (TypeError, NotImplementedError):
@@ -132,6 +141,49 @@ class NativeSession:
             if self.on_failure is not None:
                 self.on_failure()
             raise
+
+
+def prepare_overlap(models, around_detector=None):
+    """Validate bounded detector + embedding pairs before enabling overlap.
+
+    Probe dedicated requests only. If the runtime lacks support, keep every
+    warmed synchronous session intact, without attempting any identity calls.
+    """
+    try:
+        sessions = [models[name].session for name in ("detection", "recognition")]
+        if around_detector is not None:
+            sessions.append(around_detector.session)
+        if any(type(s) is not NativeSession or not s.static_shape or not s.fixed_single
+               or not s.device.startswith("GPU") or s.device != sessions[0].device
+               or s.precision != "f16" for s in sessions):
+            return False
+        requests = [s.compiled.create_infer_request() for s in sessions]
+        if len(set(map(id, requests))) != len(sessions):
+            return False
+        inputs = [{s.input: np.zeros(s.static_shape, dtype=np.float32)} for s in sessions]
+        reference = [req.infer(feed, share_outputs=False) for req, feed in zip(requests, inputs)]
+        for detector in (0, 2) if around_detector is not None else (0,):
+            # Always join both requests, including partial submission errors.
+            first, second = requests[detector], requests[1]
+            first.start_async(inputs[detector], share_inputs=True)
+            try:
+                second.start_async(inputs[1], share_inputs=True)
+                second.wait()
+            finally:
+                first.wait()
+            for idx in (detector, 1):
+                result = requests[idx].results
+                for port in sessions[idx].output_ports.values():
+                    if not np.isfinite(result[port]).all() or not np.array_equal(result[port], reference[idx][port]):
+                        raise ValueError("OpenVINO asynchronous output mismatch")
+        for s, req in zip(sessions, requests):
+            s.request = req
+            s.async_mode = True
+        return True
+    except Exception as error:
+        logging.getLogger("faceid.engine").warning(
+            "OpenVINO request pair unavailable (%s), keeping serial inference", type(error).__name__)
+        return False
 
 
 def live_detector(detector):
