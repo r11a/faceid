@@ -1,3 +1,12 @@
+## 7.8.1 - Home Assistant live recognition pilot
+
+- Allow the required-liveness path to schedule one bounded follow-up on the GPU after an eligible live observation. Two individual live checks, current frame admission and existing identity requirements still apply.
+- For a distant, unambiguous local approach, retain one fresh successor during embedding. A split still clears all previous votes. A similarity reset can earn a single new retry without associating two identities.
+- Queue Frigate snapshots with their parent event in a single transaction. Check current eligibility without scanning unrelated clip queues. Preserve delayed retries and recover durable jobs when the memory queue fills.
+- Separate retention work from ordered history writes, check retained images in indexed batches and guard the finalizer against waiting for work that needs the same event lock.
+- No recognition or camera thresholds, entry permissions, camera configuration, or installed detector models are changed. Frigate settings are site-specific and are never rewritten by this release. Recording and export remain under the operator's control.
+- Back up before upgrading. Keep the 7.7.0 and 7.8.0 access precautions. Verify under representative load before using this pilot for physical entry.
+
 ## 7.8.0 - Home Assistant multi-camera recognition pilot
 
 - Share GPU time between independent cameras. On eligible native FP16 devices a startup check compares synchronous outputs with a concurrent detector and an independent identity request. Unsupported configurations stay serial. A backend failure drains in-flight work before recovery.

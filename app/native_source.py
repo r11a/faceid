@@ -304,6 +304,7 @@ class Watcher:
         self.source, self.camera, self.url = source, camera, url
         self.shadow = event_sources.camera_source(profile) != event_sources.NATIVE
         self.local_only = profile.get("liveness_mode") == "local_only"
+        self.pad_required = profile.get("liveness_mode") == "required"
         self.fps = float(profile.get('trigger_fps') or TRIGGER_FPS)
         self.rewake_seconds = float(profile.get('rewake_seconds') or 0)
         self.roi = profile.get('roi') or [0.0, 0.0, 1.0, 1.0]
@@ -316,6 +317,7 @@ class Watcher:
         self._single_frame = False
         self._vote_sizes = deque(maxlen=16)
         self._vote_shape = None
+        self._approach_frame = None  # one borrowed decoded frame, consumed by the next detection only
         self._approach = None  # Only a clock + box, never identity evidence.
         self.people = []
         self.empty_since = None     # no face and no missing picture since then: the slow idle rate
@@ -650,6 +652,7 @@ class Watcher:
         """No new frame this turn: after STALE_SECONDS the stream counts as unavailable."""
         self.empty_since = None
         self.missing_frame = True
+        self._approach_frame = None
         self._approach = None
         reference = self.last_frame_at if self.last_frame_at is not None else self.started_at
         if reference is None:
@@ -695,6 +698,7 @@ class Watcher:
 
     def end(self, reason, now=None):
         """End every open sighting on this camera (stream lost, camera changed, error)."""
+        self._approach_frame = None
         self.empty_since = self.empty_seconds = None
         self._approach = None
         for person in self.people:
@@ -778,6 +782,25 @@ class Watcher:
         return (type(pts) in (int, float) and type(self.last_pts) in (int, float)
                 and math.isfinite(pts) and 0 < self.last_pts < pts)
 
+    def _follows_last(self, record):
+        return (record['generation'] == self.last_frame[0] and record['sequence'] > self.last_frame[1]
+                and 0 < record['arrived'] - self.last_frame_at <= .70 and self._newer_pts(record))
+
+    def _approach_successor(self, record):
+        """Borrow one decoded frame before a slow embed can skip a distant walker's turn."""
+        if (not self._single_frame or len(self.people) != 1 or not record.get('whole_picture', True)
+                or not hasattr(type(self.reader), 'record_is_current') or not hasattr(type(self.reader), 'frame_key')):
+            return None
+        person = self.people[0]
+        if (person.priority_used or person.settled or not person.event
+                or person.bbox[2] - person.bbox[0] >= ANCHOR_STRONG_MIN_FACE_PX
+                or self.reader.frame_key() in (None, self.last_frame)):
+            return None
+        successor = self.reader.frame_record()
+        if successor and successor['image'].shape == record['image'].shape and self._follows_last(successor):
+            return successor
+        return None
+
     def _local_region(self, record):
         """One focused look between whole scans, after waiting for the detector.
 
@@ -809,6 +832,7 @@ class Watcher:
 
     def _detect(self, engine, *, confirming=False):
         backend_generation = None
+        held, self._approach_frame = self._approach_frame, None
 
         def admit(record):
             nonlocal backend_generation
@@ -822,11 +846,14 @@ class Watcher:
         if (confirming and self.last_frame and self.last_pts is not None and self._single_frame
                 and len(self.people) == 1 and self._priority_candidates()
                 and hasattr(type(self.reader), 'record_is_current')):
-            candidate = self.reader.frame_record()
-            if (candidate and candidate['generation'] == self.last_frame[0]
-                    and candidate['sequence'] > self.last_frame[1]
-                    and 0 < candidate['arrived'] - self.last_frame_at <= .70
-                    and self._newer_pts(candidate)):
+            candidate = None
+            if (held and held[0] == self.people[0].event and held[1] == self.last_frame
+                    and 0 <= self.source.clock() - held[2]['arrived'] <= .50
+                    and self.reader.record_is_current(held[2])):
+                candidate = held[2]
+            if candidate is None:
+                candidate = self.reader.frame_record()
+            if candidate and self._follows_last(candidate):
                 preferred = candidate
         queued = time.perf_counter()
         live_work = getattr(engine, 'live_work', None)
@@ -864,6 +891,7 @@ class Watcher:
         return record, faces, backend_generation
 
     def _dispatch_detection(self, record, faces, backend_generation, engine, now):
+        self._approach_frame = None
         generation = getattr(self.reader, 'generation', record['generation'] if record else None)
         current_backend = getattr(engine, 'backend_generation', 0)
         if self.last_frame is not None and self.last_frame[0] != generation:
@@ -895,9 +923,7 @@ class Watcher:
         if (record.get('whole_picture', True) and self._gpu_trial()
                 and self._single_frame and len(self.people) == len(faces) == 1
                 and not self.missing_frame and self.last_frame and self.last_frame_at is not None
-                and self._vote_shape == record['image'].shape[:2]
-                and record['generation'] == self.last_frame[0] and record['sequence'] > self.last_frame[1]
-                and self._newer_pts(record) and 0 < record['arrived'] - self.last_frame_at <= .70):
+                and self._vote_shape == record['image'].shape[:2] and self._follows_last(record)):
             predecessor = self.last_frame[1]
         self.last_frame = (record['generation'], record['sequence'])
         self.last_pts = record.get('pts_ms')
@@ -915,12 +941,16 @@ class Watcher:
             if self._vote_shape != shape:
                 self._vote_sizes.clear()
                 self._vote_shape = shape
+            successor = None
             if self._gpu_trial():
                 record = dict(record, focus_px=self._focus_px(),
                               local_predecessor=predecessor if self._single_frame and len(self.people) == 1 else None)
+                successor = self._approach_successor(record)
             with resource_camera_tag(self.camera):
                 self.source.observations.local_frame(self.camera, self.reader, record, faces)
             if self._gpu_trial() and len(self.people) == 1 and self._single_frame:
+                if successor and self._pending(self.people[0]):
+                    self._approach_frame = self.people[0].event, self.last_frame, successor
                 st = self._event_state(self.people[0])
                 if st.get('retry_at') == record['arrived']:
                     # One replacement burst, with priority only if the new
@@ -939,6 +969,30 @@ class Watcher:
         samples = self._vote_sizes.copy()
         target = round(.90 * median(samples)) if len(samples) >= 3 else 2 * self.min_face_px
         return min(ANCHOR_STRONG_MIN_FACE_PX, max(32, self.min_face_px, target))
+
+    def _pad_followup(self):
+        """Give one fresh, subject-bound live sample a bounded follow-up.
+
+        Scheduling hint only. Never retain an image, change the required
+        number of frames or reuse evidence after an observation reset.
+        """
+        if (self.missing_frame or not self._single_frame or len(self.people) != 1
+                or not self.last_frame or self.last_frame_at is None
+                or self.last_frame[0] != getattr(self.reader, 'generation', None)
+                or self.last_backend_generation != getattr(self.source.processor.engine, 'backend_generation', 0)
+                or not 0 <= self.source.clock() - self.last_frame_at <= STALE_SECONDS):
+            return []
+        person = self.people[0]
+        if not person.event or not person.streak or person.settled or person.priority_used:
+            return []
+        state = self._event_state(person)
+        pad = state.get('liveness') or {}
+        if (state.get('direct_local') and not state.get('done') and not state.get('local_only')
+                and state.get('local_sample_at') == self.last_frame_at
+                and pad.get('mode') == 'required' and pad.get('state') == 'pending'
+                and state.get('liveness_subject') and state.get('stream_samples')):
+            return [person]
+        return []
 
     def run(self):
         clock = self.source.clock
@@ -975,13 +1029,22 @@ class Watcher:
                     if 0 <= age < ABSENCE_MAX_GAP:
                         continuity_in = max(0.0, ABSENCE_MAX_GAP - age - 0.55)
                 live_work = getattr(engine, 'live_work', None)
+                pad_turn = nullcontext()
                 if trial:
                     work = trial(continuity_in=continuity_in, pending=bool(candidates), motion=self._motion_wake)
-                elif confirming and live_work:
-                    work = live_work()   # a sample: other cameras' wake-up checks wait their bounded turn
                 else:
-                    work = nullcontext()
-                with work:
+                    work = live_work() if confirming and live_work else nullcontext()
+                    # 7.8.1: a required-PAD camera used to return to the back
+                    # of the queue between detection and embedding. Share the
+                    # existing bounded GPU handoff, keeping the live reservation
+                    # and latest-frame admission. The first scan stays WAKEUP.
+                    if (self.pad_required and not self.shadow and self._on_gpu()
+                            and (not self.people or confirming)):
+                        schedule = getattr(engine, 'local_gpu_work', None)
+                        if schedule:
+                            candidates = self._pad_followup() if confirming else []
+                            pad_turn = schedule(pending=bool(candidates))
+                with work, pad_turn:
                     if key is not None and key != self.last_frame:
                         try:
                             record, faces, backend_generation = self._detect(engine, confirming=confirming)
@@ -1198,6 +1261,10 @@ class NativeSource:
                 watcher = Watcher(self, camera, url, profile)
                 with self.lock:
                     self.watchers[camera] = watcher
+            else:
+                # Scheduling only. Changing between advisory and required
+                # must not restart the reader or interrupt a held visit.
+                watcher.pad_required = profile.get('liveness_mode') == 'required'
             if self.running.is_set() and watcher.thread is None:
                 watcher.thread = threading.Thread(target=watcher.run, daemon=True,
                                                   name=f'faceid-native-{_slug(camera)}')

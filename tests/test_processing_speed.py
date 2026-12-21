@@ -122,6 +122,55 @@ class ProcessingSpeedTests(unittest.TestCase):
         processor._process('retry')
         self.assertEqual(len(calls), 2)
 
+    def test_snapshot_can_arrive_before_the_async_history_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self.processor()
+            p.audit = AuditStore(Path(tmp) / 'audit.db')
+            writes = []
+            p._audit_later = lambda fn, *args, **kw: writes.append(lambda: fn(*args))
+            p.events['first'] = p._new_event_state('first', 'front', start_time=12)
+            self.assertTrue(p._enqueue_job('first'))
+            self.assertTrue(p._enqueue_job('first'))
+            self.assertEqual(p.queue.qsize(), 1)
+            self.assertEqual(p.audit.pending_jobs()[0]['start_ts'], 12)
+            for write in writes:
+                write()
+            p._dispatch_pending_jobs()
+            self.assertEqual(p.queue.qsize(), 1)
+
+    def test_live_dispatch_does_not_scan_clips_or_revive_delayed_or_erased_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self.processor()
+            p.audit = AuditStore(Path(tmp) / 'audit.db')
+            for key in ('final', 'erased', 'later', 'new'):
+                p.events[key] = p._new_event_state(key, 'front')
+            p.audit.finalize('final', 'unknown')
+            p.audit._erase('erased')
+            p.audit.queue_job('later', 'snapshot')
+            p.audit.retry_job('later', 'snapshot', 'busy', delay=60)
+            p.audit.pending_jobs = Mock(side_effect=AssertionError('scanned the backlog'))
+            for key in ('final', 'erased', 'later'):
+                self.assertFalse(p._enqueue_job(key))
+            self.assertTrue(p._enqueue_job('new'))
+            self.assertEqual(p.queue.qsize(), 1)
+            self.assertEqual(p.queue.get_nowait()['eid'], 'new')
+
+    def test_full_memory_queue_keeps_snapshot_durable_and_camera_bound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self.processor()
+            p.audit = AuditStore(Path(tmp) / 'audit.db')
+            p.queue.maxsize = 1
+            for key in ('first', 'waiting'):
+                p.events[key] = p._new_event_state(key, 'front')
+            self.assertTrue(p._enqueue_job('first'))
+            self.assertFalse(p._enqueue_job('waiting'))
+            self.assertFalse(p.audit.queue_snapshot('waiting', 'other', 1))
+            p._process = lambda _: None
+            p._work_once(p.queue)
+            p._dispatch_pending_jobs()
+            self.assertEqual(p.queue.get_nowait()['eid'], 'waiting')
+            self.assertEqual(p.audit.pending_jobs()[0]['camera'], 'front')
+
     def test_persisted_clip_backlog_does_not_hide_live_snapshot_jobs(self):
         with tempfile.TemporaryDirectory() as tmp:
             processor = self.processor()

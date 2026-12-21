@@ -1309,10 +1309,10 @@ class StreamObservations:
                         and previous_vote[1] == s['track'] and not motion_event
                         and usable[0][1].score >= .65):
                     vote = previous_vote[1:]
-            trace = {} if single and getattr(self.processor,'timing_diagnostics',False) is True else None
+            trace = {} if single else None
             tracks,expired=tracker.update([f for f,_ in usable], record['arrived'], motion_track=motion_track,
                                           vote=vote, diagnostics=trace)
-            if trace and trace.get('reason') != 'matched':
+            if trace and trace.get('reason') != 'matched' and getattr(self.processor,'timing_diagnostics',False) is True:
                 _LOGGER.info('Local association camera=%s sequence=%s reason=%s similarity=%s vote_similarity=%s',
                              camera, record['sequence'], trace['reason'], trace.get('similarity'), trace.get('vote_similarity'))
             self._retire_sightings(camera, expired)
@@ -1404,6 +1404,21 @@ class StreamObservations:
                         and self._box_face(camera,s,tracks,record,found_count) is not None):
                     self.note(s,'face_track_rebound')
                 else:
+                    # A lone walker can change pose between a distant vote
+                    # and its follow-up. Discard that vote unconditionally.
+                    # Reuse the one-shot retry budget for the new track, not
+                    # the prior identity. No priority on competition or gaps.
+                    st = s['st']
+                    if (trace and trace.get('reason') == 'similarity' and not motion_event
+                            and st.get('local_only') and 'retry_at' not in st
+                            and record.get('local_predecessor') is not None
+                            and len(previous) == 1 and s['track'] in previous
+                            and st['decision'].observations
+                            and st['decision'].observations[-1]['status'] == 'recognized_candidate'):
+                        st['retry_at'] = record['arrived']
+                        if getattr(self.processor, 'timing_diagnostics', False) is True:
+                            _LOGGER.info('Local retry camera=%s sequence=%s reason=track_similarity',
+                                         camera, record['sequence'])
                     self.reset(s,'face_track_changed')
             if s['track'] is None:
                 if s.get('direct_local') and s['st']['attempts']:

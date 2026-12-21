@@ -536,6 +536,136 @@ class NativeLatencyTests(unittest.TestCase):
         self.assertTrue(.04 <= now[0] < .065)
         self.assertFalse(self.p.performance()['native_live_to_recognition'])
 
+    def _delayed_first_vote(self, *, match=True, second=False, whole=True):
+        """A new frame arrives during detection, then two more during the embed."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import numpy as np
+        w = self._gpu_watcher()
+        start = time.monotonic()
+        now = [start + .18]
+        w.source.clock = lambda: now[0]
+        def frame(n):
+            return dict(sequence=n, generation=1, arrived=start + (n-1)*.14, pts_ms=1000+n*140,
+                        image=np.full((100,640,3),n,np.uint8), whole_picture=whole)
+        class Reader(SimpleNamespace):
+            def record_is_current(self, record):
+                return self.generation == record['generation'] and 0 <= now[0]-record['arrived'] < 1
+            def frame_key(self):
+                return self.generation, self.current['sequence']
+            def frame_record(self):
+                return self.current
+        self.reader = w.reader = Reader(generation=1, current=frame(2), gpu_decoding=True)
+        self.m.native.reader.return_value = self.reader
+        def slow_embed(image, face):
+            now[0] = start + .45
+            self.reader.current = frame(4)
+            return face
+        self.engine.embed_face = slow_embed
+        if not match:
+            self.gallery.match_candidates.return_value = []
+        self.m._quality = lambda *a: replace(self.good, face_px=38)
+        faces = [self.face(1, bbox=[15,10,53,82])]
+        if second:
+            faces.append(self.face(1, bbox=[300,10,342,82], other=True))
+        with patch('time.monotonic', side_effect=lambda:now[0]):
+            w._dispatch_detection(frame(1), faces, 0, self.engine, now[0])
+        self.engine.detect_frame_record = Mock(return_value=(None, []))
+        return w, now, frame
+
+    def test_far_walker_next_frame_is_selected_before_slow_embedding_only_once(self):
+        w, now, frame = self._delayed_first_vote()
+        self.assertTrue(w._priority_candidates())
+        w._detect(self.engine, confirming=True)
+        preferred = self.engine.detect_frame_record.call_args.kwargs['preferred']
+        self.assertEqual(preferred['sequence'], 2)
+        self.assertTrue(self.engine.detect_frame_record.call_args.kwargs['admit'](preferred))
+        w._detect(self.engine, confirming=True)
+        self.assertEqual(self.engine.detect_frame_record.call_args.kwargs['preferred']['sequence'], 4)
+        self.assertFalse(self.m.sessions[w.active]['st']['done'])
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_held_approach_never_beats_a_fresh_frame_after_its_deadline(self):
+        w, now, frame = self._delayed_first_vote()
+        now[0] += .22
+        self.reader.current = frame(5)
+        w._detect(self.engine, confirming=True)
+        self.assertEqual(self.engine.detect_frame_record.call_args.kwargs['preferred']['sequence'], 5)
+
+    def test_distant_approach_needs_an_independent_matching_face_in_the_held_frame(self):
+        from unittest.mock import patch
+        w, now, frame = self._delayed_first_vote()
+        st = self.m.sessions[w.active]['st']
+        self.assertFalse(st['done'])
+        def detect(reader, *, admit, preferred):
+            self.assertTrue(admit(preferred))
+            self.assertEqual(preferred['sequence'], 2)
+            face = self.face(2, bbox=[22,10,61,82])
+            return dict(preferred, buffered_followup=True), [face]
+        self.engine.detect_frame_record = detect
+        with patch('time.monotonic', side_effect=lambda:now[0]):
+            record, faces, gen = w._detect(self.engine, confirming=True)
+            w._dispatch_detection(record, faces, gen, self.engine, now[0])
+        self.assertTrue(st['done'])
+        self.assertEqual(st['final_decision'].confirmations, 2)
+        self.assertEqual(w.wakes, 1)
+        self.assertTrue(self.integration._queue.empty())
+        self.p._publish_recognition.assert_not_called()
+
+    def test_approach_reference_is_dropped_on_generation_change(self):
+        w, now, frame = self._delayed_first_vote()
+        self.assertIsNotNone(w._approach_frame)
+        self.reader.generation += 1
+        self.reader.current = dict(frame(4), generation=2)
+        w._detect(self.engine, confirming=True)
+        self.assertNotIn('preferred', self.engine.detect_frame_record.call_args.kwargs)
+        self.assertIsNone(w._approach_frame)
+        self.assertFalse(self.m.sessions[w.active]['st']['done'])
+
+    def test_approach_hold_excludes_partial_frames(self):
+        w, now, frame = self._delayed_first_vote(whole=False)
+        self.assertIsNone(w._approach_frame)
+        w._detect(self.engine, confirming=True)
+        self.assertEqual(self.engine.detect_frame_record.call_args.kwargs['preferred']['sequence'], 4)
+
+    def test_approach_hold_excludes_competing_people(self):
+        w, now, frame = self._delayed_first_vote(second=True)
+        self.assertIsNone(w._approach_frame)
+        w._detect(self.engine, confirming=True)
+        self.assertNotIn('preferred', self.engine.detect_frame_record.call_args.kwargs)
+
+    def test_unmatched_approach_does_not_reserve_a_followup(self):
+        w, now, frame = self._delayed_first_vote(match=False)
+        w._detect(self.engine, confirming=True)
+        self.assertNotIn('preferred', self.engine.detect_frame_record.call_args.kwargs)
+
+    def test_local_similarity_split_gets_one_priority_retry_and_keeps_no_votes(self):
+        w = self._gpu_watcher()
+        self.p.timing_diagnostics = False
+        self._deliver_local(w, 1, 12)
+        person = w.people[0]
+        person.checks, person.priority_used = 4, True
+        before = self.m.sessions[w.active]['track']
+        original = self.face
+        self.face = lambda n,bbox: original(n, bbox=bbox, other=True)
+        self._deliver_local(w, 2, 15)
+        state = self.m.sessions[w.active]['st']
+        self.assertNotEqual(before, self.m.sessions[w.active]['track'])
+        self.assertFalse(state['done'])
+        self.assertEqual(len(state['decision'].observations), 1)
+        self.assertEqual(w._priority_candidates(), [person])
+        person.priority_used = True
+        self.face = original
+        self._deliver_local(w, 3, 19)
+        self.assertFalse(w._priority_candidates())
+        self.assertFalse(state['done'])
+        self.assertEqual(len(state['decision'].observations), 1)
+        self._deliver_local(w, 4, 24)
+        self.assertTrue(state['done'])
+        self.assertEqual(state['final_decision'].confirmations, 2)
+        self.assertTrue(self.integration._queue.empty())
+        self.p._publish_recognition.assert_not_called()
+
     def test_confirmation_without_mqtt_preserves_access_submission(self):
         self.use_native()
         self.m.online = False
