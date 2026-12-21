@@ -223,6 +223,14 @@ export function PeoplePage({ navigate, session }) {
     try { setProfile({ loading: false, person, data: await api(`persons/${person.slug}/profile?timezone=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)}`) }); }
     catch (error) { toast(error.message, "error"); setProfile(null); }
   };
+  const opened = React.useRef(false);
+  useEffect(() => {
+    if (opened.current || !users.data?.users) return;
+    opened.current = true;
+    const slug = new URLSearchParams((globalThis.location?.hash || "").split("?")[1]).get("profile");
+    const target = users.data.users.find(p => p.slug === slug);
+    if (slug && target) void open(target);
+  }, [users.data]);
   if (users.loading) return <Loading />;
   if (users.error) return <ErrorState error={users.error} retry={users.reload} />;
   return <section className="people-workspace">
@@ -231,7 +239,7 @@ export function PeoplePage({ navigate, session }) {
     <div className={`people-management-grid people-view-${view}`}>{(users.data?.users || []).map((person) => <Panel className={`managed-person ${person.watchlist === "black" ? "blacklist-outline" : ""}`} key={person.slug}><button className="person-main" onClick={() => open(person)}><PersonAvatar person={person} className="large" /><div><h2>{person.name}{person.favorite && <Star className="favorite" />}</h2><Badge tone={person.state === "ready" ? "success" : person.state === "review" ? "warning" : "info"}>{person.state_label}</Badge>{person.quality_label && <small className="person-quality-advice">{person.quality_label}</small>}{person.watchlist === "black" && <Badge tone="danger">רשימה שחורה</Badge>}{person.watchlist === "white" && <Badge tone="neutral">רשימה לבנה</Badge>}<p><MapPin />{person.statistics?.last_camera ? `${person.statistics.last_camera} · ${relativeTime(person.statistics.last_seen)}` : "לא נראה עדיין"}</p></div></button><div className="person-mini-stats"><span><b>{person.statistics?.today || 0}</b>אירועים היום</span><span className="person-reference-count"><b>{person.count}</b>תמונות ייחוס</span></div><div className="card-actions"><button className="button secondary" onClick={() => open(person)}>אירועים</button><ActionsMenu label={`אפשרויות עבור ${person.name}`}><button onClick={() => setEditor(person)}>עריכת אדם</button><button onClick={() => favorite(person)}><Star className={person.favorite ? "favorite" : ""} />{person.favorite ? "הסר ממועדפים" : "הוסף למועדפים"}</button></ActionsMenu></div></Panel>)}</div>
     {!users.data?.users?.length && <Empty icon={Users} title="הגלריה עדיין ריקה" text="הוסף אדם ראשון. האשף יסביר אילו תמונות טובות לזיהוי." action={<button className="button primary" onClick={create}><Plus />התחלה</button>} />}
     {editor && <PersonEditor person={editor} onClose={() => setEditor(null)} onSaved={() => { setEditor(null); users.reload(); }} />}
-    {profile && <PersonProfile profile={profile} session={session} onClose={() => setProfile(null)} onChanged={users.reload} onEdit={() => { setEditor(profile.person); setProfile(null); }} />}
+    {profile && <PersonProfile navigate={navigate} profile={profile} session={session} onClose={() => setProfile(null)} onChanged={users.reload} onEdit={() => { setEditor(profile.person); setProfile(null); }} />}
   </section>;
 }
 
@@ -285,7 +293,7 @@ export function PersonEditor({ person, onClose, onSaved }) {
   </Modal>;
 }
 
-function PersonProfile({ profile, onClose, onChanged, onEdit, session }) {
+function PersonProfile({ profile, navigate, onClose, onChanged, onEdit, session }) {
   const [tab, setTab] = useState("events");
   const [refreshed, setRefreshed] = useState(null);
   const person = profile.person;
@@ -298,6 +306,7 @@ function PersonProfile({ profile, onClose, onChanged, onEdit, session }) {
   const stats = person.statistics || {};
   return <Modal title={person.name} subtitle="אירועים מכל המצלמות" onClose={onClose} wide>
     <div className="profile-overview"><div className="profile-hero profile-hero-compact"><PersonAvatar person={person} /><div><b><MapPin />{stats.last_camera || "לא נראה עדיין"}</b><p>{relativeTime(stats.last_seen)}</p></div><ActionsMenu label={`אפשרויות עבור ${person.name}`}><button onClick={onEdit}>עריכת אדם</button></ActionsMenu></div>
+    {navigate && hasPermission(session, "activity") && <button className="text-button" onClick={()=>navigate("gallery?"+query({person:person.name}))}><MapPin/>היסטוריית מעברים</button>}
     <div className="segmented profile-tabs" role="tablist" aria-label="פרטי אדם">
       <button id="person-events-tab" role="tab" aria-selected={tab === "events"} aria-controls="person-events-panel" className={tab === "events" ? "active" : ""} onClick={() => setTab("events")}><Film />אירועים</button>
       <button id="person-references-tab" role="tab" aria-selected={tab === "references"} aria-controls="person-references-panel" className={tab === "references" ? "active" : ""} onClick={() => setTab("references")}><Images />תמונות ייחוס</button>

@@ -270,6 +270,21 @@ def register_acquisition_routes(app, processor, static_dir):
                 'recognition_capture':capture_status(owner),
                 'diagnostic_only_runtime':getattr(processor,'diagnostic_only',False) is True}
 
+    @app.get('/api/acquisition-diagnostics/monitor')
+    async def monitor(request: Request, preview_event: str = ''):
+        """Read existing stream sessions only. Never probe cameras or start capture here."""
+        await require_pairing_admin(request)
+        manager = getattr(processor, 'stream_observations', None)
+        if preview_event and manager:
+            manager.request_preview(preview_event)
+        sessions = manager.report() if manager else {}
+        active = sessions.get('active', [])
+        recent = sessions.get('recent', [])[-24:]
+        names = set(camera_sources()) | set(getattr(processor, 'cameras', ()) or ())
+        names.update(s['camera'] for s in [*active, *recent])
+        return JSONResponse({'cameras': sorted(names), 'active': active, 'recent': recent},
+                            headers={'Cache-Control': 'private, no-store'})
+
     @app.get('/api/acquisition-diagnostics/preview/{kind}')
     async def diagnostic_preview(request:Request,kind:str):
         owner=await require_pairing_admin(request)

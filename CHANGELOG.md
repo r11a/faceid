@@ -1,3 +1,10 @@
+## 7.9.0 - SMART live gallery and recognition monitor
+
+- Start in a live recognition gallery with camera and identity filters, pause, compact view and bounded 480 px previews. The previous dashboard and all management tools remain available.
+- Select a confirmed name to review its camera history, timestamps, event photos and recent sequence. Corrections override predictions and hide mismatched scores.
+- Administrators can inspect existing stream tracks, reasons and elapsed times. Preview images are opt-in. Starting a two-minute walk test explicitly pauses FaceID access requests from that camera.
+- Guided calibration shows verified sample counts, a comparison and a separate confirmation before applying a validated recommendation. Upgrading does not change recognition thresholds, liveness, models or door policies.
+
 ## 7.8.1 - Home Assistant live recognition pilot
 
 - Allow the required-liveness path to schedule one bounded follow-up on the GPU after an eligible live observation. Two individual live checks, current frame admission and existing identity requirements still apply.

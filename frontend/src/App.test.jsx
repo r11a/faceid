@@ -12,6 +12,8 @@ vi.mock("./hooks.js", () => ({ useResource: path => ({
 vi.mock("./AlertCenter.jsx", () => ({ AlertCenter: "mock-alert-center" }));
 vi.mock("./ui.jsx", () => ({ ToastProvider: ({ children }) => children, Badge: ({ children }) => children }));
 vi.mock("./pages/Daily.jsx", () => ({ EventsPage: "mock-events", PeoplePage: "mock-people", ReviewPage: "mock-review" }));
+vi.mock("./pages/LiveGallery.jsx", () => ({ LiveGallery: "mock-gallery" }));
+vi.mock("./pages/Monitor.jsx", () => ({ MonitorPage: "mock-monitor" }));
 vi.mock("./pages/Home.jsx", () => ({ DashboardPage: "mock-home" }));
 vi.mock("./pages/Faces.jsx", () => ({ FacesPage: "mock-faces" }));
 vi.mock("./pages/Access1.jsx", () => ({ Access1Page: "mock-access1" }));
@@ -68,7 +70,7 @@ describe("workspace navigation", () => {
   it("limits an enforced viewer's navigation and blocks a protected deep link before mounting it", async () => {
     Object.assign(controls, { role: 'viewer', enforced: true, tabs: ['dashboard', 'activity'] });
     await mount(); expectPage('home');
-    expect(nav('workspace-primary-nav').findAllByType('button').map(text)).toEqual(['בית', 'פעילות']);
+    expect(nav('workspace-primary-nav').findAllByType('button').map(text)).toEqual(['זיהויים', 'בית', 'פעילות']);
     expect(renderer.root.findAllByType('mock-alert-center')).toHaveLength(0);
     location.hash = '#/bots'; await dispatch('hashchange');
     expect(renderer.root.findAllByType('mock-bots')).toHaveLength(0);
@@ -95,11 +97,19 @@ describe("workspace navigation", () => {
     await mount();
     expect(renderer.root.findByType('mock-alert-center').props.session.data.role).toBe('operator');
   });
-  it("switches between the four daily destinations and the three activity views", async () => {
+  it("defaults to recognition and never mounts diagnostics for a viewer", async () => {
+    location.hash = "";
+    await mount(); expectPage("gallery");
+    await click(namedButton(nav("workspace-primary-nav"), "בדיקות")); expectPage("monitor");
+    controls.role = "viewer"; controls.enforced = true; controls.tabs = ["activity"];
+    location.hash = "#/monitor?camera=A"; await dispatch("hashchange");
+    expect(renderer.root.findAllByType("mock-monitor")).toHaveLength(0);
+  });
+  it("switches between the SMART destinations and the three activity views", async () => {
     await mount();
-    expect(renderer.root.findByProps({ "aria-label": "בחירת מרחב עבודה" }).type).toBe("summary");
+    expect(nav("smart-rail").type).toBe("aside");
     const primary = nav("workspace-primary-nav");
-    expect(primary.findAllByType("button").map(text)).toEqual(["בית", "פעילות", "אנשים", "מצלמות"]);
+    expect(primary.findAllByType("button").map(text)).toEqual(["זיהויים", "בית", "פעילות", "אנשים", "מצלמות", "בדיקות", "כיול"]);
     await click(namedButton(primary, "פעילות")); expectPage("events");
     for (const [label, id] of [["לבדיקה", "review"], ["חיפוש פנים", "faces"], ["אירועים", "events"]]) {
       await click(namedButton(nav("workspace-subnav"), label)); expectPage(id);
@@ -181,7 +191,7 @@ describe("screen search and theme", () => {
 
   it("searches every screen including experts and opens a matching result with Enter", async () => {
     await mount(); await click(renderer.root.findByProps({ className: "workspace-search-toggle" }));
-    expect(nav("workspace-search-results").findAllByType("button")).toHaveLength(19);
+    expect(nav("workspace-search-results").findAllByType("button")).toHaveLength(21);
     const input = renderer.root.findByType("input");
     await act(() => input.props.onChange({ target: { value: "Access1" } }));
     expect(nav("workspace-search-results").findAllByType("button")).toHaveLength(1);

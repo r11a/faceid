@@ -105,6 +105,28 @@ class JobTests(unittest.TestCase):
 
 
 class RouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_monitor_is_admin_only_and_preview_is_opt_in(self):
+        from unittest.mock import Mock
+        reader = self.processor.stream_observations = Mock()
+        reader.report.return_value = {'active': [], 'recent': [
+            {'camera': 'Lobby', 'event_id': str(i)} for i in range(40)]}
+        endpoint = next(r.endpoint for r in self.app.routes
+                        if r.path == '/api/acquisition-diagnostics/monitor')
+        with patch.object(module, 'require_pairing_admin', new=AsyncMock(side_effect=HTTPException(403))):
+            with self.assertRaises(HTTPException):
+                await endpoint(request(b'', 'GET'), '39')
+        reader.report.assert_not_called()
+        with patch.object(module, 'require_pairing_admin', new=AsyncMock(return_value='admin')):
+            response = await endpoint(request(b'', 'GET'))
+            result = json.loads(response.body)
+            self.assertEqual(len(result['recent']), 24)
+            self.assertEqual(result['recent'][0]['event_id'], '16')
+            self.assertEqual(result['cameras'], ['Enterance', 'Lobby'])
+            self.assertIn('no-store', response.headers['cache-control'])
+            reader.request_preview.assert_not_called()
+            await endpoint(request(b'', 'GET'), '39')
+            reader.request_preview.assert_called_once_with('39')
+
     async def test_timestamp_route_requires_engine_and_uses_configured_restream(self):
         body = json.dumps({'camera':'Enterance','source':'timestamp_comparison'}).encode()
         self.processor.access1 = None

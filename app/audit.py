@@ -345,6 +345,8 @@ class AuditStore:
             con.execute(
                 "CREATE INDEX IF NOT EXISTS events_visit_idx ON events(visit_event_id, start_ts)"
             )
+            con.execute("""CREATE INDEX IF NOT EXISTS events_wall_time
+                           ON events(COALESCE(start_ts, updated_ts) DESC, event_id DESC)""")
             # 7.6.12: a person's deletion whose pictures or requests are not removed yet.
             con.execute("CREATE TABLE IF NOT EXISTS pending_deletions (event_id TEXT PRIMARY KEY, ts REAL NOT NULL)")
             for (event_id,) in con.execute("SELECT event_id FROM pending_deletions").fetchall():
@@ -631,10 +633,14 @@ class AuditStore:
         date_to: float | None = None, query: str | None = None,
         include_presence_updates: bool = False,
         confirmed_identity: bool = False, identity_names: list[str] | None = None,
+        wall: bool = False,
     ):
         # Dashboard filters describe confirmed people, not recognition candidates.
         identity = "CASE WHEN ground_truth IS NOT NULL THEN NULLIF(ground_truth, '__unknown__') WHEN status='recognized' THEN person END"
         clauses, params = [], []
+        if wall:
+            confirmed_identity = True
+            clauses.append("(status IN ('recognized','unknown','ambiguous') OR ground_truth IS NOT NULL)")
         if not include_presence_updates:
             clauses.append(_visit_visible(date_to is not None))
             if date_to is not None:
@@ -678,6 +684,22 @@ class AuditStore:
                 )
                 params.extend((like, like, like, like, like))
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        if wall:
+            # Never send a proposed identity or the score of a corrected match.
+            size = max(1, min(int(limit), 60))
+            # A single WAL snapshot needs no application write lock. Even a
+            # rarely seen person's history must not queue a recognition.
+            with self._connection() as con:
+                con.row_factory = sqlite3.Row
+                rows = con.execute(f"""SELECT event_id, camera, start_ts, updated_ts,
+                          ({identity}) AS person,
+                          CASE WHEN status='recognized' AND person=({identity}) THEN score END AS score,
+                          CASE WHEN ground_truth IS NOT NULL THEN 1 ELSE 0 END AS verified,
+                          liveness_status, confirmations, occurrence, visit_event_id
+                          FROM events{where}
+                          ORDER BY COALESCE(start_ts,updated_ts) DESC, event_id DESC
+                          LIMIT ? OFFSET ?""", [*params, size + 1, max(0, int(offset))]).fetchall()
+            return {"events": [dict(row) for row in rows[:size]], "more": len(rows) > size}
         columns = """
             event_id, camera, start_ts, end_ts, status, person, score, margin,
             confirmations, updated_ts, ground_truth, ground_truth_ts,

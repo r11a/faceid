@@ -131,14 +131,14 @@ describe("actual health contract", () => {
     const page=report=>renderToStaticMarkup((resources({calibration:report}),<CalibrationPage />));
     const current={threshold:.5,margin:.08,...numbers},recommended={threshold:.6,margin:.1,...numbers,false_identifications:0,false_identification_rate:0};
     const early=page({ready:true,security_ready:false,current,recommended});
-    for(const words of ['<strong>20</strong>','10 אנשים מוכרים · 10 זרים','1 · 10%','0 · 0%','0.50','0.60'])expect(early).toContain(words);
+    for(const words of ['20 / 100','10 / 30','נותרו 80 אירועים','1 · 10%','0 · 0%','0.50','0.60'])expect(early).toContain(words);
     expect(early).toMatch(/disabled=""[^>]*>.*החלת ההמלצה/);
     expect(page({ready:true,security_ready:true,current,recommended})).not.toContain('disabled=""');
     const none=page({ready:true,security_ready:true,current,recommended:null});
     expect(none).toContain('להשאיר את ההגדרות הנוכחיות');
     expect(none).not.toContain('החלת ההמלצה');
     expect(page({ready:false})).toContain('—');
-    expect(page({ready:true,current,unusable_events:7})).toContain('עוד 7 אירועים');
+    expect(page({ready:true,current,unusable_events:7})).toContain('ב־7 אירועים נוספים');
     expect(none).not.toContain('אינם נספרים');
   });
   it("shows successful Frigate and MQTT reports without an invented entity count", () => {

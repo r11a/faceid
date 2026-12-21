@@ -18,6 +18,18 @@ from app.access_control import AccessControl
 from app.image_delivery import ImageDelivery
 
 class ImageDeliveryTests(unittest.TestCase):
+    def test_wall_uses_bounded_activity_without_proposing_identities(self):
+        self.audit.start_event('visible', 'door', 2)
+        self.audit.finalize('visible', 'ambiguous', person='Alex', score=.55)
+        self.processor.cameras = {'door', 'front'}
+        response = self.client.get('/api/activity?wall=true&status=unknown')
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('Alex', response.text)
+        self.assertEqual(response.json()['cameras'], ['door', 'front'])
+        self.assertEqual(response.json()['events'][0]['event_id'], 'visible')
+        self.assertNotIn('scenarios', response.json())
+        self.assertEqual(self.client.get('/api/activity?wall=true&status=processing').status_code, 400)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -60,6 +72,11 @@ class ImageDeliveryTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         decoded = cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR)
         self.assertEqual(decoded.shape[:2], (128, 160))
+        tile = self.client.get('/api/activity/large/image?thumbnail=true&tile=true')
+        self.assertEqual(cv2.imdecode(np.frombuffer(tile.content, np.uint8), cv2.IMREAD_COLOR).shape[:2],
+                         (384, 480))
+        self.assertEqual(self.client.get('/api/activity/large/image?thumbnail=true').content,
+                         response.content)
         self.assertLess(len(response.content), len(original) / 5)
         self.assertEqual(self.client.get('/api/activity/large/image').content, original)
         self.assertEqual(self.audit.evidence_path('large').read_bytes(), original)
