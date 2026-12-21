@@ -183,4 +183,8 @@ export const decision = {
   unknown: ["לא מוכר", "warning"], no_face: ["לא נמצאו פנים", "neutral"],
   ignored: ["הושתק", "neutral"], spoof_suspected: ["נחסם: חשד לזיוף", "danger"],
   liveness_unconfirmed: ["נחסם: חיוּת לא אומתה", "danger"], processing: ["בעיבוד", "info"],
+  others_at_door: ["עוד אנשים ליד הדלת", "info"],
+  same_person_at_door: ["כבר נשלחה בקשה לאדם זה מהדלת", "info"],
+  door_request_not_sent: ["לא נשלחה בקשה לדלת: לא נאספו מספיק תמונות חיות", "warning"],
+  door_request_failed: ["הבקשה לדלת לא נשלחה ל־Access1", "warning"],
 };

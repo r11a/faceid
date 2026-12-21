@@ -68,7 +68,8 @@ class ProcessorGateTests(unittest.TestCase):
         p, st = fixture.setup_processor()
         order = []
         p.access1.enqueue = Mock(side_effect=lambda event: order.append('access1') or gate)
-        p._audit_flush = Mock(side_effect=lambda *a, **k: order.append(('flush', gate.is_set())))
+        # 7.6.11: the records no longer wait for the history queue; the notification shows when they ran.
+        p._publish_notification = Mock(side_effect=lambda *a, **k: order.append(('records', gate.is_set())))
         for n in (1, 2):
             fixture.frame(p, st, n)
         started = time.monotonic()
@@ -81,13 +82,13 @@ class ProcessorGateTests(unittest.TestCase):
         threading.Timer(0.1, gate.set).start()
         order, _ = self.run_recognition(gate)
         self.assertEqual(order[0], 'access1')
-        self.assertIn(('flush', True), order)
+        self.assertIn(('records', True), order)
 
     def test_wait_is_bounded_when_the_post_never_starts(self):
         gate = threading.Event()
         with patch.object(listener, 'ACCESS1_POST_GATE_SECONDS', 0.05):
             order, elapsed = self.run_recognition(gate)
-        self.assertIn(('flush', False), order)
+        self.assertIn(('records', False), order)
         self.assertLess(elapsed, 1.0)
 
     def test_gate_default_is_half_a_second(self):

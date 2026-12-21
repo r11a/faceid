@@ -88,8 +88,7 @@ class ReceiptTests(unittest.TestCase):
             result = self.integration.present(event)
         self.assertEqual((result['state'], result['reason']), ('blocked', 'live_context_changed'))
         self.integration.transport.call.assert_not_called()
-        with self.audit._connection() as con:
-            self.assertEqual(con.execute('SELECT state FROM access1_attempts').fetchone(), ('blocked',))
+        self.assertEqual(self.integration.journal.recent()[0]['state'], 'blocked')
 
     def test_snapshot_expiry_during_database_work_never_posts(self):
         self.ready()

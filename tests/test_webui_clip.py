@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 from app.webui import build_app
-from app import VERSION
+from app import edition
 from app.camera_profiles import CameraProfiles
 from app.audit import AuditStore
 from app.frigate_api import FrigateAPI
@@ -517,12 +517,11 @@ class WebUIClipTests(unittest.TestCase):
             self.assertIn("no-store", index.headers["cache-control"])
             self.assertNotIn("etag", index.headers)
             self.assertNotIn("last-modified", index.headers)
-            from app import VERSION
-            self.assertEqual(index.headers["x-faceid-ui-version"], VERSION)
+            self.assertEqual(index.headers["x-faceid-ui-version"], edition.build())
             versioned = TestClient(app).get("/ui-previous-release")
             self.assertEqual(versioned.status_code, 200)
             self.assertEqual(versioned.content, index.content)
-            ui_asset = TestClient(app).get(f"/assets/faceid-{VERSION}.js")
+            ui_asset = TestClient(app).get(f"/assets/faceid-{edition.build()}.js")
             self.assertEqual(ui_asset.status_code, 200)
             self.assertIn("immutable", ui_asset.headers["cache-control"])
             self.assertEqual(ui_asset.headers["x-content-type-options"], "nosniff")

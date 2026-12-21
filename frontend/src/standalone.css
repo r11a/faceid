@@ -1,0 +1,12 @@
+/* Standalone edition only (7.2.2-S5.0): network camera search and the connection test. */
+.connection-test { display: grid; gap: 10px; margin: 12px 0; justify-items: start; }
+.connection-test .health-list { width: 100%; }
+.site-cameras { display: grid; gap: 10px; }
+.site-device { display: grid; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line, rgba(127,127,127,.25)); }
+.site-channel { display: grid; grid-template-columns: 160px 1fr; gap: 12px; align-items: start; }
+.site-channel img, .site-thumb-empty { width: 160px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; background: rgba(127,127,127,.15); }
+.site-thumb-empty { display: grid; place-items: center; font-size: 12px; }
+.site-channel > div { display: grid; gap: 4px; }
+.site-cameras .bad-text { color: var(--danger, #c0392b); }
+.site-cameras .inline-form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+@media (max-width: 640px) { .site-channel { grid-template-columns: 1fr; } .site-channel img, .site-thumb-empty { width: 100%; } }

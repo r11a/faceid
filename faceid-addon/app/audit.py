@@ -1,12 +1,17 @@
 """Persistent, append-only recognition audit backed by SQLite."""
 import hashlib
+import logging
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 from .realtime import RevisionFeed
+
+log = logging.getLogger(__name__)
 
 
 def _visit_member(alias: str) -> str:
@@ -48,12 +53,30 @@ class AuditStore:
         self.evidence_dir = self.path.parent / "audit_images"
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self.keep_open = False      # 7.6.7: main.py turns it on, see _stay_open
+        self._held = None
+        self._held_used = 0.0
+        self._held_lock = threading.Lock()
         self.revisions = RevisionFeed()
         self.evidence_known_days = 30
         self.evidence_unknown_days = 14
         self.evidence_known_max = 300
         self.evidence_unknown_max = 300
         self._evidence_since_prune = 0
+        self.retention_days = retention_days
+        # 7.6.11: Access1 requests live in their own journal (access1_journal); retention and a
+        # person's deletion reach it through here. ``defer`` hands small follow-up writes to the
+        # history writer, so a caller that holds an event's lock never waits for the database.
+        self.request_journal = None
+        self.defer = None
+        self._wal_ready = False
+        self._evidence_lock = threading.Lock()
+        self._final_evidence = OrderedDict()
+        # 7.6.12: events of a deleted person. Writes still queued for them are skipped, so a late
+        # writer cannot bring the history back; their remaining clean-up resumes after a failure.
+        self._erased = OrderedDict()
+        for unfinished in self.evidence_dir.glob("*.tmp"):      # a crash while a picture was written
+            unfinished.unlink(missing_ok=True)
         self._init_db()
         self.prune(retention_days)
 
@@ -61,48 +84,147 @@ class AuditStore:
         safe_name = hashlib.sha256(event_id.encode("utf-8")).hexdigest()
         return self.evidence_dir / f"{safe_name}.jpg"
 
-    def save_evidence(self, event_id: str, image) -> Path | None:
-        """Persist a compact review image so verification survives Frigate retention."""
-        if image is None:
-            return None
-        temporary = None
-        try:
-            import cv2
+    def save_evidence(self, event_id: str, image, *, provisional: bool = False) -> Path | None:
+        """Persist a compact review image so verification survives Frigate retention.
 
-            ok, encoded = cv2.imencode(
-                ".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 88]
-            )
-            if not ok:
+        7.6.11: a provisional picture (the wake-up frame, a rejected face) waits in the history
+        writer and may run late; it never replaces the event's final picture once that is saved."""
+        target = self.evidence_path(event_id)
+        try:
+            def current():
+                if event_id in self._erased or (provisional and event_id in self._final_evidence):
+                    return False
+                if not provisional:
+                    self._final_evidence[event_id] = None
+                    while len(self._final_evidence) > 4096:
+                        self._final_evidence.popitem(last=False)
+                return True
+            if not self._save_picture(target, image, current):
                 return None
-            target = self.evidence_path(event_id)
-            temporary = target.with_suffix(".tmp")
-            temporary.write_bytes(encoded.tobytes())
-            temporary.replace(target)
             if event_id.startswith("faceid-"):
-                with self._lock, self._connection() as con:
-                    con.execute("UPDATE events SET updated_ts=? WHERE event_id=?", (time.time(), event_id))
+                self._later(self._touch, event_id, key=("touch", event_id))
             self._evidence_since_prune += 1
             if self._evidence_since_prune >= 25:
                 self._evidence_since_prune = 0
-                self.prune_evidence(
+                self._later(self.prune_evidence,
                     self.evidence_known_days, self.evidence_unknown_days,
-                    self.evidence_known_max, self.evidence_unknown_max,
-                )
+                    self.evidence_known_max, self.evidence_unknown_max, key=("prune_evidence",))
             return target
         except (OSError, ValueError):
             return None
+
+    def _save_picture(self, target: Path, image, current) -> bool:
+        """7.6.13: written beside its place first, without a lock. Then, one at a time with a
+        deletion, it is put in place only when `current()` still holds."""
+        written = self._write_picture(target, image)
+        if not written:
+            return False
+        try:
+            with self._evidence_lock:
+                if not current():
+                    return False
+                written.replace(target)
+                return True
         finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+            written.unlink(missing_ok=True)
+
+    @staticmethod
+    def _write_picture(target: Path, image) -> Path | None:
+        if image is None:
+            return None
+        import cv2
+
+        temporary = target.with_name(f"{target.stem}.{uuid4().hex}.tmp")
+        try:
+            ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 88])
+            if not ok:
+                return None
+            temporary.write_bytes(encoded.tobytes())
+            return temporary
+        except (OSError, ValueError):
+            temporary.unlink(missing_ok=True)
+            return None
+
+    def better_picture_path(self, event_id: str) -> Path:
+        return self.evidence_path(event_id).with_suffix(".better.jpg")
+
+    def save_better_picture(self, event_id: str, image, taken_ts: float):
+        """7.6.10: a clearer, later picture of a recognized person, for display. It stays beside the
+        picture of the recognition and goes with it; the new `updated_ts` makes the pages load it."""
+        def current():
+            return event_id not in self._erased and self.evidence_path(event_id).is_file()
+        if not current() or not self._save_picture(self.better_picture_path(event_id), image, current):
+            return
+        with self._lock, self._connection() as con:
+            kept = con.execute("UPDATE events SET better_picture_ts=?, updated_ts=? WHERE event_id=?",
+                               (taken_ts, time.time(), event_id)).rowcount
+        if not kept or not self.evidence_path(event_id).is_file():      # deleted meanwhile
+            self.better_picture_path(event_id).unlink(missing_ok=True)
+
+    def _remove_pictures(self, event_id: str):
+        with self._evidence_lock:
+            self.better_picture_path(event_id).unlink(missing_ok=True)
+            self.evidence_path(event_id).unlink(missing_ok=True)
+
+    def save_search_image(self, event_id: str, path: Path, data: bytes):
+        """7.6.13: a face-search picture, one at a time with the deletion of its event."""
+        from .gallery import _atomic_write_bytes
+        with self._evidence_lock:
+            if event_id not in self._erased:
+                _atomic_write_bytes(path, data)
+
+    def _later(self, fn, *args, key=None, **kwargs):
+        defer = getattr(self, "defer", None)
+        if defer is None:
+            fn(*args, **kwargs)
+        else:
+            defer(fn, *args, key=key, **kwargs)
+
+    def _touch(self, event_id: str):
+        if event_id in self._erased:
+            return
+        with self._lock, self._connection() as con:
+            con.execute("UPDATE events SET updated_ts=? WHERE event_id=?", (time.time(), event_id))
 
     def _connect(self):
         con = sqlite3.connect(self.path, timeout=10)
-        con.execute("PRAGMA journal_mode=WAL")
+        if not getattr(self, "_wal_ready", False):
+            # 7.6.11: WAL is a property of the file; set it once, not on every connection.
+            con.execute("PRAGMA journal_mode=WAL")
+            self._wal_ready = True
         # 7.2.1: WAL + NORMAL. Commits no longer wait for the disk; a slow disk sync on the
         # N100 held the write lock for seconds and stalled the Access1 request (capture 58).
         # Still atomic and crash-safe; only a power cut can drop the newest history rows.
         con.execute("PRAGMA synchronous=NORMAL")
         return con
+
+    def _stay_open(self):
+        """7.6.7: keep one extra connection open while the history is being written.
+
+        When its last connection closes, SQLite moves the new rows into the main file and waits
+        for the disk. That happened after every single write (40 ms on the N100), also between a
+        recognition and its door request. Reads do not count: the job queue reads every 2 seconds."""
+        with self._held_lock:
+            self._held_used = time.monotonic()
+            if self._held is None:
+                try:
+                    con = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
+                    con.execute("SELECT COUNT(*) FROM sqlite_master").fetchall()   # a first read attaches it
+                    self._held = con
+                except sqlite3.Error:
+                    pass    # only a shortcut; the caller's own connection reports a real fault
+
+    def settle(self, quiet_seconds: float = 5.0):
+        """Close the extra connection a few seconds after the last write: everything is then in the
+        main file and on the disk, as a file backup, a restart or a power cut needs it."""
+        with self._held_lock:
+            if self._held is None or time.monotonic() - self._held_used < quiet_seconds:
+                return
+            con, self._held = self._held, None
+        try:
+            con.close()
+        except sqlite3.Error:
+            log.warning("history database: closing the idle connection failed", exc_info=True)
 
     @contextmanager
     def _connection(self):
@@ -111,6 +233,8 @@ class AuditStore:
             with con:
                 yield con
             if con.total_changes:
+                if self.keep_open:
+                    self._stay_open()
                 self.revisions.publish()
         finally:
             con.close()
@@ -203,12 +327,37 @@ class AuditStore:
                 ("occurrence", "TEXT"),
                 ("recognition_ts", "REAL"),
                 ("visit_event_id", "TEXT"),
+                ("sighting_instance_id", "TEXT"),
+                ("sighting_person_id", "TEXT"),
+                ("sighting_camera_id", "TEXT"),
+                ("sighting_at_us", "INTEGER"),
+                ("sighting_binding_floor_us", "INTEGER"),
+                ("sighting_repeat", "INTEGER"),     # 7.6.10: 1 when this visit already has a Camera Path entry
+                ("sighting_last_us", "INTEGER"),    # 7.6.15: last clearly seen in this event; NULL: not known
+                ("picture_ts", "REAL"),             # 7.6.10: when the picture of the recognition was taken
+                ("better_picture_ts", "REAL"),      # and the clearer one that is kept for display
             ):
                 self._ensure_column(con, "events", column, declaration)
+            con.execute("""CREATE INDEX IF NOT EXISTS events_sightings
+                ON events(sighting_instance_id, sighting_person_id, sighting_camera_id, sighting_at_us, event_id)
+                WHERE sighting_at_us IS NOT NULL""")
+
             # 6.12.2: a visit's recognitions are found by the event that opened it.
             con.execute(
                 "CREATE INDEX IF NOT EXISTS events_visit_idx ON events(visit_event_id, start_ts)"
             )
+            # 7.6.12: a person's deletion whose pictures or requests are not removed yet.
+            con.execute("CREATE TABLE IF NOT EXISTS pending_deletions (event_id TEXT PRIMARY KEY, ts REAL NOT NULL)")
+            for (event_id,) in con.execute("SELECT event_id FROM pending_deletions").fetchall():
+                self._erase(event_id)
+
+    def _erase(self, event_id: str):
+        self._erased[event_id] = None
+        while len(self._erased) > 20000:
+            self._erased.popitem(last=False)
+
+    def erased(self, event_id) -> bool:
+        return event_id in self._erased
 
     @staticmethod
     def _ensure_column(con, table: str, column: str, declaration: str):
@@ -217,6 +366,8 @@ class AuditStore:
             con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
 
     def start_event(self, event_id: str, camera: str, start_ts: float | None):
+        if event_id in self._erased:
+            return
         now = time.time()
         with self._lock, self._connection() as con:
             con.execute(
@@ -243,7 +394,7 @@ class AuditStore:
                 con.execute("DELETE FROM observations WHERE event_id=?", (event_id,))
                 con.execute("DELETE FROM jobs WHERE event_id=?", (event_id,))
         if removed:
-            self.evidence_path(event_id).unlink(missing_ok=True)
+            self._remove_pictures(event_id)
         return bool(removed)
 
     @staticmethod
@@ -255,12 +406,12 @@ class AuditStore:
         with self._lock, self._connection() as con:
             return self._finalized(con, event_id)
 
-    def local_was_finalized(self, event_id: str) -> bool:
-        # Local trials are serialized by the event start lock and in-memory
+    def local_was_finalized(self, event_id: str, timeout: float = 0.25) -> bool:
+        # Local trials are serialized by the camera's start lock and in-memory
         # replay guard. Read committed WAL history without queueing behind
         # unrelated image writes. A missing/unreadable DB must still raise.
         uri = self.path.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.25)) as con:
+        with closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as con:
             return self._finalized(con, event_id)
 
     def mark_ended(self, event_id: str, end_ts: float):
@@ -296,6 +447,8 @@ class AuditStore:
         source: str = "snapshot",
         ts: float | None = None,
     ):
+        if event_id in self._erased:
+            return
         with self._lock, self._connection() as con:
             con.execute(
                 """
@@ -336,14 +489,25 @@ class AuditStore:
         occurrence: str | None = None,
         recognition_ts: float | None = None,
         visit_event_id: str | None = None,
+        sighting=None,
+        sighting_repeat: bool | None = None,
+        picture_ts: float | None = None,
     ):
         with self._lock, self._connection() as con:
+            if sighting is not None:
+                con.execute('''UPDATE events SET sighting_instance_id=?, sighting_person_id=?,
+                               sighting_camera_id=?, sighting_at_us=?, sighting_binding_floor_us=?
+                               WHERE event_id=? AND status='processing' AND sighting_at_us IS NULL''',
+                            (*sighting, event_id))
             con.execute(
                 """
                 UPDATE events SET end_ts=?, status=?, person=?, score=?, margin=?,
                     confirmations=?, occurrence=?, updated_ts=?,
                     recognition_ts=COALESCE(recognition_ts, ?),
-                    visit_event_id=COALESCE(?, visit_event_id)
+                    visit_event_id=COALESCE(?, visit_event_id),
+                    sighting_repeat=COALESCE(?, sighting_repeat), picture_ts=COALESCE(?, picture_ts),
+                    sighting_at_us=CASE WHEN status='processing' OR (status=? AND person IS ?)
+                                        THEN sighting_at_us END
                 WHERE event_id=?
                 """,
                 (
@@ -357,9 +521,30 @@ class AuditStore:
                     time.time(),
                     recognition_ts,
                     visit_event_id,
+                    sighting_repeat,
+                    picture_ts,
+                    status,
+                    person,
                     event_id,
                 ),
             )
+
+    def attach_sighting(self, event_id: str, person: str, sighting, repeat: bool | None = None) -> bool:
+        """Add the Access1 sighting to a recognition once its liveness is confirmed (once)."""
+        with self._lock, self._connection() as con:
+            cursor = con.execute('''UPDATE events SET sighting_instance_id=?, sighting_person_id=?,
+                                    sighting_camera_id=?, sighting_at_us=?, sighting_binding_floor_us=?,
+                                    sighting_repeat=?
+                                    WHERE event_id=? AND status='recognized' AND person IS ?
+                                      AND sighting_at_us IS NULL''',
+                                 (*sighting, repeat, event_id, person))
+            return cursor.rowcount == 1
+
+    def sighting_left(self, event_id: str, last_us: int):
+        """7.6.15: the person of this event left; `last_us` is when they were last clearly seen (0: not
+        again after the recognition). Kept apart, so it may be written before the recognition is."""
+        with self._lock, self._connection() as con:
+            con.execute("UPDATE events SET sighting_last_us=? WHERE event_id=?", (last_us, event_id))
 
     def prune(self, retention_days: int):
         if retention_days <= 0:
@@ -400,6 +585,9 @@ class AuditStore:
                 con.execute("DELETE FROM face_scan_attempts WHERE event_id NOT IN (SELECT event_id FROM events)")
             if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='access1_attempts'").fetchone():
                 con.execute("DELETE FROM access1_attempts WHERE ts < ?", (cutoff,))
+        journal = getattr(self, "request_journal", None)
+        if journal is not None:
+            journal.prune(cutoff)
         alert_cleanup = getattr(self, "_alert_cleanup", None)
         if alert_cleanup:
             alert_cleanup()
@@ -847,7 +1035,7 @@ class AuditStore:
             over_cap = maximum == 0 or kept[kind] > maximum
             if expired or over_cap:
                 try:
-                    path.unlink()
+                    self._remove_pictures(event_id)
                     removed += 1
                 except OSError:
                     pass
@@ -884,6 +1072,17 @@ class AuditStore:
         return removed
 
     def delete_person_history(self, person: str) -> int:
+        """7.6.13: the events are marked before anything is removed, so a write that is under way
+        finds the mark; when the deletion itself fails they are ordinary events again."""
+        marked = []
+        try:
+            return self._delete_person_history(person, marked)
+        except Exception:
+            for event_id in marked:
+                self._erased.pop(event_id, None)
+            raise
+
+    def _delete_person_history(self, person: str, marked: list) -> int:
         with self._lock, self._connection() as con:
             has_alerts = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recognition_alerts'").fetchone()
             if has_alerts:
@@ -894,6 +1093,9 @@ class AuditStore:
                     "OR probable_person=? OR ground_truth=?", (person, person, person)
                 ).fetchall()
             ]
+            marked.extend(event_ids)
+            for event_id in event_ids:
+                self._erase(event_id)
             for event_id in event_ids:
                 if has_alerts:
                     con.execute("DELETE FROM recognition_alerts WHERE event_id=?", (event_id,))
@@ -901,7 +1103,8 @@ class AuditStore:
                     con.execute("DELETE FROM access1_attempts WHERE face_event_id=?", (event_id,))
                 if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='face_samples'").fetchone():
                     for (sample_id,) in con.execute("SELECT sample_id FROM face_samples WHERE event_id=?", (event_id,)).fetchall():
-                        (self.path.parent / "face_search_images" / f"{sample_id}.jpg").unlink(missing_ok=True)
+                        with self._evidence_lock:
+                            (self.path.parent / "face_search_images" / f"{sample_id}.jpg").unlink(missing_ok=True)
                     con.execute("DELETE FROM face_samples WHERE event_id=?", (event_id,))
                     con.execute("DELETE FROM face_indexed WHERE event_id=?", (event_id,))
                 if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='face_scan_attempts'").fetchone():
@@ -910,11 +1113,36 @@ class AuditStore:
                 con.execute("DELETE FROM observations WHERE event_id=?", (event_id,))
                 con.execute("DELETE FROM jobs WHERE event_id=?", (event_id,))
                 con.execute("DELETE FROM events WHERE event_id=?", (event_id,))
+                # 7.6.12: kept with the deletion itself, so the clean-up below resumes after a failure.
+                con.execute("INSERT OR IGNORE INTO pending_deletions VALUES(?, ?)", (event_id, time.time()))
+        marked.clear()      # committed: the marks stay
         alert_cleanup = getattr(self, "_alert_cleanup", None)
         if alert_cleanup:
             alert_cleanup()
+        self.resume_deletions(event_ids)
+        return len(event_ids)
+
+    def resume_deletions(self, event_ids=None) -> int:
+        """Remove the pictures and Access1 requests of deleted events, then their marks. A busy
+        request journal leaves the marks for the next try (start-up, or the journal coming back)."""
+        if event_ids is None:
+            with self._connection() as con:
+                event_ids = [row[0] for row in con.execute("SELECT event_id FROM pending_deletions")]
+        if not event_ids:
+            return 0
         for event_id in event_ids:
-            self.evidence_path(event_id).unlink(missing_ok=True)
+            self._remove_pictures(event_id)
+        journal = getattr(self, "request_journal", None)
+        if journal is not None:
+            if not journal.ready:
+                return 0
+            try:
+                journal.delete_events(event_ids)
+            except Exception:
+                log.warning("Deleted history: %d Access1 requests are removed later", len(event_ids))
+                return 0
+        with self._lock, self._connection() as con:
+            con.executemany("DELETE FROM pending_deletions WHERE event_id=?", [(e,) for e in event_ids])
         return len(event_ids)
 
     def person_statistics(self):

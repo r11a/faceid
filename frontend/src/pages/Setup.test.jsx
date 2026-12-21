@@ -110,6 +110,14 @@ it("retains manual stream settings after an unavailable probe", async () => {
   api.mockImplementation(path => Promise.resolve(path.endsWith("/probe") ? { ok: false, reason: "timeout" } : {}));
   await mount("view"); await click("בדיקת הזרם"); expect(text(renderer.root)).toContain("לא ניתן לבדוק את הזרם (timeout)");
 });
+it("shows the native multi-person observation without changing the camera's wake-up configuration", async () => {
+  const native = resources["setup/native"].data;
+  resources["setup/native"] = resource({ ...native, wakeup: { Enterance: { event_source: "native" } },
+    triggers: { Enterance: { state: "faces" } } });
+  await mount("native");
+  expect(text(renderer.root)).toContain("כמה אנשים באזור הדלת, כל אחד בנפרד");
+  expect(api).not.toHaveBeenCalled();
+});
 it("retains source configuration for FaceID-only cameras", async () => {
   await mount("native"); const choice = renderer.root.findByProps({ "aria-label": "התעוררות ב־Enterance" });
   await act(async () => choice.props.onChange({ target: { value: "shadow1" } }));

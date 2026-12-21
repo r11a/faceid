@@ -10,7 +10,8 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 from app.access1 import Access1Integration
-from app.access1_transport import Transport
+from app.access1_transport import DoorListError, Transport
+from door_pool import PAIRED, doors, switch_on, use_doors
 
 
 class Audit:
@@ -52,6 +53,7 @@ class Access1Tests(unittest.TestCase):
     def ready(self):
         self.integration.directory();self.integration.transport=Mock()
         self.integration.transport.call.return_value={'status':'accepted'}
+        use_doors(self.integration,self.integration.config['cameras']['front'])
 
     def test_walk_test_started_after_enqueue_blocks_pending_post(self):
         from app.setup_wizard import WalkTest
@@ -64,8 +66,7 @@ class Access1Tests(unittest.TestCase):
         self.assertEqual((result['state'], result['reason']), ('blocked', 'walk_test_active'))
         self.integration.transport.call.assert_not_called()
         self.assertTrue(queued['_post_gate'].is_set())
-        with self.audit._connection() as con:
-            self.assertEqual(con.execute('SELECT state FROM access1_attempts').fetchone(), ('blocked',))
+        self.assertEqual(self.integration.journal.recent()[0]['state'], 'blocked')
 
     def test_walk_test_cannot_start_while_post_is_already_in_flight(self):
         from app.setup_wizard import WalkTest, WalkTestConflict
@@ -149,13 +150,55 @@ class Access1Tests(unittest.TestCase):
         self.assertEqual(response.headers['cache-control'],'no-store')
         self.assertEqual(client.post('/api/access1/security',json={'secure':True}).json(),{'secure':True})
 
-    def test_status_report_has_no_access_side_effects_and_old_server_is_tolerated(self):
+    def test_assignments_survive_a_lost_connection_but_not_an_invalid_answer(self):
+        self.integration.directory()
+        self.assertEqual((self.integration.door_names,self.integration.status()['door_cameras']),(frozenset(),None))
+        self.integration.options=dict(PAIRED)
+        transport=self.integration.transport=Mock()
+        switch_on(self.integration,'front')
+        front=self.integration.config['cameras']['front']
+        transport.report_security.return_value=doors(front)
+        self.assertTrue(self.integration._report_security_once())
+        self.assertEqual(self.integration.door_names,frozenset({'front'}))
+        self.assertNotIn(PAIRED['access1_token'],self.integration.path.read_text())
+        for error,wait in ((OSError('offline'),None),(DoorListError('no list'),'access1_answer_invalid')):
+            transport.report_security.side_effect=error
+            self.assertFalse(self.integration._report_security_once())
+            # Both keep the last doors on display; only a lost connection leaves requests on.
+            self.assertEqual((self.integration.door_names,self.integration.not_ready()),(frozenset({'front'}),wait))
+        transport.report_security.side_effect=None
+        self.assertTrue(self.integration._report_security_once())
+        self.assertIsNone(self.integration.not_ready())
+        transport.report_security.return_value=doors()
+        self.assertTrue(self.integration._report_security_once())
+        self.assertEqual((self.integration.door_names,self.integration.status()['door_cameras']),(frozenset(),[]))
+
+    def test_a_list_from_the_previous_pairing_is_ignored(self):
+        self.ready()
+        front=self.integration.config['cameras']['front']
+        def paired_anew(*args):
+            self.integration.transport=Mock();self.integration.forget_door_cameras()
+            return doors(front)
+        self.integration.transport.report_security.side_effect=paired_anew
+        self.assertFalse(self.integration._report_security_once())
+        self.assertEqual((self.integration.door_names,self.integration.status()['door_cameras']),(frozenset(),None))
+
+    def test_queued_work_is_not_sent_once_the_camera_lost_its_door(self):
+        self.ready()
+        self.integration.enqueue(self.event())
+        use_doors(self.integration)
+        self.assertEqual(self.integration.present(self.integration._queue.get_nowait())['reason'],'camera_not_on_a_door')
+        self.integration.transport.call.assert_not_called()
+
+    def test_status_report_has_no_access_side_effects(self):
         self.ready();self.integration.secure=False
+        self.integration.transport.report_security.return_value=doors()
         self.integration._report_security_once()
-        self.integration.transport.report_security.assert_called_once_with(self.integration.config['instance_id'],False)
+        first=self.integration.transport.report_security.call_args_list[0]
+        self.assertEqual(first.args,(self.integration.config['instance_id'],False,None))
         self.integration.transport.call.assert_not_called()
         self.assertEqual(self.integration.recent(),[])
-        self.integration.transport.report_security.side_effect=ValueError('old server')
+        self.integration.transport.report_security.side_effect=OSError('offline')
         self.assertFalse(self.integration._report_security_once())
         self.integration.set_security(True,False,'admin')
         self.assertTrue(self.integration._security_changed.is_set())
@@ -232,7 +275,8 @@ class Access1Tests(unittest.TestCase):
         self.assertEqual([item['name'] for item in value['cameras']],['front','nvr2'])
         first={item['name']:item['id'] for item in value['cameras']}
         self.assertEqual(first,{item['name']:item['id'] for item in self.integration.directory()['cameras']})
-        self.ready();event={**self.event(),'camera':'nvr2','camera_id':first['nvr2']}
+        self.ready();use_doors(self.integration,*first.values())
+        event={**self.event(),'camera':'nvr2','camera_id':first['nvr2']}
         self.assertEqual(self.integration.present(event)['state'],'accepted')
         self.processor.camera_profiles.direct_cameras.return_value=[]
         self.assertEqual([item['name'] for item in self.integration.directory()['cameras']],['front'])
@@ -409,11 +453,14 @@ class Access1Tests(unittest.TestCase):
             response.status=403
             with self.assertRaises(ValueError):transport.check_connection(instance)
     def test_old_history_is_preserved_not_executable(self):
-        with self.audit._connection() as con:
-            con.execute('DROP TABLE access1_attempts')
+        # 7.6.11: the oldest schema in audit.db is copied once into the request journal.
+        other=Path(tempfile.mkdtemp());self.addCleanup(shutil.rmtree,other,True)
+        audit=Audit(other/'audit.db')
+        with audit._connection() as con:
             con.execute('CREATE TABLE access1_attempts(request_id TEXT,face_event_id TEXT,user_id TEXT,reader_id TEXT,ts REAL,state TEXT)')
             con.execute("INSERT INTO access1_attempts VALUES('old','event','user','reader',1,'pending')")
-        migrated=Access1Integration(self.root,self.audit,gallery=self.gallery,processor=self.processor)
+        shutil.copytree(self.root/'persons',other/'persons')
+        migrated=Access1Integration(other,audit,gallery=self.gallery,processor=self.processor)
         self.assertEqual(migrated.recent()[0]['state'],'historical')
         self.assertEqual(json.loads(migrated.recent()[0]['result'])['user_id'],'user')
 

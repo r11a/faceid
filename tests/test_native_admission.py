@@ -10,7 +10,7 @@ import test_engine
 from app.camera_profiles import CameraProfiles
 from app.keep_open import KeepOpen
 from app.live_frames import LiveFrameReader
-from app.native_source import NativeSource
+from app.native_source import CONFIRM_FPS, NativeSource
 from test_6100 import ONE, SHAPE, URL, watcher
 
 
@@ -56,8 +56,7 @@ def test_default_recognized_event_allows_next_arrival():
     source.done.add(w.active)
     w.frame([], SHAPE, 2.3, 2.3)
     w.frame(ONE, SHAPE, 2.5, 2.5)
-    w.frame(ONE, SHAPE, 2.75, 2.75)
-    assert [s["kind"] for s in source.sent] == ["new", "end", "new"]
+    assert [s["kind"] for s in source.sent] == ["new", "update", "end", "new"]
 
 
 def test_keep_open_skips_native_but_preserves_frigate_shadow_reader(tmp_path):
@@ -98,7 +97,7 @@ def test_watcher_rate_follows_live_decoder():
 
 
 @pytest.mark.parametrize('gpu,configured,peak', [(False, 8, 2), (True, 8, 8), (True, 1.5, 1.5), (True, 1, 1)])
-def test_idle_rate_recovers_on_first_face_without_early_wake(gpu, configured, peak):
+def test_idle_rate_recovers_and_the_first_face_is_sampled_at_once(gpu, configured, peak):
     w, source = watcher(trigger_fps=configured)
     w.reader = SimpleNamespace(gpu_decoding=gpu)
     for t in (0, 1):
@@ -108,9 +107,9 @@ def test_idle_rate_recovers_on_first_face_without_early_wake(gpu, configured, pe
     assert w.report()['fps'] == 1
     assert source.released == ['door']
     w.frame(ONE, SHAPE, 3, 3)
-    assert w.rate() == peak and not source.sent
-    w.frame(ONE, SHAPE, 3 + 1/peak, 3 + 1/peak)
-    assert w.rate() == 1 and w.active is not None
+    assert w.active is not None and w.rate() == max(peak, CONFIRM_FPS)
+    source.done.add(w.active)
+    assert w.rate() == peak
 
 
 def test_idle_ends_on_small_face_or_interrupted_absence():
@@ -131,11 +130,11 @@ def test_scheduler_stall_breaks_face_continuity_without_rearming():
     w, source = watcher()
     w.frame(ONE, SHAPE, 0, 0)
     w.frame(ONE, SHAPE, 2, 2)
-    assert not source.sent
     w.frame(ONE, SHAPE, 2.5, 2.5)
     w.frame(ONE, SHAPE, 5, 5)
-    assert [event['kind'] for event in source.sent] == ['new', 'end']
-    assert not source.released and w.active is None
+    assert [event['kind'] for event in source.sent] == ['new', 'end', 'new', 'update', 'end', 'new']
+    assert len({event['id'] for event in source.sent if event['kind'] == 'new'}) == 3
+    assert not source.released and w.people[0].streak == 1
 
 
 def _set_watcher_frame(reader, *, generation, sequence):
@@ -228,6 +227,7 @@ def test_native_does_not_dispatch_invalidated_detection(monkeypatch, invalidated
     source.processor = SimpleNamespace(engine=engine)
     w.reader = LiveFrameReader(URL)
     w.frame(ONE, SHAPE, 99.9, 99.9)
+    source.sent.clear()
     w.last_frame = (1, 1)
     _set_watcher_frame(w.reader, generation=1, sequence=2)
     entered, resume, processed = threading.Event(), threading.Event(), threading.Event()
@@ -265,7 +265,8 @@ def test_native_does_not_dispatch_invalidated_detection(monkeypatch, invalidated
         resume.set()
         w.stop_event.set()
         worker.join(2)
-    assert source.sent == []
+    assert not [event for event in source.sent if event['kind'] != 'end']
+    source.observations.local_frame.assert_not_called()
 
 
 def test_native_starts_a_new_streak_after_reconnect(monkeypatch):
@@ -292,7 +293,7 @@ def test_native_starts_a_new_streak_after_reconnect(monkeypatch):
     worker.join(2)
     w.stop_event.set()
     assert not worker.is_alive()
-    assert [(s['kind'], s['reason']) for s in source.sent] == [('end', 'stream_generation_changed')]
+    assert [(s['kind'], s['reason']) for s in source.sent] == [('end', 'stream_unavailable'), ('new', None)]   # the gap ends it
     assert len(w.people) == 1 and w.people[0].streak == 1
 
 
@@ -380,7 +381,7 @@ def test_idle_motion_only_advances_detection_and_never_counts_as_a_face():
     assert not source.sent and w.active is None and not w.people
     assert w._motion_hint(image[:540])
     w.frame(ONE, SHAPE, 2.5, 2.5)
-    assert not source.sent
+    assert [event['kind'] for event in source.sent] == ['new']    # only a face opens a sighting
 
 def test_idle_wait_respects_explicit_ceiling_and_stops_on_motion():
     w, _ = watcher(trigger_fps=2)

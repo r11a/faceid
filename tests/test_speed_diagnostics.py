@@ -225,7 +225,7 @@ class SpeedDiagnosticsTests(unittest.TestCase):
             frame_wait(processor,'one',state,'duplicate_image')
         self.assertEqual(state,{})
         processor.timing_diagnostics=True
-        with patch('app.timing.time.monotonic',side_effect=[10,10.1,11.1]):
+        with patch('app.timing.time',SimpleNamespace(monotonic=Mock(side_effect=[10,10.1,11.1]))):
             with self.assertLogs('faceid.timing',level='INFO') as captured:
                 for _ in range(3):frame_wait(processor,'one',state,'duplicate_image')
         self.assertEqual(len(captured.output),2)

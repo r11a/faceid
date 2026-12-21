@@ -7,22 +7,30 @@ UNKNOWN_LABEL = "__unknown__"
 
 
 def _predict(observations, threshold: float, margin: float, confirmations: int):
-    candidates = defaultdict(list)
+    """7.6.19: decides as DecisionAccumulator does: in the order of the pictures, and the first person
+    with enough matching ones is the answer, whatever came later. An ignored face ends it too."""
+    matches, ignored = defaultdict(int), 0
     for observation in observations:
-        person = observation.get("person")
-        if (
-            person
-            and float(observation.get("score") or 0.0) >= threshold
-            and float(observation.get("margin") or 0.0) >= margin
-            and observation.get("status") != "duplicate"
-        ):
-            candidates[person].append(observation)
-    eligible = [
-        (len(items), max(float(item.get("score") or 0.0) for item in items), person)
-        for person, items in candidates.items()
-        if len(items) >= confirmations
-    ]
-    return max(eligible)[2] if eligible else None
+        status, person = observation.get("status"), observation.get("person")
+        if status == "duplicate":
+            continue
+        if status in ("ignored", "ignored_candidate"):
+            ignored += 1
+            if ignored >= confirmations:
+                return None
+        elif (person and float(observation.get("score") or 0.0) >= threshold
+                and float(observation.get("margin") or 0.0) >= margin):
+            matches[person] += 1
+            if matches[person] >= confirmations:
+                return person
+    return None
+
+
+def _evaluable(row, confirmations: int) -> bool:
+    """7.6.17: enough pictures with a compared face to name somebody under some setting. Low scores
+    count; an event without them tells nothing about a setting."""
+    return sum(1 for item in row["observations"] if item.get("person") and item.get("status") != "duplicate"
+               and float(item.get("score") or 0.0) > 0) >= confirmations
 
 
 def _metrics(rows, threshold: float, margin: float, confirmations: int):
@@ -101,8 +109,14 @@ def _metrics(rows, threshold: float, margin: float, confirmations: int):
 
 def build_calibration_report(
     rows, *, current_threshold: float, current_margin: float,
-    confirmations: int, target_far: float = 0.01,
+    confirmations: int, target_far: float = 0.01, unknown_threshold: float = 0.0,
 ):
+    """Compare settings on the labeled events. 7.6.16: a setting is recommended only when it is
+    safe (the stranger target is met, no more wrong names or accepted strangers than now, and none
+    at all when it is weaker than now) and better than the present one; otherwise the present one stays."""
+    labeled = rows
+    rows = [row for row in labeled if _evaluable(row, confirmations)]
+    counts = {"labeled_events": len(labeled), "unusable_events": len(labeled) - len(rows)}
     current = _metrics(rows, current_threshold, current_margin, confirmations)
     if not rows:
         return {
@@ -111,6 +125,7 @@ def build_calibration_report(
                 "Label completed events in Activity before calibration can recommend "
                 "safe settings."
             ),
+            **counts,
             "target_far": target_far,
             "current": current,
             "recommended": None,
@@ -118,21 +133,26 @@ def build_calibration_report(
     candidates = []
     for step in range(20, 81, 2):
         threshold = step / 100.0
+        if threshold <= unknown_threshold:
+            continue        # the settings do not allow it
         for margin_step in range(0, 21, 2):
             candidates.append(
                 _metrics(rows, threshold, margin_step / 100.0, confirmations)
             )
-    safe = [item for item in candidates if item["far"] <= target_far]
-    recommended = max(
-        safe or candidates,
-        key=lambda item: (
-            item["tar"],
-            item["unknown_rejection"],
-            -item["far"],
-            item["threshold"],
-            item["margin"],
-        ),
-    ) if candidates else current
+    def quality(item):
+        return item["tar"], item["unknown_rejection"], -item["far"]
+
+    def safe(item):
+        weaker = item["threshold"] < current["threshold"] or item["margin"] < current["margin"]
+        wrong, strangers = item["false_identifications"], item["false_accepts"]
+        return (item["far"] <= target_far and wrong <= current["false_identifications"]
+                and strangers <= current["false_accepts"] and not (weaker and (wrong or strangers)))
+
+    better = [item for item in candidates if safe(item)
+              and (current["far"] > target_far or quality(item) > quality(current)
+                   or item["false_identifications"] < current["false_identifications"]
+                   and quality(item) == quality(current))]
+    recommended = max(better, key=lambda item: (*quality(item), item["threshold"], item["margin"]), default=None)
     ready = (len(rows) >= 20 and current["known_events"] >= 5
              and current["unknown_events"] >= 5)
     # A small balanced set is enough for a preliminary household tuning, but
@@ -151,6 +171,7 @@ def build_calibration_report(
         missing.append(f"{5 - current['unknown_events']} more stranger events")
     return {
         "ready": ready,
+        **counts,
         "security_ready": security_ready,
         "sample_warning": None if ready else "Label " + ", ".join(missing) + ".",
         "security_warning": (

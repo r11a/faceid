@@ -159,11 +159,11 @@ configuration:
     name: Gallery and review · Max faces per person
     description: Also adjustable in FaceID > Settings.
   trimmed_keep:
-    name: Gallery and review · Trimmed keep
-    description: Also adjustable in FaceID > Settings.
+    name: Gallery and review · Trimmed keep (no longer used)
+    description: Kept so that saved options stay valid. FaceID never deletes set-aside photos by itself (7.6.14).
   dedupe_threshold:
-    name: Gallery and review · Dedupe threshold
-    description: Also adjustable in FaceID > Settings.
+    name: Gallery and review · Dedupe threshold (no longer used)
+    description: Kept so that saved options stay valid. FaceID never deletes set-aside photos by itself (7.6.14).
   cluster_eps:
     name: Gallery and review · Cluster eps
     description: Also adjustable in FaceID > Settings.

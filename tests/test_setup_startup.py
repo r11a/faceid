@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import yaml
 from fastapi import FastAPI
@@ -119,7 +119,8 @@ class UpgradeParityTests(unittest.TestCase):
             self.assertEqual(client.get("/api/settings").json()["stream_lag_check"], "strict")
             try:
                 for mode in ("follow", "strict"):
-                    response = client.post("/api/settings", json={"stream_lag_check": mode})
+                    with patch("app.access1_admin.require_pairing_admin", AsyncMock(return_value="admin")):
+                        response = client.post("/api/settings", json={"stream_lag_check": mode})
                     self.assertEqual(response.status_code, 200, response.text)
                     saved = json.loads((data / "settings.json").read_text())
                     self.assertEqual(saved["stream_lag_check"], mode)

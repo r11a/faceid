@@ -103,6 +103,7 @@ def test_decode_removed_when_the_site_uses_general_settings(tmp_path):
     site = export(site_dir(tmp_path, "rig", RIG_PROFILES))
     for key in ("gpu_decode", "decode_width", "decode_step"):
         site["cameras"]["Enterance"].pop(key)
+    site["cameras"]["Enterance"]["decode_default"] = True       # 7.6.19: an export says so
     data = site_dir(tmp_path, "target", RIG_PROFILES)
     result = setup.import_site(RIG_CFG, data, None, site, {"Enterance", "Balcony"}, apply=True)
     assert result["cameras"]["Enterance"] == ["decode_step", "decode_width", "gpu_decode"]

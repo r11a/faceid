@@ -55,11 +55,16 @@ export function useResource(path, { poll = 0, enabled = true, realtime = false }
     request.current = loader;
     update({ data: null, error: null, loading: true });
     load();
-    const timer = poll ? window.setInterval(load, poll) : null;
+    // A hidden page asks nothing; it catches up when it is shown again.
+    const hidden = () => typeof document !== "undefined" && document.hidden === true;
+    const timer = poll ? window.setInterval(() => { if (!hidden()) load(); }, poll) : null;
+    const shown = () => { if (!hidden()) load(); };
+    if (poll && typeof document !== "undefined") document.addEventListener?.("visibilitychange", shown);
     const unsubscribe = realtime ? subscribeRealtime(load) : null;
     return () => {
       loader.dispose(); request.current = null;
       window.clearInterval(timer); unsubscribe?.();
+      if (poll && typeof document !== "undefined") document.removeEventListener?.("visibilitychange", shown);
     };
   }, [path, enabled, load, poll, realtime]);
   return { ...resourceState(state, path, enabled), reload: load,
@@ -67,12 +72,13 @@ export function useResource(path, { poll = 0, enabled = true, realtime = false }
 }
 
 
-export function eventImageUrl(event, { thumbnail = false } = {}) {
+export function eventImageUrl(event, { thumbnail = false, original = false } = {}) {
   const src = event.image || (event.event_id ? `api/activity/${encodeURIComponent(event.event_id)}/image` : "");
   if (!src || /^(data|blob):/i.test(src)) return src;
   const params = [];
   if (thumbnail && /^\/?api\/activity\/[^/?#]+\/image(?:[?#]|$)/.test(src)) params.push("thumbnail=true");
-  if (event.event_id?.startsWith("faceid-") && Number.isFinite(event.updated_ts)) params.push(`faceid_version=${event.updated_ts}`);
+  if (original) params.push("original=true");
+  if (/^(faceid|native)-/.test(event.event_id || "") && Number.isFinite(event.updated_ts)) params.push(`faceid_version=${event.updated_ts}`);
   if (!params.length) return src;
   const hashIndex = src.indexOf("#");
   const path = hashIndex < 0 ? src : src.slice(0, hashIndex);

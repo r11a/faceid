@@ -11,6 +11,7 @@ import math
 import logging
 _LOGGER=logging.getLogger(__name__)
 import re
+import sqlite3
 import threading
 import time
 from uuid import uuid4
@@ -19,10 +20,11 @@ import numpy as np
 import cv2
 
 from .frigate_api import fetch_anchor, TRANSIENT_ANCHOR
-from . import event_sources
+from . import access1_sightings, event_sources
 from .decision import DecisionAccumulator
+from .engine import crop_face
 from .face_tracks import FaceTracker
-from .quality import measure_face_quality
+from .quality import measure_face_quality, picture_rank
 from .subject_association import (anchor_grade, local_frame_grade, single_anchor, usable_faces,
                                   mutual_assignments, overlapping_indices)
 from .recognition_capture import active as capture_active, emit as capture_emit, preview as capture_preview
@@ -38,6 +40,15 @@ ANCHOR_TRANSIENT_RETRIES = 8    # fetches while Frigate's event is not stored ye
 ANCHOR_TRANSIENT_INTERVAL = 0.3 # seconds; the MQTT event precedes the database row
 BOX_MAX_AGE = 2.0               # seconds between Frigate's person box and the stream frame
 BOX_MARGIN = 0.15               # box growth per side for detect/stream timing differences
+# 7.6.6: the live proof was gone before the Access1 request left; the person may ask again.
+UNSENT_REASONS = {'session_inactive', 'observation_expired', 'evidence_expired', 'stream_not_ready',
+                  'stream_association_changed', 'liveness_unconfirmed',
+                  # 7.6.13: FaceID or the connection was not ready; nothing reached a door.
+                  'request_journal_unavailable', 'database_busy', 'door_list_unconfirmed', 'camera_reassigned',
+                  'access1_credentials_invalid', 'access1_connector_changed', 'access1_answer_invalid',
+                  'access1_refused', 'access1_update_required', 'access1_requests_disabled',
+                  'door_pool_outdated', 'camera_settings_unreadable', 'restart_required'}
+HISTORY_WAIT_SECONDS = 10.0     # a Frigate event the history cannot answer for is asked again this long
 
 
 _NO_ANCHOR = np.zeros(1, np.float32)
@@ -73,12 +84,18 @@ class StreamObservations:
         self.sources[event_sources.NATIVE] = self.native
         self.native_media = event_sources.NativeMedia(processor, self.native)
         self.lock = threading.RLock()
-        self.event_start_lock = threading.RLock()
+        # 7.6.12: one start lock per camera. One shared lock let a slow history lookup for one
+        # camera hold up every other camera's wake-up (Codex review of 7.6.11).
+        self._camera_locks = {}
+        self._camera_locks_lock = threading.Lock()
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='faceid-observe')
         self.sessions = {}
         self.online = True
         self.completed = deque(maxlen=64)
         self.seen = deque(maxlen=1000)
+        self.history_unanswered = 0     # 7.6.11: wake-ups decided while the history was busy
+        self._history_warned = None
+        self.unanswered = {}            # 7.6.13: Frigate event -> its latest message, asked again off the queue
         self.pending = set()
         self.next_start = {}
         self.trackers = {}
@@ -188,6 +205,7 @@ class StreamObservations:
     def cancel_all(self, reason='transport_disconnected'):
         """MQTT or Frigate went away: end Frigate-woken sessions. Native sessions do not
         depend on either; their source ends them when its own stream fails (S4)."""
+        self.unanswered.clear()
         with self.lock: sessions=[s for s in self.sessions.values() if s.get('source')!=event_sources.NATIVE]
         for session in sessions:self.finish(session,reason)
 
@@ -199,11 +217,19 @@ class StreamObservations:
         """A Frigate event (the MQTT path and existing callers)."""
         self.sources[event_sources.FRIGATE].deliver(after, kind, retained)
 
+    def camera_lock(self, camera):
+        with self._camera_locks_lock:
+            lock = self._camera_locks.get(camera)
+            if lock is None:
+                lock = self._camera_locks[camera] = threading.RLock()
+            return lock
+
     def sighting(self, sight):
         # Serialize source delivery without holding the sampling/session lock
         # across history I/O. In particular, an end cannot overtake its start.
+        # 7.6.12: per camera; an event belongs to one camera, so its order is kept.
         queued = time.perf_counter() if sight.get('local_arrival') is not None else None
-        with self.event_start_lock:
+        with self.camera_lock(sight.get('camera')):
             if queued is not None:
                 self._history_timing(sight['id'], 'native_start_lock', queued)
             return self._sighting(sight)
@@ -218,11 +244,39 @@ class StreamObservations:
         start = time.perf_counter()
         audit = self.processor.audit
         local = sight.get('source') == event_sources.NATIVE and sight.get('local_arrival') is not None
-        lookup = getattr(type(audit), 'local_was_finalized', None) if local else None
-        result = lookup(audit, eid) if lookup else audit.was_finalized(eid)
+        # 7.6.12: every source reads the committed history without the writer's lock, a FaceID
+        # wake-up for at most a quarter second. 7.6.13: a Frigate message never waits: they all
+        # share one queue. None when the history cannot answer; the event is asked again then.
+        lookup = getattr(type(audit), 'local_was_finalized', None)
+        try:
+            result = (lookup(audit, eid, timeout=0.25 if local else 0) if lookup
+                      else audit.was_finalized(eid))
+        except sqlite3.Error:
+            # 7.6.11: the history cannot answer (17 Dec 2026: locked for two minutes, ten people
+            # were never checked). A wake-up this run made from a picture taken after start-up
+            # is new: no earlier run can have its ID. Anything else is skipped, never replayed.
+            fresh = (local and sight.get('kind') == 'new' and sight.get('fresh') is True
+                     and eid not in self.seen and eid not in self.processor._handled)
+            self.history_unanswered += 1
+            now = time.monotonic()
+            if self._history_warned is None or now - self._history_warned >= 60:
+                self._history_warned = now
+                _LOGGER.warning('History busy: %s wake-ups decided without it so far (event %s %s)',
+                                self.history_unanswered, eid, 'checked as new' if fresh else
+                                'skipped' if sight.get('source') == event_sources.NATIVE else 'asked again')
+            capture_emit(self.processor, eid, sight.get('camera'), 'history_unanswered',
+                         result='new' if fresh else 'skipped' if sight.get('source') == event_sources.NATIVE else 'waiting')
+            result = False if fresh else True if sight.get('source') == event_sources.NATIVE else None
         if local:
             self._history_timing(eid, 'native_history_lookup', start)
-        return result is True
+        return result if result is None else result is True
+
+    def _ask_again(self, eid, sight):
+        """7.6.13: one more look, off the message queue, for an event the history could not answer
+        for. Until it answers the event is not started: a failed read never makes it new."""
+        with self.camera_lock(sight.get('camera')):
+            if self.unanswered.get(eid) is sight:      # no newer message, not ended, not offline
+                self._sighting(sight)
 
     def _sighting(self, sight):
         """S3 entry point: one normalized trigger record from any event source."""
@@ -231,6 +285,7 @@ class StreamObservations:
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='transport_disconnected');return
         if not isinstance(eid,str) or not re.fullmatch(r'[A-Za-z0-9_.-]{1,200}',eid):
             capture_emit(self.processor,None,camera,'stream_route',result='skipped',reason='invalid_event_id');return
+        self.unanswered.pop(eid, None)
         with self.lock:session=self.sessions.get(eid)
         if session:
             if camera!=session['camera'] or sight['source']!=session['source']:
@@ -245,8 +300,10 @@ class StreamObservations:
                 self.finish(session,sight.get('reason') or 'event_ended')
             elif kind == 'update' and (reason := self.valid(session)) in ('observation_expired', 'evidence_expired'):
                 self.finish(session, reason)
-                # The same fresh source update can open a new lease below.
+                # The same fresh source update can open a new lease below. A FaceID wake-up
+                # camera stays in its own loop: the picture of this check is the first sample.
                 session = None
+                sight = {**sight, 'local_arrival': sight.get('arrival')}
             else:
                 if (kind == 'update' and sight.get('restart_evidence') and session.get('direct_local')
                         and not session['st'].get('done')):
@@ -254,7 +311,8 @@ class StreamObservations:
                     # the next sample. Reset even if that sample fails admission.
                     self.reset(session, 'approach_scale_changed')
                 self._store_box(session, sight)
-                capture_emit(self.processor,eid,camera,'stream_route',result='existing',reason='session_already_active')
+                if not session.get('direct_local'):   # there every check moves the box
+                    capture_emit(self.processor,eid,camera,'stream_route',result='existing',reason='session_already_active')
             if session:return
         retained=sight['retained']
         old = self.processor.events.get(eid)
@@ -274,7 +332,9 @@ class StreamObservations:
                     old.pop('stream_rearm_after', None)
             return
         observed = (sight.get('box') or {}).get('frame_time') or sight.get('frame_time')
-        rearm = (waiting and not old['ended'] and not old.get('access_submitted') and kind == 'update'
+        # A recognition still waiting to be saved belongs to the old state (7.6.5).
+        rearm = (waiting and not old['ended'] and not old.get('access_submitted')
+                 and not old.get('held_records') and kind == 'update'
                  and type(observed) in (float, int) and old['stream_rearm_after'] <= observed <= time.time()
                  and time.time() - observed <= BOX_MAX_AGE)
         archive_end = kind == 'end' and sight['source'] == event_sources.FRIGATE and not old
@@ -283,10 +343,10 @@ class StreamObservations:
                     else 'false_positive' if sight['false_positive'] else 'unsupported_event_type')
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason=reason)
             return
-        if sight['label']!='person' or (not rearm and (eid in self.seen or eid in self.processor._handled
-                or (self.processor.audit and self._was_finalized(sight, eid)))):
+        if sight['label']!='person' or (not rearm and (eid in self.seen or eid in self.processor._handled)):
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',
                          reason='not_person_event' if sight['label']!='person' else 'already_handled');return
+        # 7.6.12: the camera and its source are checked before the history is read.
         if not self.processor.camera_enabled(camera):
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='camera_disabled');return
         profile,direct,revision=self.processor.camera_profiles.observation_config(camera)
@@ -295,22 +355,34 @@ class StreamObservations:
         if event_sources.camera_source(profile)!=sight['source']:
             capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='other_event_source',
                          event_source=sight['source']);return
+        known = not rearm and self.processor.audit and self._was_finalized(sight, eid)
+        if known is None and not rearm and self.processor.audit:
+            until = sight.get('history_until') or time.monotonic() + HISTORY_WAIT_SECONDS
+            if time.monotonic() < until and len(self.unanswered) < 64:
+                self.unanswered[eid] = {**sight, 'history_until': until, 'asking': False}
+            else:
+                capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='history_unanswered')
+            return
+        if known:
+            capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='already_handled');return
+        path_camera = access1_sightings.camera_at_observation(getattr(self.processor, 'access1', None), camera)
         # Pair clocks before history I/O so its duration consumes the lease.
         wall_started=time.time();start=time.monotonic()
         arrival = sight.get('local_arrival')
-        direct_local = (profile.get('liveness_mode') == 'local_only' and sight['source'] == event_sources.NATIVE
+        # 7.6.7: for every FaceID wake-up camera, not only local-only ones.
+        direct_local = (sight['source'] == event_sources.NATIVE
                         and type(arrival) in (int, float) and 0 <= start - arrival <= 1)
         if arrival is not None and not direct_local and sight['source'] == event_sources.NATIVE:
             # A delayed local start must never enter the periodic sample path.
             capture_emit(self.processor, eid, camera, 'stream_route', result='skipped', reason='stale_local_trigger')
             return
-        # Only the exact native trigger frame may start an isolated trial.
+        # The exact native trigger frame starts the session and is its first sample.
         # Include its detector time in latency, never backdate an access session.
         trigger_age = start - arrival if direct_local else 0.0
         if direct_local:
             start = arrival
             wall_started -= trigger_age
-        st=self.processor._new_event_state(eid,camera,start_time=sight['start_time'],record=False,
+        st=self.processor._new_event_state(eid,camera,start_time=sight['start_time'],sighting_camera_id=path_camera,record=False,
             local_only=profile.get("liveness_mode") == "local_only",
             stream_observation=True, clip_analyzed=not archive_end, event_source=sight['source'],
             mqtt_received_monotonic=time.perf_counter()-trigger_age)
@@ -321,8 +393,10 @@ class StreamObservations:
             if self.processor.events.get(eid) is not old or old['ended']:return
             st['start_time'] = old['start_time']
             for key in ('best_unknown','best_person','best_score','final_decision','recognition_occurrence',
-                        'notification_complete','announced','walk_test_only','visit_event_id','long_event_noted'):
+                        'notification_complete','announced','walk_test_only','visit_event_id','long_event_noted',
+                        'door_camera'):
                 if key in old:st[key]=old[key]
+        st['assignment'] = self.assignment(camera)
         if direct_local:
             st['direct_local'] = True
             # Relative offsets use the same monotonic timeline as the trigger.
@@ -331,6 +405,9 @@ class StreamObservations:
             if type(first) in (float, int) and 0 <= first <= arrival:
                 st['detection_lead'] = arrival - first
         self._record_start(eid,camera,st)
+        if rearm and self.processor.audit:
+            # Somebody, or a poster, can stay in view all day: keep the newest details of the event.
+            self.processor._audit_later(self.processor.audit.trim_observations, eid, _key=('trim', eid))
         with self.lock:
             if eid in self.sessions or (not rearm and eid in self.seen):
                 capture_emit(self.processor,eid,camera,'stream_route',result='skipped',reason='already_handled');return
@@ -401,25 +478,27 @@ class StreamObservations:
         if not audit:
             return
         if not st.get('direct_local'):
-            audit.start_event(eid,camera,st['start_time'])
+            # 7.6.11: queued for every source; a Frigate-woken event no longer waits for it.
+            self.processor._audit_later(audit.start_event, eid, camera, st['start_time'], _final=True)
             return
         # Start, previews, samples and final evidence use the same bounded FIFO.
-        # Only local-only sessions can defer their insert. Replay checks stay synchronous.
+        # The camera's loop defers its insert. Replay checks stay synchronous.
         queued, event_time = time.perf_counter(), st['start_time']
         def insert():
             self._history_timing(eid, 'native_history_queue', queued)
             started = time.perf_counter()
             audit.start_event(eid, camera, event_time)
             self._history_timing(eid, 'native_history_start', started)
-        self.processor._audit_later(insert)
+        self.processor._audit_later(insert, _final=True)
 
     def _save_picture(self, eid, image):
         """S4: a native event's picture from its wake-up frame; recognition evidence replaces it later."""
         audit=getattr(self.processor,'audit',None)
         if audit is None:return
         later=getattr(self.processor,'_audit_later',None)
-        if later:later(audit.save_evidence,eid,image)
-        else:audit.save_evidence(eid,image)
+        # 7.6.11: provisional; it never replaces the recognition's picture, even when it runs late.
+        if later:later(audit.save_evidence,eid,image,provisional=True,_key=('picture',eid))
+        else:audit.save_evidence(eid,image,provisional=True)
 
     def valid(self, session):
         with self.lock:
@@ -447,7 +526,16 @@ class StreamObservations:
             return False
         return reader is not None and reader.frame_record() is not None
 
+    def assignment(self, camera):
+        """7.6.13: the door this camera opens now, as Access1 named it (None: no door)."""
+        current = getattr(getattr(self.processor, 'access1', None), 'assignment', None)
+        return current(camera) if callable(current) else None
+
     def tick(self):
+        for eid, sight in list(self.unanswered.items()):
+            if not sight['asking']:
+                sight['asking'] = True
+                self.anchor_executor.submit(self._ask_again, eid, sight)
         with self.lock:
             sessions=list(self.sessions.values())
             now=time.monotonic()
@@ -481,7 +569,7 @@ class StreamObservations:
         st.pop('stream_decision', None)
         st['stream_samples']=0;st.pop('stream_deadline',None);st.pop('stream_proof',None)
         session['track']=None
-        if st.get('direct_local'):
+        if st.get('local_only'):
             st.pop('best_recognized', None)
             st.pop('candidate_starts', None)
             st.pop('pending_face_samples', None)
@@ -714,10 +802,47 @@ class StreamObservations:
             self._step_model(camera)
 
     def local_frame(self, camera, reader, record, faces):
-        """The serialized native watcher owns sampling for local trials."""
+        """The serialized native watcher owns the sampling of its camera: one loop (7.6.7)."""
         live_work = getattr(self.processor.engine, 'live_work', None)
         with live_work() if live_work else nullcontext():
             self._step_model(camera, detected=(reader, record, faces))
+
+    def compare(self, camera, image, face, slug):
+        """7.6.8: whose face is this? 'match': clearly `slug`. 'same': it looks like `slug`. 'other':
+        clearly another known person. 'stranger': like nobody known, although the picture is sharp
+        and frontal. None: the picture does not tell, for example a turned head."""
+        with resource_camera_tag(camera):
+            self.processor.engine.embed_face(image, face)
+        gallery, guests, vector = self.processor.gallery, getattr(self.processor, 'guest_access', None), face.normed_embedding
+        # The lists of the recognition: people, guests and, for an ignored face (it has no slug), the ignored.
+        matches = [*gallery.match_candidates(vector, limit=2),
+                   *(guests.candidates(vector, camera=camera, limit=2) if guests else ()),
+                   (None, None, gallery.match_ignored_detail(vector)[0] if slug is None else 0.0), (None, None, 0.0)]
+        (who, _, score), (_, _, runner_up) = sorted(matches, key=lambda match: match[2], reverse=True)[:2]
+        if score >= self.processor.unknown_thr:
+            clear = score >= self.processor.match_thr and score - runner_up >= self.processor.match_margin
+            return ('match' if clear else 'same') if who == slug else 'other' if clear else None
+        profile = self.processor.camera_profiles.get(camera)
+        return 'stranger' if local_frame_grade(self._quality(image, face, profile)) == 'ready' else None
+
+    def resembles(self, camera, image, face):
+        """7.6.20: the known person this face matches, or None. Says who may still be there; never
+        evidence for a door."""
+        with resource_camera_tag(camera):
+            self.processor.engine.embed_face(image, face)
+        guests = getattr(self.processor, 'guest_access', None)
+        who, _, score = max([*self.processor.gallery.match_candidates(face.normed_embedding, limit=1),
+                             *(guests.candidates(face.normed_embedding, camera=camera, limit=1) if guests else ()),
+                             (None, None, 0.0)], key=lambda match: match[2])
+        return who if score >= self.processor.match_thr else None
+
+    def picture(self, camera, image, face):
+        """7.6.9: (rank, cut-out) of a face that may become its event's picture; None if it is unusable."""
+        quality = self._quality(image, face, self.processor.camera_profiles.get(camera))
+        if not quality.usable:
+            return None
+        crop = crop_face(image, face.bbox).copy()
+        return picture_rank(crop, quality.frontal), crop
 
     def _step_model(self, camera, detected=None):
         with self.lock:
@@ -1224,6 +1349,12 @@ class StreamObservations:
             if track in ambiguous_tracks or (s.get('source') == event_sources.NATIVE and id(face) in covered):
                 self.reset(s,'overlap_or_crossing');continue
             if s['st'].get('done'):continue
+            door = self.assignment(camera)
+            if s['st'].get('assignment') != door:
+                # 7.6.13: the camera opens another door now. Nothing seen for the old one counts.
+                self.reset(s, 'camera_reassigned')
+                s['st']['assignment'] = door
+                continue
             if motion_event == s['eid'] and (motion_track is None or motion_track != track):
                 # The path alone never authorizes joining evidence. A different
                 # embedding starts over even when the current box is unambiguous.
@@ -1235,9 +1366,9 @@ class StreamObservations:
                 # from far and angled to near and frontal gets new keys. A lone face
                 # inside the lone event's fresh box is still that event's person;
                 # identity and liveness must still agree on every sample.
-                # A local event may keep its clock and box, but never join
+                # A local-only event may keep its clock and box, but never join
                 # identity votes after a failed mutual embedding association.
-                if (not s.get('direct_local') and found_count is not None
+                if (not s['st'].get('local_only') and found_count is not None
                         and self._box_face(camera,s,tracks,record,found_count) is not None):
                     self.note(s,'face_track_rebound')
                 else:
@@ -1289,14 +1420,17 @@ class StreamObservations:
                         _LOGGER.info('Local first usable event=%s sequence=%s frame_ms=%.1f attempt_ms=%.1f',
                                      s['eid'], record['sequence'], frame_delay*1000, elapsed*1000)
                 st['attempts']+=1;st['last_try']=time.time()
+                # 7.6.12: the frame this sample comes from, on its liveness and identity records.
+                st['frame_key'] = (record['generation'], record['sequence'])
                 previous_samples = st.get('stream_samples', 0)
-                previous_count = len(st['decision'].observations) if s.get('direct_local') else 0
+                previous_count = len(st['decision'].observations) if st.get('local_only') else 0
                 with self.lock:s['in_sample']=True
                 try:
+                    st['sighting_frame_ts'] = time.time() - (time.monotonic() - record['arrived'])
                     self.processor._process_face(s['eid'],st,image,face,quality=qualities[id(face)],source=SOURCE)
                     if self.valid(s) is not None:
                         continue
-                    if s.get('direct_local'):
+                    if st.get('local_only'):
                         observations = st['decision'].observations
                         outcome = (observations[-1]['status'] if len(observations) > previous_count else 'not_counted')
                         self.note(s,'identity_sample',outcome)
@@ -1318,9 +1452,9 @@ class StreamObservations:
                     with self.lock:
                         s.pop('in_sample',None);held=s.pop('finish_after',None)
                     if held:self.finish(s,held)
-        # Direct native trials already open one sighting per door face.
+        # FaceID's own wake-up already opens one sighting per door face.
         # An unassigned face must not start a parallel camera-only identity.
-        if any(s.get('direct_local') for s in fresh):
+        if any(s.get('source') == event_sources.NATIVE for s in fresh):
             return
         # Give a just-requested crop a short chance to bind the first frame. A
         # delayed/poor crop must not suppress recognition of the camera's own tracks.
@@ -1343,6 +1477,7 @@ class StreamObservations:
             reader is None or reader.generation!=proof.get('generation') or s['track']!=proof.get('track')
             or (proof.get('box_epoch') is not None and proof['box_epoch'] != s.get('box_epoch', 0))):
             return None,'stream_association_changed'
+        if st.get('assignment') != self.assignment(s['camera']):return None,'camera_reassigned'
         if reader.frame_record() is None:return None,'stream_not_ready'
         if (st.get('stream_samples',0)<st['stream_required'] or not (st.get('stream_liveness') or {}).get('confirmed')
                 or event.get('slug') != st.get('liveness_subject')):
@@ -1407,9 +1542,11 @@ class StreamObservations:
         with self.lock:
             s=self.sessions.get(event.get('event_id'))
             # 7.1.0: an answer only acts on the session whose proof it carried.
-            if s is None or (event.get('stream_proof') or {}).get('session')!=s['token']:return
-            self.note(s,'access1_result',state)
-            if state=='pending':return
-            if s.get('in_sample'):   # 6.12.2: end after the sample being processed
-                s['finish_after']='access1_'+state;return
-        self.finish(s,'access1_'+state)
+            if s is not None and (event.get('stream_proof') or {}).get('session')!=s['token']:s=None
+            if s is not None:
+                self.note(s,'access1_result',state)
+                if s.get('in_sample') and state!='pending':   # 6.12.2: end after the sample being processed
+                    s['finish_after']='access1_'+state;s=None
+        if s is not None and state!='pending':self.finish(s,'access1_'+state)
+        if state=='blocked' and result.get('reason') in UNSENT_REASONS:
+            self.native.retry(event.get('camera'),event.get('slug'),event.get('event_id'))

@@ -15,6 +15,7 @@ NATIVE_BACKENDS = {
 }
 GPU_PRECISIONS = ("f16", "f32")
 WARMUP_RUNS = 3  # GPU kernels finish tuning over the first few inferences.
+AROUND_SIZE = 320  # 7.6.7: detector input for the square around a followed face
 
 
 def available():
@@ -179,21 +180,35 @@ def input_shapes(models, detector_size):
     return {"detection": (1, 3, detector_size, detector_size), "recognition": (1, 3, height, width)}
 
 
-def prepare_sessions(models, device, detector_size, cache_dir, cpu_threads=0, precision="f16"):
+def _core(device, cache_dir, cpu_threads, precision):
+    """OpenVINO and the options every model gets on this device."""
     import openvino as ov
 
-    input_sizes = getattr(models["detection"], "input_sizes", None)
-    if input_sizes and any(tuple(size) != (detector_size, detector_size) for size in input_sizes):
-        raise ValueError("Expected the configured single detector resolution")
     core = ov.Core()
     config = {}
     if device.split(".")[0] == "GPU":
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
         core.set_property({"CACHE_DIR": str(cache_dir)})
         config["INFERENCE_PRECISION_HINT"] = gpu_precision(core, precision, device)
+        # 7.6.6: sleep while the GPU works. The default spins one CPU core for the whole inference.
+        config["GPU_QUEUE_THROTTLE"] = "LOW"
     elif cpu_threads:
         # OpenVINO CPU would otherwise take every core from Frigate and the reader.
         config["INFERENCE_NUM_THREADS"] = int(cpu_threads)
+    return core, config
+
+
+def _warm_up(session, shape):
+    values = session.run(None, {session.inputs[0].name: np.zeros(shape, np.float32)})
+    if not values or any(value.size == 0 or not np.isfinite(value).all() for value in values):
+        raise RuntimeError("Invalid OpenVINO warmup output")
+
+
+def prepare_sessions(models, device, detector_size, cache_dir, cpu_threads=0, precision="f16"):
+    input_sizes = getattr(models["detection"], "input_sizes", None)
+    if input_sizes and any(tuple(size) != (detector_size, detector_size) for size in input_sizes):
+        raise ValueError("Expected the configured single detector resolution")
+    core, config = _core(device, cache_dir, cpu_threads, precision)
     shapes = input_shapes(models, detector_size)
     started = time.perf_counter()
     sessions = {task: NativeSession(core, models[task], device, shapes[task], config) for task in shapes}
@@ -201,7 +216,18 @@ def prepare_sessions(models, device, detector_size, cache_dir, cpu_threads=0, pr
     started = time.perf_counter()
     for _ in range(WARMUP_RUNS):
         for task, session in sessions.items():
-            values = session.run(None, {session.inputs[0].name: np.zeros(shapes[task], np.float32)})
-            if not values or any(value.size == 0 or not np.isfinite(value).all() for value in values):
-                raise RuntimeError("Invalid OpenVINO warmup output")
+            _warm_up(session, shapes[task])
     return sessions, setup_ms, round((time.perf_counter() - started) * 1000, 2)
+
+
+def prepare_around(detector, device, cache_dir, cpu_threads=0, precision="f16"):
+    """7.6.7: the same detector model, compiled for the square around a followed face."""
+    core, config = _core(device, cache_dir, cpu_threads, precision)
+    shape = (1, 3, AROUND_SIZE, AROUND_SIZE)
+    session = NativeSession(core, detector, device, shape, config)
+    for _ in range(WARMUP_RUNS):
+        _warm_up(session, shape)
+    view = copy(detector)   # SCRFD's own resize, decoding and NMS on this session
+    view.session, view.static_shape_sessions = session, False
+    view.input_sizes = [(AROUND_SIZE, AROUND_SIZE)]
+    return view

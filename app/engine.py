@@ -423,6 +423,8 @@ class InferenceLock:
 
 class FaceEngine:
     supports_embedding_timing = True
+    AROUND_FACES = 2.6        # 7.6.7: side of the square searched around a followed face, in face sizes
+    _around_detector = None   # set while OpenVINO runs; without it the whole picture is searched
     def __init__(self, det_size: int = 640, providers=None, backend: str = "auto",
                  cpu_threads: int | None = None, cpu_allow_spinning: bool | None = None, native_cache_dir=None, gpu_precision: str = "f16"):
         from insightface.app import FaceAnalysis
@@ -573,10 +575,27 @@ class FaceEngine:
                 self.models[task]["providers"] = [PROVIDER]
                 session.on_failure = self._native_failed
             self.embedding_warmup = {"state": "ready", "elapsed_ms": warm_ms}
-            log.info("Native OpenVINO selected device=%s precision=%s setup_ms=%s warmup_ms=%s",
-                     self.native_device, self.native_precision, setup_ms, warm_ms)
+            self._prepare_around(device, precision or self.gpu_precision)
+            log.info("Native OpenVINO selected device=%s precision=%s setup_ms=%s warmup_ms=%s around_face=%s",
+                     self.native_device, self.native_precision, setup_ms, warm_ms,
+                     self._around_detector is not None)
             return
         log.warning("Using ONNX Runtime CPU after native OpenVINO setup failed")
+
+    def _prepare_around(self, device, precision):
+        from .native_openvino import AROUND_SIZE, prepare_around
+
+        self._around_detector = None
+        if self.det_size <= AROUND_SIZE:
+            return
+        try:
+            detector = prepare_around(self.app.models["detection"], device, self._native_cache_dir,
+                                      cpu_threads=self.cpu_threads, precision=precision)
+            detector.session.on_failure = self._native_failed
+            self._around_detector = detector
+        except Exception as error:
+            # Only a shortcut: every check then searches the whole picture, as before 7.6.7.
+            log.warning("Search around a followed face is unavailable on %s (%s)", device, type(error).__name__)
 
     def _release_onnx_copies(self):
         # 6.12.0: OpenVINO runs and passed its warm-up. The ONNX Runtime copies
@@ -631,6 +650,9 @@ class FaceEngine:
         failed_precision = getattr(self, "native_precision", None)
         for model in self.app.models.values():
             model.session.on_failure = None
+        if self._around_detector is not None:
+            self._around_detector.session.on_failure = None
+            self._around_detector = None
         self.backend_generation += 1
         self.native_device = None
         self.native_precision = None
@@ -756,6 +778,7 @@ class FaceEngine:
             "startup_seconds": round(self.startup_seconds, 3),
             "model_pack": "buffalo_l",
             "det_size": self.det_size,
+            "around_face": self._around_detector is not None,
             "runtime": dict(self.runtime),
             "models": {task: {**model, "providers": list(model["providers"])}
                        for task, model in self.models.items()},
@@ -811,12 +834,17 @@ class FaceEngine:
         # Liveness shares the same scheduler as detection/embedding.
         return self._lock
 
-    def detect_frame_record(self, reader, *, admit=None, preferred=None):
+    def detect_frame_record(self, reader, *, admit=None, preferred=None, around=(), whole=True):
         """Admit latest distinct input after scheduling, before costly detection.
 
         Local arrival age applies when processing starts, not after inference.
         The caller still validates generation, event and evidence expiry before
         accepting/submitting results. Rejection never masquerades as no face.
+
+        ``around`` (7.6.7): the boxes of faces that are already followed. One that the whole
+        picture does not show is also searched in a square around its last place. With
+        ``whole`` false the square of the one followed face comes first and is enough when it
+        shows that face; the record's ``whole_picture`` says what was searched.
         """
         queued = time.perf_counter()
         with self._lock("detect"):
@@ -861,7 +889,7 @@ class FaceEngine:
             compute_started = time.perf_counter()
             failed = False
             try:
-                found = self._detect_faces(record['image'])
+                found, record['whole_picture'] = self._search(record['image'], around, whole)
             except Exception:
                 failed = True
                 raise
@@ -873,7 +901,7 @@ class FaceEngine:
                     self._detection_failures += int(failed)
                     self._detection_wait_ms.append((scheduled-queued)*1000)
                     self._detection_compute_ms.append(compute_ms)
-            if remember is not None:
+            if remember is not None and record['whole_picture']:
                 remember(reader, record, backend, _copy_detections(found))
             if found:
                 self._lock.expect_embedding()
@@ -882,11 +910,11 @@ class FaceEngine:
     def detect_faces(self, bgr: np.ndarray):
         return self.faces(bgr, recognize=False)
 
-    def _detect_faces(self, bgr: np.ndarray):
+    def _detect_faces(self, bgr: np.ndarray, detector=None):
         # Same detector invocation and Face construction as installed
         # FaceAnalysis.get; only recognition is deferred for live access.
         from insightface.app.common import Face
-        detector = self.app.det_model
+        detector = detector or self.app.det_model
         if str(getattr(self, 'native_device', '')).startswith('GPU'):
             from .native_openvino import live_detector
             detector = live_detector(detector)
@@ -894,6 +922,58 @@ class FaceEngine:
         return [Face(bbox=bboxes[i, 0:4], det_score=bboxes[i, 4],
                      kps=None if kpss is None else kpss[i])
                 for i in range(bboxes.shape[0])]
+
+    def _search(self, bgr, around, whole):
+        """The faces, and whether the whole picture was searched.
+
+        The detector shrinks a whole picture to 640 pixels and misses small faces that the square
+        shows, so a followed face is looked for in both before it counts as gone."""
+        near = {}
+        if around and not whole:
+            near[0], cut = self._detect_around(bgr, around[0])
+            if not cut and any(self._at(face, around[0], .5) for face in near[0]):
+                return near[0], False
+        found = self._detect_faces(bgr)
+        for number, box in enumerate(around):
+            if not any(self._at(face, box, .5) for face in found):
+                faces = near[number] if number in near else self._detect_around(bgr, box)[0]
+                found = found + [face for face in faces if not any(self._at(face, other.bbox) for other in found)]
+        return found, True
+
+    @staticmethod
+    def _at(face, box, margin=0.):
+        """Is the face's centre in the box, widened by ``margin`` of its size on each side?"""
+        x1, y1, x2, y2 = box
+        dx, dy = (x2 - x1) * margin, (y2 - y1) * margin
+        return (x1 - dx <= (face.bbox[0] + face.bbox[2]) / 2 <= x2 + dx
+                and y1 - dy <= (face.bbox[1] + face.bbox[3]) / 2 <= y2 + dy)
+
+    def _detect_around(self, bgr: np.ndarray, box):
+        """7.6.7: the faces completely inside a square around a followed face, at the camera's own
+        resolution, and whether the square cuts another one."""
+        if self._around_detector is None:
+            return [], False
+        from .native_openvino import AROUND_SIZE
+        height, width = bgr.shape[:2]
+        x1, y1, x2, y2 = (float(value) for value in box)
+        side = int(max(AROUND_SIZE, self.AROUND_FACES * max(x2 - x1, y2 - y1)))
+        left = int(min(max(0, (x1 + x2 - side) / 2), max(0, width - side)))
+        top = int(min(max(0, (y1 + y2 - side) / 2), max(0, height - side)))
+        part = bgr[top:top + side, left:left + side]
+        part_height, part_width = part.shape[:2]
+        offset = np.array([left, top], np.float32)
+        faces, cut = [], False
+        for face in self._detect_faces(part, self._around_detector):
+            x1, y1, x2, y2 = face.bbox
+            if (x1 < 1 and left or y1 < 1 and top or x2 > part_width - 1 and left + part_width < width
+                    or y2 > part_height - 1 and top + part_height < height):
+                cut = True
+                continue
+            face.bbox = face.bbox + np.tile(offset, 2)
+            if face.kps is not None:
+                face.kps = face.kps + offset
+            faces.append(face)
+        return faces, cut
 
     def embed_face(self, bgr: np.ndarray, face, *, timings=None):
         if timings is not None:

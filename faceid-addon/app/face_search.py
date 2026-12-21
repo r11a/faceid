@@ -20,7 +20,6 @@ from fastapi import HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 
 from .engine import crop_face
-from .gallery import _atomic_write_bytes
 from .gallery_coach import reference_matches, review_references
 from .quality import measure_face_quality
 from starlette.concurrency import run_in_threadpool
@@ -127,7 +126,7 @@ class FaceSearch:
             image = cv2.resize(crop, (max(1, int(width*scale)), max(1, int(height*scale))))
             ok, encoded = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 85])
             if ok:
-                _atomic_write_bytes(self.image_dir / f'{sample_id}.jpg', encoded.tobytes())
+                self.audit.save_search_image(event_id, self.image_dir / f'{sample_id}.jpg', encoded.tobytes())
                 self.prune_images()
         return sample_id
 

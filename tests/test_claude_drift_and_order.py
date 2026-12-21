@@ -62,7 +62,7 @@ class DriftTests(unittest.TestCase):
 
 
 class Access1OrderTests(unittest.TestCase):
-    def test_access1_is_queued_before_evidence_notification_and_audit_flush(self):
+    def test_access1_is_queued_before_evidence_and_notification(self):
         fixture = consensus.LiveConsensusTests()
         p, st = fixture.setup_processor()
         order = []
@@ -78,7 +78,8 @@ class Access1OrderTests(unittest.TestCase):
         fixture.frame(p, st, 3)
         self.assertEqual(order[0], 'access1')
         self.assertEqual(order.count('access1'), 1)
-        self.assertLess(order.index('access1'), order.index('flush'))
+        # 7.6.11: no flush before the records any more; their rows follow in the queue.
+        self.assertNotIn('flush', order)
         self.assertLess(order.index('access1'), order.index('evidence'))
         self.assertLess(order.index('access1'), order.index('notification'))
         payload = p.access1.enqueue.call_args.args[0]

@@ -577,8 +577,8 @@ second factor remain mandatory before any door-control automation acts.
 | `discovery_cameras` | cameras that get a Home Assistant sensor |
 | `suggest_threshold` | score at which unknown faces are grouped into a "looks like <person>" suggestion |
 | `max_faces_per_person` | photo cap per person; the most redundant reference is set aside when exceeded (restorable) |
-| `trimmed_keep` | how many set-aside photos to keep per person (0 = delete immediately) |
-| `dedupe_threshold` | default sensitivity for the Settings "Remove duplicates" action |
+| `trimmed_keep` | no longer used (7.6.14): set-aside photos are deleted only by a person |
+| `dedupe_threshold` | no longer used (7.6.14): the clean-up on the Advanced page starts at 0.90 |
 | `hires_enroll` | fetch new review-queue faces from the recording instead of the detect snapshot (sharper references) |
 | `frigate_topic_prefix` | must match `mqtt.topic_prefix` in Frigate's own config (default `frigate`). Wrong value = FaceID hears nothing at all |
 | `poll_interval` | seconds; >0 also polls Frigate's event API for events MQTT never announces (e.g. events created by an automation from a camera's own detection). 0 = off |

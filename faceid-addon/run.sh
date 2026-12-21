@@ -107,8 +107,6 @@ faceid:
   cluster_eps: $(cfg_json '.cluster_eps // 0.55')
   suggest_threshold: $(cfg_json '.suggest_threshold // 0.40')
   max_faces_per_person: $(cfg_json '.max_faces_per_person // 40')
-  trimmed_keep: $(cfg_json '.trimmed_keep // 10')
-  dedupe_threshold: $(cfg_json '.dedupe_threshold // 0.65')
   ignore_margin: $(cfg_json '.ignore_margin // 0.12')
   hires_enroll: $(cfg_json 'if .hires_enroll == null then true else .hires_enroll end')
   frigate_topic_prefix: $(cfg_json '.frigate_topic_prefix // "frigate"')

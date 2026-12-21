@@ -1,12 +1,15 @@
 """FaceID — Gesichtserkennung für Frigate/HA. Start: python -m app.main"""
 import json
 import logging
+import os
+import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import uvicorn
 import yaml
 
-from . import logbuffer
+from . import edition, logbuffer
 from .diagnostic_mode import DIAGNOSTIC_ONLY, OPENVINO_TEST_BUILD, start_operational_services
 from .engine import FaceEngine
 from .frigate_api import FrigateAPI
@@ -34,7 +37,7 @@ from .registration_permissions import RegistrationPermissions
 from .guest_access import GuestAccess
 from .site_intelligence import SiteIntelligence
 from .migrations import run_migrations
-from . import setup_wizard
+from . import restore, setup_wizard
 
 BASE = Path(__file__).resolve().parent.parent
 
@@ -63,13 +66,47 @@ def parse_camera_graph(value) -> dict:
     return value
 
 
+def restore_audit(data_dir):
+    """Put a restored history in place before anything opens it."""
+    restore_request_journal(data_dir)
+    pending = data_dir / "audit.restore-pending"
+    if not pending.is_file():
+        return
+    # Rows the old database had not merged yet must never be applied to the restored one.
+    for name in ("audit.db-wal", "audit.db-shm"):
+        (data_dir / name).unlink(missing_ok=True)
+    pending.replace(data_dir / "audit.db")
+    log.warning("restored audit history from the previous backup before opening the database")
+
+
+def restore_request_journal(data_dir):
+    """7.6.12: a restored Access1 request journal keeps every request and door claim recorded
+    since the backup (read with their WAL), so no request is ever sent again after a restore."""
+    from .access1_journal import FILE_NAME, merge_restored
+    pending = data_dir / "access1-requests.restore-pending"
+    if not pending.is_file():
+        return
+    current = data_dir / FILE_NAME
+    try:
+        merge_restored(pending, current)
+    except Exception:
+        # A damaged file never replaces the working journal; it is kept aside for a look.
+        pending.replace(data_dir / "access1-requests.restore-rejected")
+        log.error("the restored Access1 request journal could not be read; the current one is kept")
+        return
+    for name in (FILE_NAME + "-wal", FILE_NAME + "-shm"):
+        (data_dir / name).unlink(missing_ok=True)
+    pending.replace(current)
+    log.warning("restored the Access1 request journal from the previous backup, with the requests since")
+
+
 def main():
+    # 7.6.6: the video readers wait at most 0.5 ms (Python's default is 5) for a busy thread.
+    sys.setswitchinterval(0.0005)
     cfg = yaml.safe_load((BASE / "config.yaml").read_text())
     data_dir = BASE / "data"
-    pending_audit = data_dir / "audit.restore-pending"
-    if pending_audit.is_file():
-        pending_audit.replace(data_dir / "audit.db")
-        log.warning("restored audit history from the previous backup before opening the database")
+    restore.recover(data_dir)       # 7.6.19: undo a restore that did not finish
+    restore_audit(data_dir)
     # 6.9.0: undo a setup apply that did not finish, then record the setup state
     # before anything below creates files (an upgrade is told apart from a blank install).
     setup_wizard.recover_interrupted_apply(data_dir)
@@ -91,6 +128,13 @@ def main():
     if setup_wizard.merge_connection(cfg, data_dir):
         log.info("Using the Frigate/MQTT connection saved in FaceID setup")
     setup_missing = setup_wizard.missing_connections(cfg)
+    if edition.external_recorder():
+        # Standalone, external NVR: no Frigate or broker on this server by design; FaceID's
+        # own wake-up runs alone. Leftover Frigate/MQTT settings (e.g. from the Frigate
+        # profile or saved in setup) are not used.
+        cfg["frigate"] = {**(cfg.get("frigate") or {}), "url": ""}
+        cfg["mqtt"] = {**(cfg.get("mqtt") or {}), "host": ""}
+        log.info("External recorder: Frigate and MQTT are not used on this server")
     if cfg["faceid"].get("backup_enabled") or cfg["faceid"].get("backup_dir"):
         validate_backup_dir(data_dir, Path(cfg["faceid"].get("backup_dir") or (data_dir / "backups")))
     log.info("loading InsightFace (buffalo_l) …")
@@ -105,8 +149,6 @@ def main():
     gallery = Gallery(data_dir,
                       top_k=int(cfg["faceid"].get("match_top_k", 3)),
                       max_per_person=int(cfg["faceid"].get("max_faces_per_person", 40)))
-    gallery.trimmed_keep = int(cfg["faceid"].get("trimmed_keep", 10))
-    gallery.dedupe_threshold = float(cfg["faceid"].get("dedupe_threshold", 0.65))
     gallery.review_queue_max_total = int(cfg["faceid"].get("review_queue_max_total", 200))
     gallery.review_queue_max_per_cluster = int(cfg["faceid"].get("review_queue_max_per_cluster", 12))
     gallery.review_queue_retention_days = int(cfg["faceid"].get("review_queue_retention_days", 14))
@@ -210,6 +252,10 @@ def main():
     processor.box_association = bool(cfg["faceid"].get("frigate_box_association", True))
     # Per-sample audit rows and review images are written by a background writer.
     processor.audit_async = True
+    audit.keep_open = True
+    # 7.6.11: the history store's small follow-up writes join the same ordered writer.
+    audit.defer = lambda fn, *args, key=None, **kwargs: processor._audit_later(
+        fn, *args, _key=key, _final=key is None, **kwargs)
     processor.frigate_sync = FrigateGallerySync(data_dir, gallery, engine, frigate)
     processor.camera_profiles = CameraProfiles(
         data_dir / "camera_profiles.json", default_min_face_px=processor.min_face_px
@@ -264,6 +310,11 @@ def main():
         processor.face_search.start_index(automatic=True)
     from .access1 import Access1Integration
     processor.access1 = None
+    # 7.6.16: a door permission belongs to one Access1 pairing; every change of it counts at once.
+    processor.camera_profiles.door_pairing = lambda: getattr(processor.access1, "pairing", None)
+    if frigate is not None:     # 7.6.18: and to the Frigate it was given for
+        processor.camera_profiles.door_frigate = lambda: urlsplit(frigate.base).hostname
+    processor.camera_profiles.on_change = lambda: processor.access1 and processor.access1.grants_changed()
     def start_connector():
         if OPENVINO_TEST_BUILD:
             log.warning("OPENVINO TEST BUILD: Access1 connector is disabled")
@@ -277,8 +328,9 @@ def main():
     if setup_missing:
         processor.diagnostic_only = DIAGNOSTIC_ONLY
         log.warning("SETUP MODE: %s not configured - recognition and Access1 are not started. "
-                    "Open FaceID from the Home Assistant sidebar to finish setup.",
-                    " and ".join(name.upper() if name == "mqtt" else name.capitalize() for name in setup_missing))
+                    "Open FaceID from the %s to finish setup.",
+                    " and ".join(name.upper() if name == "mqtt" else name.capitalize() for name in setup_missing),
+                    "Access1 menu" if edition.standalone() else "Home Assistant sidebar")
     elif not start_operational_services(processor,start_connector):
         log.warning('DIAGNOSTIC-ONLY BUILD: automatic recognition and Access1 connector are NOT started; saved settings unchanged')
     if setup_wizard.frigate_configured(cfg):
@@ -291,6 +343,14 @@ def main():
         setup_wizard.effective_config(cfg, processor, engine, gallery), sort_keys=True, default=str))
     start_auto_backup(cfg["faceid"], data_dir)
     app = build_app(cfg, engine, gallery, processor, data_dir, BASE / "static")
+    if edition.standalone():
+        # Standalone: the Access1 sign-in guards the whole UI (standalone_auth).
+        from .standalone_auth import serve
+        serve(app, int(cfg["faceid"].get("port", 8600)))
+        # Restart and stop: leave even if a worker thread is still running; Docker restarts.
+        os._exit(0)
+    # 7.1.0: never take the client address from forwarded headers; the ingress check
+    # (access1_admin) must see the real peer address.
     uvicorn.run(app, host="0.0.0.0", port=int(cfg["faceid"].get("port", 8600)), log_level="warning",
                 proxy_headers=False)
 

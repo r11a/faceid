@@ -52,12 +52,13 @@ class PrecisionTests(unittest.TestCase):
         return created
 
     def test_gpu_sessions_get_the_chosen_precision(self):
-        f16 = {"INFERENCE_PRECISION_HINT": "f16"}
+        f16 = {"INFERENCE_PRECISION_HINT": "f16", "GPU_QUEUE_THROTTLE": "LOW"}
         self.assertEqual(self.prepare("GPU", FakeCore(), precision="f16"), [
             ("GPU", (1, 3, 640, 640), f16), ("GPU", (1, 3, 112, 112), f16)])
         for core, setting in ((FakeCore(NVIDIA_OPENCL), "f16"), (FakeCore(), "f32")):
             created = self.prepare("GPU", core, precision=setting)
-            self.assertEqual([config for _, _, config in created], [{"INFERENCE_PRECISION_HINT": "f32"}] * 2)
+            self.assertEqual([config for _, _, config in created], [
+                {"INFERENCE_PRECISION_HINT": "f32", "GPU_QUEUE_THROTTLE": "LOW"}] * 2)
 
     def test_cpu_sessions_are_unchanged(self):
         self.assertEqual([config for _, _, config in self.prepare("CPU", FakeCore(), cpu_threads=2)],
@@ -488,7 +489,8 @@ class Access1DatabaseBusyTests(unittest.TestCase):
 
     def test_a_held_write_lock_ends_the_request_within_the_evidence_window(self):
         self.ready()
-        holder = sqlite3.connect(self.audit.path, isolation_level=None)
+        # 7.6.11: the request is reserved in its own journal; another process holding it is the case.
+        holder = sqlite3.connect(self.integration.journal.path, isolation_level=None)
         self.addCleanup(holder.close)
         holder.execute('BEGIN IMMEDIATE')
         started = time.monotonic()

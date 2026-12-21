@@ -59,6 +59,8 @@ const pageTabs = { home: 'dashboard', events: 'activity', review: 'unknowns', pe
   live: 'intercom', liveness: 'liveness', guests: 'guests', automations: 'automations', health: 'health-center', calibration: 'calibration' };
 function permittedPage(id, session) {
   if (!session) return false;
+  // Standalone: no messaging bots (offline) and no Home Assistant roles (inside the bots page).
+  if (id === 'bots' && session.data?.edition === 'standalone') return false;
   if (id === 'management') return ['guests', 'liveness', 'automations', 'health', 'calibration'].some(key => hasPermission(session, pageTabs[key]));
   return hasPermission(session, pageTabs[id] || '*');
 }
@@ -225,7 +227,7 @@ function Shell() {
           : <PageBoundary key={route} page={page}><CurrentPage navigate={navigate} health={health} session={session} /></PageBoundary>}
     </main>
     <div id="workspace-dialogs" />
-    <footer className="workspace-footer"><span>FaceID {VERSION}</span><span>{session.data?.role === "admin" ? "מנהל מערכת" : session.data?.role || "משתמש"} · {session.data?.name || "Home Assistant"}</span></footer>
+    <footer className="workspace-footer"><span>FaceID {session.data?.edition === "standalone" ? `${session.data.build || VERSION} · Standalone` : VERSION}</span><span>{session.data?.role === "admin" ? "מנהל מערכת" : session.data?.role || "משתמש"} · {session.data?.name || "Home Assistant"}</span></footer>
     {searchOpen && <div className="workspace-search-backdrop" onMouseDown={() => setSearchOpen(false)}>
       <section className="workspace-search-dialog" role="dialog" aria-modal="true" aria-label="חיפוש מסך או פעולה" onMouseDown={event => event.stopPropagation()} onKeyDown={event => {
         if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setSearchOpen(false); return; }

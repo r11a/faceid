@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from door_pool import use_doors
 from app.camera_profiles import CameraProfiles
 from app.mqtt_listener import EventProcessor
 from app.liveness import LivenessDetector
@@ -50,10 +51,12 @@ class StreamTests(unittest.TestCase):
         self.integration=Access1Integration(self.root,Audit(self.root/'audit.db'),gallery=self.gallery,processor=self.p)
         self.integration.config['cameras']['front']='camera-1'
         self.integration.transport=Mock()
+        self.integration.transport.report_security.side_effect=OSError('no exchange in this test')
+        use_doors(self.integration,'camera-1')
         self.integration.transport.call.return_value={'status':'relay_activated','reason':'output_on','execution_confirmed':True}
         self.p.access1=self.integration
         self.m=self.p.stream_observations
-        self.m._quality=lambda *args:SimpleNamespace(usable=True,score=.9,to_dict=lambda:{'score':.9,'sharpness':100})
+        self.m._quality=lambda *args:SimpleNamespace(usable=True,score=.9,frontal=.8,to_dict=lambda:{'score':.9,'sharpness':100,'frontal':.8})
         quality=patch('app.subject_association.measure_face_quality',side_effect=lambda *a,**k:self.m._quality(*a))
         quality.start();self.addCleanup(quality.stop)
         self.m.anchor_executor.shutdown(wait=True)
@@ -465,7 +468,7 @@ class StreamTests(unittest.TestCase):
     def test_mapping_change_blocks_delivery(self):
         self.confirmed();event=self.integration._queue.get_nowait()
         self.integration.config['cameras']['front']='changed'
-        self.assertEqual(self.integration.present(event)['reason'],'refresh_camera_directory')
+        self.assertEqual(self.integration.present(event)['reason'],'camera_reassigned')
         self.integration.transport.call.assert_not_called()
 
     def test_first_qualifying_frame_deadline_never_extended(self):
@@ -495,15 +498,14 @@ class StreamTests(unittest.TestCase):
         self.assertNotIn('test-secret',json.dumps(self.m.report()))
 
     def test_database_delay_cannot_extend_evidence(self):
-        from contextlib import contextmanager
         s=self.confirmed();event=self.integration._queue.get_nowait()
-        original=self.integration.audit._connection
-        @contextmanager
-        def delayed():
-            with original() as connection:
-                yield connection
+        original=self.integration.journal.reserve
+        def delayed(*args,**kwargs):
+            # 7.6.11: the request journal is slow; the evidence runs out meanwhile.
+            result=original(*args,**kwargs)
             s['st']['stream_deadline']=time.monotonic()-1
-        with patch.object(self.integration.audit,'_connection',delayed):
+            return result
+        with patch.object(self.integration.journal,'reserve',delayed):
             self.assertEqual(self.integration.present(event)['state'],'blocked')
         self.integration.transport.call.assert_not_called()
 

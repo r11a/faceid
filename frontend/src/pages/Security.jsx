@@ -194,6 +194,57 @@ export function CamerasPage({ navigate = page => { location.hash = `/${page}`; }
   </section>;
 }
 
+// 7.6.16: why a door camera asks for no door at the moment.
+const doorReasons = {
+  camera_changed: "החיבור ל־Access1 או כתובת המצלמה השתנו. הפעילו שוב כדי לאשר את המצלמה הזו.",
+  camera_stream_missing: "FaceID לא מוצא ב־Frigate את הזרם שאושר לדלת. בדקו את Frigate, או בחרו זרם בהגדרת המצלמה והפעילו שוב.",
+  camera_disabled: "הזיהוי במצלמה כבוי.",
+  liveness_unavailable: "בדיקת החיוּת אינה זמינה.",
+  local_network_trust_required: "יש לאשר אמון ברשת הווידאו המקומית בהגדרות המצלמה.",
+  camera_transport_untrusted: "תמונות מ־Frigate דורשות HTTPS מאומת וכניסה לחשבון.",
+  access1_update_required: "נדרש עדכון Access1 כדי להשתמש במצלמה לפתיחת דלת.",
+  access1_answer_invalid: "התקבלה תשובה לא תקינה מ־Access1. מנסה שוב.",
+  access1_refused: "Access1 דחה את העדכון. מנסה שוב.",
+  access1_credentials_invalid: "Access1 דחה את החיבור. חברו את FaceID מחדש.",
+  access1_requests_disabled: "בקשות FaceID כבויות ב־Access1.",
+  door_pool_outdated: "FaceID שוחזר מגיבוי ישן. בדקו את מצלמות הדלת, כבו והפעילו אחת מהן כדי לאשר.",
+  camera_settings_unreadable: "לא ניתן לקרוא את הגדרות המצלמות.",
+  restart_required: "שחזור גיבוי לא הסתיים. הפעילו מחדש את FaceID.",
+  request_journal_unavailable: "יומן הבקשות אינו מוכן. מנסה שוב.",
+};
+
+function DoorUse({ camera, onSaved }) {
+  const access = useResource("access1", { poll: 5000 });
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
+  const on = Boolean(camera.access1_door);
+  const connected = Boolean(access.data?.enabled);
+  const { state, reason } = access.data?.door_states?.[camera.camera] || {};
+  const change = async () => {
+    const endLocal = !on && camera.liveness_mode === "local_only";
+    if (endLocal && !window.confirm("המצלמה מוגדרת לזיהוי מקומי בלבד. כמצלמת דלת היא תבקש כניסה מ־Access1, תדרוש חיוּת ותשלח התראות ו־MQTT כמו שאר המצלמות. כיבוי יחזיר אותה לזיהוי מקומי בלבד. להמשיך?")) return;
+    setBusy(true);
+    try {
+      await api("access1/door-camera", { method: "POST", headers: { "X-Access1-Pairing": "1" },
+        body: JSON.stringify({ camera: camera.camera, enabled: !on, end_local_only: endLocal }) });
+      toast(on ? "המצלמה לא תבקש פתיחת דלת" : "המצלמה מאושרת לשימוש בדלת");
+      onSaved(); access.reload();
+    } catch (error) {
+      toast(error.message === "access1_not_connected" ? "חברו קודם את FaceID ל־Access1"
+        : error.message === "camera_unavailable" ? "המצלמה אינה זמינה כרגע" : error.message, "error");
+    } finally { setBusy(false); }
+  };
+  const status = !on && state !== "blocked" ? (connected ? "כבוי. המצלמה לא מבקשת פתיחת דלת." : "חברו קודם את FaceID ל־Access1.")
+    : state === "assigned" ? "משויכת לקורא ב־Access1"
+    : state === "waiting_assignment" ? "ממתינה לשיוך: ב־Access1 פתחו דלתות ← קורא ובחרו את המצלמה"
+    : state === "blocked" ? doorReasons[reason] || reason
+    : "ממתינה לסנכרון עם Access1";
+  return <div className="setting-row important">
+    <div><b>שימוש כמצלמת דלת ב־Access1</b><span role="status">{status}</span></div>
+    <button type="button" role="switch" aria-checked={on} aria-label={`שימוש כמצלמת דלת ${camera.camera}`} className={`switch ${on ? "on" : ""}`} disabled={busy || (!on && !connected)} onClick={change}><i /></button>
+  </div>;
+}
+
 function CameraSettings({ camera, onSaved, onToggle }) {
   const [form, setForm] = useState({ ...camera });
   const toast = useToast();
@@ -209,6 +260,7 @@ function CameraSettings({ camera, onSaved, onToggle }) {
       <div><b>זיהוי במצלמה</b><span>כיבוי מפסיק את הזיהוי האוטומטי במצלמה ב־FaceID</span></div>
       <button type="button" role="switch" aria-checked={Boolean(camera.enabled)} aria-label={`זיהוי במצלמה ${camera.camera}`} className={`switch ${camera.enabled ? "on" : ""}`} onClick={() => onToggle(camera.camera, !camera.enabled)}><i /></button>
     </div>
+    <DoorUse camera={camera} onSaved={onSaved} />
     <label>מקור תצפית / Observation source<select aria-label="Observation source" value={form.observation_source || "snapshots"} onChange={e => setForm({ ...form, observation_source:e.target.value })}>
       <option value="snapshots">תמונות קיימות / Existing snapshots</option><option value="frigate_restream">שידור Frigate / Frigate restream</option><option value="direct_rtsp">מצלמה ישירה / Direct RTSP</option>
     </select></label>
@@ -236,7 +288,7 @@ function CameraSettings({ camera, onSaved, onToggle }) {
       <label>תפקיד המצלמה<select value={form.role || "observation"} onChange={(e) => setForm({ ...form, role: e.target.value })}>{Object.entries(roleLabels).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
       <label>מצב עבודה<select value={form.mode || "standard"} onChange={(e) => setForm({ ...form, mode: e.target.value })}>{Object.entries(modeLabels).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
       <label className="range-label"><span>גודל פנים מינימלי <b>{form.min_face_px}px</b></span><input type="range" min="24" max="240" step="4" value={form.min_face_px} onChange={(e) => setForm({ ...form, min_face_px: e.target.value })} /></label>
-      <label>הגנת חיוּת<select value={form.liveness_mode || "off"} onChange={(e) => setForm({ ...form, liveness_mode: e.target.value })}><option value="local_only">זיהוי מקומי בלבד — ללא חיוּת, כניסה או MQTT</option><option value="off">כבויה</option><option value="advisory">מסייעת בלבד</option><option value="required">חובה — חסימה ללא אישור</option></select></label>
+      <label>הגנת חיוּת<select value={form.liveness_mode || "off"} disabled={Boolean(form.access1_door)} onChange={(e) => setForm({ ...form, liveness_mode: e.target.value })}><option value="local_only">זיהוי מקומי בלבד — ללא חיוּת, כניסה או MQTT</option><option value="off">כבויה</option><option value="advisory">מסייעת בלבד</option><option value="required">חובה — חסימה ללא אישור</option></select>{form.access1_door && <small>מצלמת דלת ב־Access1: בדיקת חיוּת היא חובה</small>}</label>
     </div>
     <div className="camera-options" role="group" aria-label="אפשרויות זיהוי">
       {recognitionMode === "event" && <label className="face-check"><input type="checkbox" checked={Boolean(form.fast_recognition)} onChange={e => setForm({ ...form, fast_recognition: e.target.checked })} /><span><b>זיהוי מהיר</b><small>פחות המתנה, אותם ספי אישור</small></span></label>}
@@ -304,7 +356,7 @@ export function LivenessPage({ session } = {}) {
     <PageHeader eyebrow="Anti-Spoofing" title="הגנה מזיוף" description="במצלמות כניסה קרובות מומלץ מצב חובה. במצלמות רחוקות התחל במצב מסייע כדי לא לחסום אנשים אמיתיים." />
     <div className="metrics-grid"><Metric icon={ShieldCheck} label="מודל חיוּת" value={status.model_available ? "מוכן" : "לא זמין"} note={status.enabled ? "הבדיקה פעילה" : "כבויה בהגדרות התוסף"} tone={status.model_available ? "green" : "red"} /><Metric icon={CircleDot} label="פריימים נדרשים" value={status.required_frames || 3} note="החלטה מתקבלת מרצף תמונות" tone="turquoise" /><Metric icon={AlertTriangle} label="נחסמו לאחרונה" value={data.data?.blocked?.length || 0} note="חשד לזיוף או חיוּת שלא אומתה" tone="amber" /></div>
     <div className="safety-banner"><AlertTriangle /><div><b>מגבלת אבטחה חשובה</b><p>מצלמת RGB רגילה יכולה לצמצם תמונות מודפסות ומסכים, אך אינה מבטיחה הגנה מפני מסכה תלת־ממדית או וידאו מתקדם. לפתיחת דלת השאר תמיד אימות נוסף.</p></div></div>
-    <div className="protection-grid">{(data.data?.cameras || []).map((camera) => <Panel key={camera.camera}><div className="panel-heading"><div><span className="eyebrow">{camera.mode === "intercom" ? "אינטרקום" : "מצלמה"}</span><h2>{camera.camera}</h2></div><Badge tone={camera.liveness_mode === "required" ? "success" : camera.liveness_mode === "advisory" ? "warning" : "neutral"}>{camera.liveness_mode === "required" ? "חיוּת חובה" : camera.liveness_mode === "advisory" ? "בדיקה מסייעת" : camera.liveness_mode === "local_only" ? "זיהוי מקומי בלבד" : "כבוי"}</Badge></div>{canPreview && <LiveFrame camera={camera.camera} />}{canAdmin && <label>רמת הגנה<select value={camera.liveness_mode || "off"} onChange={(e) => setMode(camera.camera, e.target.value)}><option value="local_only">זיהוי מקומי בלבד — ללא חיוּת, כניסה או MQTT</option><option value="off">כבוי</option><option value="advisory">מסייעת — מציגה אזהרה בלבד</option><option value="required">חובה — חוסמת ללא הוכחת חיוּת</option></select></label>}</Panel>)}</div>
+    <div className="protection-grid">{(data.data?.cameras || []).map((camera) => <Panel key={camera.camera}><div className="panel-heading"><div><span className="eyebrow">{camera.mode === "intercom" ? "אינטרקום" : "מצלמה"}</span><h2>{camera.camera}</h2></div><Badge tone={camera.liveness_mode === "required" ? "success" : camera.liveness_mode === "advisory" ? "warning" : "neutral"}>{camera.access1_door ? "חובה · דלת Access1" : camera.liveness_mode === "required" ? "חיוּת חובה" : camera.liveness_mode === "advisory" ? "בדיקה מסייעת" : camera.liveness_mode === "local_only" ? "זיהוי מקומי בלבד" : "כבוי"}</Badge></div>{canPreview && <LiveFrame camera={camera.camera} />}{canAdmin && <label>רמת הגנה<select value={camera.liveness_mode || "off"} disabled={Boolean(camera.access1_door)} onChange={(e) => setMode(camera.camera, e.target.value)}><option value="local_only">זיהוי מקומי בלבד — ללא חיוּת, כניסה או MQTT</option><option value="off">כבוי</option><option value="advisory">מסייעת — מציגה אזהרה בלבד</option><option value="required">חובה — חוסמת ללא הוכחת חיוּת</option></select></label>}</Panel>)}</div>
     <Panel><div className="panel-heading"><div><span className="eyebrow">היסטוריה</span><h2>ניסיונות שנחסמו</h2></div></div><div className="blocked-list">{(data.data?.blocked || []).map((event) => <div key={event.event_id}><Badge tone="danger">{event.status === "spoof_suspected" ? "חשד לתמונה" : "לא אומת"}</Badge><span><b>{event.camera}</b><small>{dateTime(event.start_ts || event.updated_ts)}</small></span><strong>{percent(event.liveness_score)}</strong></div>)}</div>{!data.data?.blocked?.length && <Empty icon={ShieldCheck} title="אין ניסיונות חשודים" text="לא נרשמו לאחרונה אירועים שנחסמו בגלל בדיקת חיוּת." />}</Panel>
   </>;
 }

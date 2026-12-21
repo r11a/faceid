@@ -4,7 +4,9 @@ Matching per Cosine-Similarity (Embeddings sind L2-normiert -> Dot-Product).
 Kein Training, kein Overfitting: jedes Bild ist ein eigener Vergleichspunkt.
 """
 import json
+import functools
 import hashlib
+import logging
 import unicodedata
 import os
 import re
@@ -12,10 +14,13 @@ import shutil
 import threading
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 
 def _atomic_write_bytes(path: Path, data: bytes):
@@ -50,6 +55,26 @@ def _atomic_save_npy(path: Path, value: np.ndarray):
         tmp.unlink(missing_ok=True)
 
 
+def _save_picture(path: Path, image: np.ndarray, quality: int = 92):
+    """7.6.19: the whole picture, or an OSError and no file."""
+    done, data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not done:
+        raise OSError(f"{path.name}: the picture could not be encoded")
+    try:
+        path.write_bytes(data)
+    except OSError:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _free_id(prefix: str, folder: Path) -> str:
+    """7.6.19: the time in milliseconds, moved on while it is taken: two pictures never share a name."""
+    number = int(time.time() * 1000)
+    while any((folder / f"{prefix}{number}{kind}").exists() for kind in (".json", ".jpg")):
+        number += 1
+    return f"{prefix}{number}"
+
+
 def slugify(name: str) -> str:
     normalized = unicodedata.normalize("NFKC", name).strip().casefold()
     s = normalized
@@ -74,6 +99,26 @@ def _same_name(a: str, b: str) -> bool:
     )
 
 
+KEEP_PER_CAMERA = 3       # 7.6.14: the match score averages a person's three closest photos
+CLEAN_UP_SIMILARITY = 0.90  # two photos this alike are one look; the same value as when adding
+
+
+class Outdated(ValueError):
+    def __init__(self):
+        super().__init__("שחזור גיבוי נכשל ולא נשמר שינוי. הפעילו מחדש את FaceID ונסו שוב")
+
+
+def _changes_people(method):
+    """7.6.21: refused while the people in memory may not be those on the disk (see restore.py): saving
+    one photo would write the wrong person's face data over the right ones."""
+    @functools.wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._lock:
+            self.refuse_if_outdated()
+            return method(self, *args, **kwargs)
+    return guarded
+
+
 class Gallery:
     def __init__(self, data_dir: Path, top_k: int = 3, max_per_person: int = 40):
         self.persons_dir = data_dir / "persons"
@@ -84,8 +129,6 @@ class Gallery:
         self.ignored_dir.mkdir(parents=True, exist_ok=True)
         self.top_k = max(1, int(top_k))
         self.max_per_person = int(max_per_person)  # 0 = unbegrenzt
-        self.trimmed_keep = 10  # wie viele beiseitegelegte Fotos je Person aufgehoben werden
-        self.dedupe_threshold = 0.65  # ab hier gilt ein Foto als Duplikat (Hover-Highlight + Dedup)
         # The review queue is an inbox, not a second photo archive. Recognition
         # events remain in AuditStore even when their temporary review crop is pruned.
         self.review_queue_max_total = 200
@@ -94,17 +137,24 @@ class Gallery:
         self.review_queue_dedupe_days = 7
         self._lock = threading.RLock()
         self.assignment_lock = self._lock
+        self.damaged = []  # 7.6.19: folders of people whose files cannot be read; they stay on the disk
+        self.outdated = False   # 7.6.21: set by a restore that could not be undone completely
         self._cache = {}  # slug -> {"name":..., "emb": np.ndarray, "files": [...]}
+        self._aside_logs = {}  # slug -> (file signature, entries); persons() asks on every page
         self._ign_emb = np.zeros((0, 512), dtype=np.float32)
         self._ign_ids: list[str] = []
         self._ign_groups: list[str] = []
         self.reload()
 
+    def refuse_if_outdated(self):
+        if self.outdated:
+            raise Outdated()
+
     # ---------- Laden / Speichern ----------
 
     def reload(self):
         with self._lock:
-            self._cache = {}
+            cache, damaged = {}, []     # 7.6.19: the present gallery stays until the new one is complete
             for pdir in sorted(self.persons_dir.iterdir()):
                 if not pdir.is_dir():
                     continue
@@ -112,10 +162,18 @@ class Gallery:
                 emb_f = pdir / "embeddings.npy"
                 if not meta_f.exists() or not emb_f.exists():
                     continue
-                meta = json.loads(meta_f.read_text(encoding="utf-8"))
-                emb = np.load(emb_f)
+                try:
+                    meta, emb = json.loads(meta_f.read_text(encoding="utf-8")), np.load(emb_f, allow_pickle=False)
+                    if not (isinstance(meta, dict) and isinstance(meta.get("files", []), list) and emb.ndim == 2
+                            and emb.shape[1] == 512 and np.isfinite(emb).all()):
+                        raise ValueError("unexpected content")
+                except (ValueError, OSError, EOFError, TypeError) as exc:
+                    # 7.6.19: one damaged person no longer stops FaceID; the health page names the folder.
+                    log.error("The gallery folder of %s cannot be read and is left out: %s", pdir.name, exc)
+                    damaged.append(pdir.name)
+                    continue
                 files, changed = self._repair_person(pdir, meta, emb)
-                self._cache[pdir.name] = {
+                cache[pdir.name] = {
                     "name": meta.get("name", pdir.name),
                     "emb": emb,
                     "files": files,
@@ -134,23 +192,27 @@ class Gallery:
             for jf in sorted(self.ignored_dir.glob("*.json")):
                 try:
                     m = json.loads(jf.read_text(encoding="utf-8"))
-                except (json.JSONDecodeError, OSError):
+                    vector = np.asarray(m["embedding"], dtype=np.float32)
+                    if vector.shape != (512,) or not np.isfinite(vector).all():
+                        raise ValueError("unexpected content")
+                except (ValueError, OSError, KeyError, TypeError):
                     continue
-                embs.append(m["embedding"])
+                embs.append(vector)
                 ids.append(jf.stem)
                 groups.append(m.get("group"))
-            self._ign_emb = np.array(embs, dtype=np.float32) if embs else np.zeros((0, 512), dtype=np.float32)
-            self._ign_ids = ids
+            ign_emb = np.stack(embs) if embs else np.zeros((0, 512), dtype=np.float32)
             # Migration: Anker ohne Gruppe greedy zuordnen (ähnlich -> selbe Gruppe)
             for i, grp in enumerate(groups):
                 if grp:
                     continue
-                sims = self._ign_emb @ self._ign_emb[i]
+                sims = ign_emb @ ign_emb[i]
                 cand = [(float(sims[j]), groups[j]) for j in range(len(ids)) if j != i and groups[j]]
                 best = max(cand, default=(0.0, None))
                 groups[i] = best[1] if best[0] >= 0.5 else f"g{ids[i]}"
                 self._rewrite_ignored_meta(ids[i], {"group": groups[i]})
-            self._ign_groups = groups
+            # 7.6.21: last, so that an error above changes nothing here
+            self._cache, self.damaged = cache, damaged
+            self._ign_emb, self._ign_ids, self._ign_groups = ign_emb, ids, groups
 
     def _repair_person(self, pdir: Path, meta: dict, emb: "np.ndarray"):
         """Alt-Daten (vor v0.2.1) heilen: doppelte/fehlende Dateinamen 1:1 zu Embeddings
@@ -161,87 +223,144 @@ class Gallery:
         changed = False
         # Länge an Embeddings angleichen (Guard; sollte selten nötig sein)
         if len(files) < n:
-            files += [f"missing_{i}.jpg" for i in range(len(files), n)]
+            # 7.6.19: a save that was cut off leaves its photo in the folder, not yet in the list.
+            spare = sorted(path.name for path in pdir.glob("*.jpg") if path.name not in files)
+            files += spare if len(spare) == n - len(files) else [f"missing_{i}.jpg" for i in range(len(files), n)]
             changed = True
         elif len(files) > n:
+            # 7.6.14: an interrupted set-aside saved the matrix without these photos, not yet the list.
+            for fn in [e["file"] for e in self._aside_log(pdir.name)]:
+                if len(files) > n and fn in files:
+                    files.remove(fn)
             files = files[:n]
             changed = True
-        # Dateinamen eindeutig machen; für Kollisionen vorhandenes JPG kopieren
+        # Dateinamen eindeutig machen; für Kollisionen das vorhandene JPG dieses Namens kopieren.
+        # 7.6.19: a missing photo stays missing; another photo is never shown in its place.
         seen, out = set(), []
         for i, fn in enumerate(files):
-            src = pdir / fn
-            if fn in seen or not src.exists():
-                stem = Path(fn).stem.split("_dup")[0]
-                new = f"{stem}_dup{i}.jpg"
-                while new in seen or (pdir / new).exists():
-                    new = f"{stem}_dup{i}_{len(seen)}.jpg"
-                # Bildquelle: das (überlebende) JPG dieses Namens, sonst irgendein vorhandenes
-                real = src if src.exists() else next((pdir / o for o in files if (pdir / o).exists()), None)
-                if real is not None and real.exists():
-                    shutil.copyfile(real, pdir / new)
-                fn = new
+            if fn in seen:
+                src, stem, number = pdir / fn, Path(fn).stem.split("_dup")[0], 0
+                fn = f"{stem}_dup{i}.jpg"
+                while fn in seen or fn in files or (pdir / fn).exists():
+                    number += 1
+                    fn = f"{stem}_dup{i}_{number}.jpg"
+                if src.exists():
+                    shutil.copyfile(src, pdir / fn)
                 changed = True
             seen.add(fn)
             out.append(fn)
         return out, changed
 
     @staticmethod
-    def _most_isolated(emb: np.ndarray, k: int = 5, keep_last: bool = False) -> tuple[int, float]:
-        """Choose the least supported reference by mean similarity to its nearest neighbors."""
+    def _most_redundant(emb: np.ndarray, removable=None) -> tuple[int, float]:
+        """Choose the reference most similar to all others: a near-duplicate adds least.
+
+        Unusual references (night/IR, a side angle) are kept. ``removable`` limits the choice
+        to these indices. Returns the index and its mean similarity to the others."""
         count = len(emb)
         if count < 2:
             raise ValueError("need at least two photos to pick one to set aside")
         sims = emb @ emb.T
-        np.fill_diagonal(sims, -np.inf)
-        neighbors = max(1, min(k, count - 1))
-        support = np.partition(sims, -neighbors, axis=1)[:, -neighbors:].mean(axis=1)
-        drop = int(np.argmin(support[:-1] if keep_last else support))
-        # The trim log records similarity to all other references.
-        sims[drop, drop] = 0.0
-        return drop, float(sims[drop].sum() / (count - 1))
+        np.fill_diagonal(sims, 0.0)
+        mean_sim = sims.sum(axis=1) / (count - 1)
+        choice = list(range(count)) if removable is None else list(removable)
+        drop = choice[int(np.argmax(mean_sim[choice]))]
+        return drop, float(mean_sim[drop])
+
+    @staticmethod
+    def _spare(entry, active) -> list[int]:
+        """7.6.14: the photos FaceID may set aside by itself: never one of a camera's last three
+        (photos without a camera count as one group)."""
+        sources = entry.get("sources") or {}
+        camera = {i: (sources.get(entry["files"][i]) or {}).get("camera") or "" for i in active}
+        count = Counter(camera.values())
+        return [i for i in active if count[camera[i]] > KEEP_PER_CAMERA]
+
+    def _over_limit(self, entry, keep_last: bool = False) -> list[tuple]:
+        """What goes over the per-person limit. With few photos of many cameras that may be nothing."""
+        active, drops = list(range(len(entry["files"]))), []
+        while self.max_per_person and len(active) > self.max_per_person:
+            spare = self._spare(entry, active)
+            if keep_last:
+                spare = [i for i in spare if i != len(entry["files"]) - 1]
+            if not spare:
+                break
+            at, mean_sim = self._most_redundant(entry["emb"][active], [active.index(i) for i in spare])
+            drops.append((active.pop(at), mean_sim, "over the per-person photo limit — most similar to your other photos", ""))
+        return drops
 
     def _trimmed_dir(self, slug: str) -> Path:
         d = self.persons_dir / slug / "_trimmed"
         d.mkdir(exist_ok=True)
         return d
 
-    def _trim_face(self, slug: str, fname: str, emb, mean_sim: float, reason: str = "over the per-person photo limit — least similar to your other photos", partner: str = ""):
-        td = self._trimmed_dir(slug)
-        source = self._cache[slug].get("sources", {}).get(fname)
-        src = self.persons_dir / slug / fname
-        if src.exists():
-            src.rename(td / fname)
-        log_f = td / "log.json"
+    def _aside_log(self, slug: str) -> list:
+        """The set-aside photos' log, read again only when it changed."""
+        path = self.persons_dir / slug / "_trimmed" / "log.json"
         try:
-            log = json.loads(log_f.read_text(encoding="utf-8")) if log_f.exists() else []
+            stat = path.stat()
+            signature = stat.st_mtime_ns, stat.st_size, stat.st_ino
+            cached = self._aside_logs.get(slug)
+            if cached is None or cached[0] != signature:
+                cached = self._aside_logs[slug] = signature, json.loads(path.read_text(encoding="utf-8"))
+            return cached[1]
         except (json.JSONDecodeError, OSError):
-            log = []
-        log.insert(0, {"file": fname, "ts": time.time(), "mean_sim": round(mean_sim, 3),
-                       "reason": reason, "partner": partner,
-                       **({"source": source} if source else {}),
-                       "embedding": [round(float(v), 6) for v in emb]})
-        # Getrimmt-Ordner begrenzen: nur die neuesten trimmed_keep aufheben, Rest löschen
-        keep = self.trimmed_keep if self.trimmed_keep and self.trimmed_keep > 0 else len(log)
-        for old in log[keep:]:
-            (td / old["file"]).unlink(missing_ok=True)
-        log = log[:keep]
-        _atomic_write_json(log_f, log)
+            return []
+
+    @_changes_people
+    def _set_aside(self, slug: str, drops: list[tuple]) -> int:
+        """7.6.14: the one way out of the gallery that FaceID takes: (index, mean similarity, reason,
+        partner) each. The photo and its log entry are in place before the gallery lets go of it, so
+        nothing is lost when this fails or stops halfway. Only a person deletes a set-aside photo."""
+        if not drops:
+            return 0
+        entry, pdir, folder = self._cache[slug], self.persons_dir / slug, self._trimmed_dir(slug)
+        gone, before, placed = {drop[0] for drop in drops}, self._aside_log(slug), []
+        names = [entry["files"][i] for i in sorted(gone)]
+        sources = entry.get("sources") or {}
+        rows = [{"file": entry["files"][i], "ts": time.time(), "mean_sim": round(mean_sim, 3),
+                 "reason": reason, "partner": partner,
+                 **({"source": sources[entry["files"][i]]} if entry["files"][i] in sources else {}),
+                 "embedding": [round(float(v), 6) for v in entry["emb"][i]]}
+                for i, mean_sim, reason, partner in reversed(drops)]
+        keep = [i for i in range(len(entry["files"])) if i not in gone]
+        after = {**entry, "files": [entry["files"][i] for i in keep], "emb": entry["emb"][keep],
+                 "sources": {name: source for name, source in sources.items() if name not in names}}
+        try:
+            for name in names:
+                if (pdir / name).exists():
+                    (folder / name).unlink(missing_ok=True)
+                    try:
+                        os.link(pdir / name, folder / name)
+                    except OSError:         # a file system without hard links
+                        shutil.copyfile(pdir / name, folder / name)
+                    placed.append(folder / name)
+            _atomic_write_json(folder / "log.json", rows + [e for e in before if e["file"] not in names])
+            self._persist(slug, after)
+        except BaseException:
+            self._persist(slug)             # if this fails too, the next start sorts it out from the log
+            _atomic_write_json(folder / "log.json", before)
+            for path in placed:
+                path.unlink(missing_ok=True)
+            raise
+        entry.update(after)
+        for path in (pdir / name for name in names):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                log.warning("A set-aside photo's first copy could not be removed: %s", path.name)
+        return len(names)
 
     def trimmed(self, slug: str):
         td = self.persons_dir / slug / "_trimmed"
-        log_f = td / "log.json"
-        if not log_f.exists():
-            return []
-        try:
-            log = json.loads(log_f.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return []
-        entry = self._cache.get(slug)
-        act_emb = entry["emb"] if entry else np.zeros((0, 512), dtype=np.float32)
-        act_files = entry["files"] if entry else []
+        log = self._aside_log(slug)
+        with self._lock:
+            entry = self._cache.get(slug)
+            act_emb = entry["emb"] if entry else np.zeros((0, 512), dtype=np.float32)
+            act_files = list(entry["files"]) if entry else []
         out = []
         for e in log:
-            if not (td / e["file"]).exists():
+            if e["file"] in act_files or not (td / e["file"]).exists():
                 continue
             similar = []
             partner = e.get("partner") or ""
@@ -268,6 +387,7 @@ class Gallery:
                                  else "limit")})
         return out
 
+    @_changes_people
     def restore_trimmed(self, slug: str, fname: str) -> bool:
         """Getrimmtes Foto zurück in die Galerie holen (Cap wird dabei NICHT erzwungen)."""
         with self._lock:
@@ -276,20 +396,22 @@ class Gallery:
             log_f = td / "log.json"
             if entry is None or not log_f.exists():
                 return False
-            log = json.loads(log_f.read_text(encoding="utf-8"))
-            rec = next((e for e in log if e["file"] == fname), None)
-            if rec is None or not (td / fname).exists():
+            rows = json.loads(log_f.read_text(encoding="utf-8"))
+            rec = next((e for e in rows if e["file"] == fname), None)
+            if rec is None or fname in entry["files"] or not (td / fname).exists():
                 return False
-            (td / fname).rename(self.persons_dir / slug / fname)
+            # The gallery has it before the log forgets it: an interruption loses nothing.
+            shutil.copyfile(td / fname, self.persons_dir / slug / fname)
             entry["emb"] = np.vstack([entry["emb"], np.array(rec["embedding"], dtype=np.float32)[None, :]])
             entry["files"].append(fname)
             if rec.get("source"):
                 entry.setdefault("sources", {})[fname] = rec["source"]
-            log = [e for e in log if e["file"] != fname]
-            _atomic_write_json(log_f, log)
             self._persist(slug)
+            _atomic_write_json(log_f, [e for e in rows if e["file"] != fname])
+            (td / fname).unlink(missing_ok=True)
             return True
 
+    @_changes_people
     def delete_trimmed(self, slug: str, fname: str):
         td = self.persons_dir / slug / "_trimmed"
         log_f = td / "log.json"
@@ -301,6 +423,7 @@ class Gallery:
             except (json.JSONDecodeError, OSError):
                 pass
 
+    @_changes_people
     def clear_trimmed(self, slug: str) -> int:
         td = self.persons_dir / slug / "_trimmed"
         if not td.exists():
@@ -311,9 +434,9 @@ class Gallery:
         (td / "log.json").unlink(missing_ok=True)
         return n
 
-    def _persist(self, slug: str):
+    def _persist(self, slug: str, entry: dict | None = None):
         pdir = self.persons_dir / slug
-        entry = self._cache[slug]
+        entry = entry or self._cache[slug]
         _atomic_save_npy(pdir / "embeddings.npy", entry["emb"])
         _atomic_write_json(
             pdir / "meta.json",
@@ -329,15 +452,17 @@ class Gallery:
 
     def persons(self):
         with self._lock:
-            return {
+            people = {
                 slug: {"name": e["name"], "count": len(e["files"]), "files": list(e["files"]),
                        "favorite": bool(e.get("favorite", False)),
                        "watchlist": e.get("watchlist", "normal"),
                        "notify_on_recognition": bool(e.get("notify_on_recognition", False)),
-                       "sources": dict(e.get("sources", {})),
-                       "trimmed": self.trimmed(slug)}
+                       "sources": dict(e.get("sources", {}))}
                 for slug, e in self._cache.items()
             }
+        for slug, person in people.items():     # recognition does not wait for this part
+            person["trimmed"] = self.trimmed(slug)
+        return people
 
     def alert_policy(self, name):
         """Read cached policy without loading photo lists or discarded-photo logs."""
@@ -346,6 +471,7 @@ class Gallery:
             return {"watchlist": person.get("watchlist", "normal"),
                     "notify_on_recognition": bool(person.get("notify_on_recognition", False))}
 
+    @_changes_people
     def set_alert_policy(self, slug, *, watchlist=None, notify_on_recognition=None):
         with self._lock:
             if slug not in self._cache:
@@ -359,6 +485,7 @@ class Gallery:
             self._persist(slug)
             return True
 
+    @_changes_people
     def set_favorite(self, slug: str, fav: bool) -> bool:
         with self._lock:
             entry = self._cache.get(slug)
@@ -368,6 +495,7 @@ class Gallery:
             self._persist(slug)
             return True
 
+    @_changes_people
     def rename_person(self, slug: str, name: str) -> bool:
         name = str(name).strip()
         if not name or len(name) > 100:
@@ -394,6 +522,7 @@ class Gallery:
                 raise KeyError(slug)
             return entry["emb"].copy()
 
+    @_changes_people
     def create_person(self, name: str) -> str:
         slug = slugify(name)
         with self._lock:
@@ -423,6 +552,7 @@ class Gallery:
             self._persist(slug)
         return slug
 
+    @_changes_people
     def add_face(self, slug: str, crop_bgr: np.ndarray, embedding: np.ndarray,
                  source: dict | None = None) -> str:
         """Gesichts-Crop + Embedding einer Person hinzufügen.
@@ -434,38 +564,39 @@ class Gallery:
             if slug not in self._cache:
                 raise KeyError(slug)
             entry = self._cache[slug]
-            fname = f"{int(time.time() * 1000)}_{len(entry['files'])}.jpg"  # Suffix gegen ms-Kollisionen
-            cv2.imwrite(str(self.persons_dir / slug / fname), crop_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
-            entry["emb"] = np.vstack([entry["emb"], embedding.astype(np.float32)[None, :]])
-            entry["files"].append(fname)
-            if source:
-                entry.setdefault("sources", {})[fname] = {
-                    k: v for k, v in source.items() if v is not None}
-            if self.max_per_person and len(entry["files"]) > self.max_per_person:
-                drop, mean_sim = self._most_isolated(entry["emb"], keep_last=True)
-                self._trim_face(slug, entry["files"][drop], entry["emb"][drop], mean_sim)
-                entry.get("sources", {}).pop(entry["files"][drop], None)
-                entry["files"].pop(drop)
-                entry["emb"] = np.delete(entry["emb"], drop, axis=0)
-            self._persist(slug)
+            path = self.persons_dir / slug / f"{int(time.time() * 1000)}_{len(entry['files'])}.jpg"
+            while path.exists():
+                path = path.with_name(f"{path.stem}_1.jpg")
+            fname = path.name
+            # 7.6.19: the photo first; the gallery knows it only when photo, vector and list are saved.
+            _save_picture(path, crop_bgr)
+            after = {**entry, "files": [*entry["files"], fname],
+                     "emb": np.vstack([entry["emb"], embedding.astype(np.float32)[None, :]]),
+                     "sources": {**(entry.get("sources") or {}),
+                                 **({fname: {k: v for k, v in source.items() if v is not None}} if source else {})}}
+            try:
+                self._persist(slug, after)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                self._persist(slug)
+                raise
+            entry.update(after)
+            try:
+                self._set_aside(slug, self._over_limit(entry, keep_last=True))
+            except OSError:
+                log.exception("A photo over the limit could not be set aside; it stays in use")
             return fname
 
     def enforce_cap_all(self) -> int:
         """Alle Personen sofort auf max_per_person trimmen (z. B. nach Cap-Senkung im
         Settings-Tab). Ausgemusterte Fotos wandern nach _trimmed. Gibt Anzahl zurück."""
-        if not self.max_per_person:
-            return 0
         total = 0
         with self._lock:
             for slug, entry in self._cache.items():
-                while len(entry["files"]) > self.max_per_person:
-                    drop, mean_sim = self._most_isolated(entry["emb"])
-                    self._trim_face(slug, entry["files"][drop], entry["emb"][drop], mean_sim)
-                    entry.get("sources", {}).pop(entry["files"][drop], None)
-                    entry["files"].pop(drop)
-                    entry["emb"] = np.delete(entry["emb"], drop, axis=0)
-                    total += 1
-                self._persist(slug)
+                try:
+                    total += self._set_aside(slug, self._over_limit(entry))
+                except OSError:
+                    log.exception("Photos over the limit could not be set aside; they stay in use")
         return total
 
     @staticmethod
@@ -478,106 +609,56 @@ class Gallery:
         img = cv2.resize(img, (size + 1, size))
         return (img[:, 1:] > img[:, :-1]).flatten()
 
-    def deduplicate_pixels(self, slug: str, max_hamming: int = 2, dry_run: bool = False) -> int:
-        """Bild-Dubletten entfernen: Fotos, deren BILD praktisch identisch zu einem
-        anderen ist. Das kommt vor, wenn dasselbe Foto zweimal landet — dann zeigen zwei
-        Kacheln dasselbe Gesicht, obwohl die hinterlegten Merkmale verschieden sind.
-        Solche Referenzen sind nicht beurteilbar und fliegen raus."""
-        with self._lock:
-            entry = self._cache.get(slug)
-            if entry is None:
-                return 0
-            pdir = self.persons_dir / slug
-            hashes = {}
-            for f in entry["files"]:
-                h = self._dhash(pdir / f)
-                if h is not None:
-                    hashes[f] = h
-            drop = set()
-            names = list(hashes)
-            for a in range(len(names)):
-                if names[a] in drop:
+    def _duplicates(self, slug: str, threshold: float) -> tuple[list, list]:
+        """7.6.14: what a clean-up sets aside, the same for its preview: (copies of one image file,
+        photos at least this alike that are not among the last three of their camera)."""
+        entry = self._cache[slug]
+        files, emb, sources = entry["files"], entry["emb"], entry.get("sources") or {}
+        active, copies, similar = list(range(len(files))), [], []
+        groups = {}
+        for i in active:
+            try:
+                digest = hashlib.sha256((self.persons_dir / slug / files[i]).read_bytes()).digest()
+            except OSError:
+                continue
+            groups.setdefault(digest, []).append(i)
+        for group in groups.values():
+            # The one that knows its camera stays, before an old "_dup" repair copy or a later one.
+            group.sort(key=lambda i: (not (sources.get(files[i]) or {}).get("camera"), "_dup" in files[i], i))
+            for i in group[1:]:
+                copies.append((i, 1.0, "same image as another photo — cannot be judged as its own reference", files[group[0]]))
+                active.remove(i)
+        sims = emb @ emb.T
+        np.fill_diagonal(sims, -1.0)
+        while len(active) > 1:
+            spare = set(self._spare(entry, active))
+            sub = sims[np.ix_(active, active)].copy()
+            fixed = [k for k, i in enumerate(active) if i not in spare]
+            sub[np.ix_(fixed, fixed)] = -1.0        # neither may go
+            a, b = (active[int(k)] for k in np.unravel_index(int(np.argmax(sub)), sub.shape))
+            if sims[a, b] < threshold:
+                break
+            mean = {i: float(sum(sims[i, j] for j in active if j != i) / (len(active) - 1)) for i in (a, b)}
+            drop = max((i for i in (a, b) if i in spare), key=lambda i: mean[i])
+            similar.append((drop, mean[drop], "near-duplicate of another photo — no added value for recognition",
+                            files[b if drop == a else a]))
+            active.remove(drop)
+        return copies, similar
+
+    def clean_up(self, threshold: float = CLEAN_UP_SIMILARITY, dry_run: bool = False) -> tuple[int, int]:
+        """Set duplicates aside for everybody: (identical images, very similar faces)."""
+        same = alike = 0
+        for slug in list(self._cache):
+            with self._lock:        # person by person: a recognition waits for one of them at most
+                if slug not in self._cache:
                     continue
-                for b in range(a + 1, len(names)):
-                    if names[b] in drop:
-                        continue
-                    if int((hashes[names[a]] != hashes[names[b]]).sum()) <= max_hamming:
-                        # das spaeter hinzugefuegte (bzw. _dup-Artefakt) weicht
-                        loser = names[b] if "_dup" not in names[a] else names[a]
-                        drop.add(loser)
-            if dry_run:
-                return len(drop)
-            moved = 0
-            for fname in list(drop):
-                if fname not in entry["files"]:
-                    continue
-                i = entry["files"].index(fname)
-                self._trim_face(slug, fname, entry["emb"][i], 1.0,
-                                reason="same image as another photo — cannot be judged as its own reference",
-                                partner=next((n for n in names if n not in drop and
-                                              int((hashes[n] != hashes[fname]).sum()) <= max_hamming), ""))
-                entry["files"].pop(i)
-                entry["emb"] = np.delete(entry["emb"], i, axis=0)
-                moved += 1
-            if moved:
-                self._persist(slug)
-            return moved
+                copies, similar = self._duplicates(slug, threshold)
+                if not dry_run:
+                    self._set_aside(slug, copies + similar)
+            same, alike = same + len(copies), alike + len(similar)
+        return same, alike
 
-    def deduplicate_pixels_all(self, max_hamming: int = 2, dry_run: bool = False) -> int:
-        return sum(self.deduplicate_pixels(s, max_hamming, dry_run) for s in list(self._cache.keys()))
-
-    def deduplicate_person(self, slug: str, threshold: float = None, dry_run: bool = False) -> int:
-        """Nahezu identische Fotos (Cosine >= threshold) beiseitelegen — sie bringen der
-        Erkennung nichts. Von jedem zu ähnlichen Paar geht das redundantere. dry_run zählt
-        nur (verschiebt nichts). Läuft, bis kein Paar mehr über der Schwelle liegt."""
-        if threshold is None:
-            threshold = self.dedupe_threshold
-        with self._lock:
-            entry = self._cache.get(slug)
-            if entry is None:
-                return 0
-            if dry_run:
-                # Simulation auf Kopie: aktive-Maske, ohne Dateien anzufassen
-                emb = entry["emb"]
-                active = np.ones(emb.shape[0], dtype=bool)
-                removed = 0
-                while active.sum() > 1:
-                    ai = np.where(active)[0]
-                    sub = emb[ai]
-                    sims = sub @ sub.T
-                    np.fill_diagonal(sims, -1.0)
-                    p = int(np.argmax(sims))
-                    r, c = np.unravel_index(p, sims.shape)
-                    if sims[r, c] < threshold:
-                        break
-                    mean = sims.mean(axis=1)  # sub-mean
-                    drop_local = r if mean[r] >= mean[c] else c
-                    active[ai[drop_local]] = False
-                    removed += 1
-                return removed
-            moved = 0
-            while len(entry["files"]) > 1:
-                sims = entry["emb"] @ entry["emb"].T
-                np.fill_diagonal(sims, 0.0)
-                i, jx = np.unravel_index(int(np.argmax(sims)), sims.shape)
-                if sims[i, jx] < threshold:
-                    break
-                mean = sims.mean(axis=1)
-                drop = i if mean[i] >= mean[jx] else jx
-                keeper = jx if drop == i else i
-                self._trim_face(slug, entry["files"][drop], entry["emb"][drop], float(mean[drop]),
-                                reason="near-duplicate of another photo — no added value for recognition",
-                                partner=entry["files"][keeper])
-                entry["files"].pop(drop)
-                entry["emb"] = np.delete(entry["emb"], drop, axis=0)
-                moved += 1
-            if moved:
-                self._persist(slug)
-            return moved
-
-    def deduplicate_all(self, threshold: float = None, dry_run: bool = False) -> int:
-        return sum(self.deduplicate_person(s, threshold, dry_run) for s in list(self._cache.keys()))
-
+    @_changes_people
     def delete_face(self, slug: str, fname: str):
         with self._lock:
             entry = self._cache[slug]
@@ -595,18 +676,11 @@ class Gallery:
             entry = self._cache.get(slug)
             if entry is None or fname not in entry["files"]:
                 return False
-            idx = entry["files"].index(fname)
-            emb = entry["emb"][idx]
-            self._trim_face(
-                slug, fname, emb, 0.0,
-                reason=(reason or "set aside by the gallery coach")[:240],
-            )
-            entry.get("sources", {}).pop(fname, None)
-            entry["files"].pop(idx)
-            entry["emb"] = np.delete(entry["emb"], idx, axis=0)
-            self._persist(slug)
+            self._set_aside(slug, [(entry["files"].index(fname), 0.0,
+                                    (reason or "set aside by the gallery coach")[:240], "")])
             return True
 
+    @_changes_people
     def unassign_face(self, slug: str, fname: str) -> bool:
         """Gesicht aus einer Person entfernen und zurück in die Unknown-Queue legen."""
         with self._lock:
@@ -615,7 +689,7 @@ class Gallery:
                 return False
             idx = entry["files"].index(fname)
             emb = entry["emb"][idx]
-            uid = f"u{int(time.time() * 1000)}"
+            uid = _free_id("u", self.unknown_dir)
             (self.persons_dir / slug / fname).rename(self.unknown_dir / f"{uid}.jpg")
             _atomic_write_json(
                 self.unknown_dir / f"{uid}.json",
@@ -627,6 +701,7 @@ class Gallery:
             self._persist(slug)
             return True
 
+    @_changes_people
     def delete_person(self, slug: str):
         with self._lock:
             entry = self._cache.pop(slug, None)
@@ -721,6 +796,8 @@ class Gallery:
                 return False
             meta = json.loads(jf.read_text(encoding="utf-8"))
             iid = f"i{uid.lstrip('ui')}"
+            if (self.ignored_dir / f"{iid}.json").exists():
+                iid = _free_id("i", self.ignored_dir)
             img.rename(self.ignored_dir / f"{iid}.jpg")
             grp = group or f"g{iid}"
             payload = {k: v for k, v in meta.items() if k in ("camera", "ts", "embedding")}
@@ -733,6 +810,7 @@ class Gallery:
             self._ign_groups.append(grp)
             return True
 
+    @_changes_people
     def ignore_person(self, slug: str) -> int:
         """Ganze Person in die Ignore-Liste überführen (alle Bilder werden Negativ-Anker)."""
         with self._lock:
@@ -770,7 +848,11 @@ class Gallery:
                 return None
             grp = self._ign_groups[int(np.argmax(sims))]  # lernt in die Gruppe des besten Ankers
             iid = f"i{int(time.time() * 1000)}_{len(self._ign_ids)}"
-            cv2.imwrite(str(self.ignored_dir / f"{iid}.jpg"), crop_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            try:
+                _save_picture(self.ignored_dir / f"{iid}.jpg", crop_bgr)
+            except OSError:
+                log.exception("An ignored face's picture could not be saved; it is not learned")
+                return None
             _atomic_write_json(
                 self.ignored_dir / f"{iid}.json",
                 {"camera": "", "ts": time.time(), "auto": True, "group": grp,
@@ -815,7 +897,7 @@ class Gallery:
             if not jf.exists() or not img.exists():
                 return False
             meta = json.loads(jf.read_text(encoding="utf-8"))
-            uid = f"u{int(time.time() * 1000)}"
+            uid = _free_id("u", self.unknown_dir)
             img.rename(self.unknown_dir / f"{uid}.jpg")
             meta.update(ts=time.time(), event_id="", restored=True)
             _atomic_write_json(self.unknown_dir / f"{uid}.json", meta)
@@ -852,10 +934,17 @@ class Gallery:
                     sim = float(np.dot(np.array(m["embedding"], dtype=np.float32), embedding))
                     if sim > dedupe_sim:
                         return None
-            uid = f"u{int(now * 1000)}"
-            cv2.imwrite(str(self.unknown_dir / f"{uid}.jpg"), crop_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            uid = _free_id("u", self.unknown_dir)
+            try:
+                _save_picture(self.unknown_dir / f"{uid}.jpg", crop_bgr)
+            except OSError:
+                log.exception("A picture for the review queue could not be saved")
+                return None
             if full_bgr is not None:
-                cv2.imwrite(str(self.unknown_dir / f"{uid}_full.jpg"), full_bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                try:
+                    _save_picture(self.unknown_dir / f"{uid}_full.jpg", full_bgr, 85)
+                except OSError:
+                    log.exception("The whole picture of a review sample could not be saved")
             meta = dict(meta, ts=now, embedding=[round(float(v), 6) for v in embedding])
             _atomic_write_json(self.unknown_dir / f"{uid}.json", meta)
         self.prune_unknown_queue()
@@ -1032,6 +1121,7 @@ class Gallery:
         return {"crop": crop, "embedding": embedding, "quality": {"sharpness": sharpness,
                 "illumination": illumination, "face_px": min(crop.shape[:2])}}, "eligible"
 
+    @_changes_people
     def enroll_unknown(self, uid: str, slug: str, candidate=None) -> str:
         with self._lock:
             if candidate is None:

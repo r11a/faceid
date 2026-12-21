@@ -343,28 +343,33 @@ class AuditWriterTests(unittest.TestCase):
         self.assertEqual(writes, ["pending", "final"])
         self.assertTrue(finished.is_set())
 
-    def test_full_audit_queue_applies_backpressure_and_preserves_order(self):
+    def test_full_audit_queue_never_blocks_and_keeps_final_writes_in_order(self):
+        # 7.6.11: the blocking queue was what froze recognition for 13 s on 17 Dec 2026.
         processor = EventProcessor.__new__(EventProcessor)
         processor.audit_async = True
         gate, submitted = threading.Event(), threading.Event()
         writes = []
         with patch("app.mqtt_listener.AUDIT_QUEUE_LIMIT", 2):
             processor._audit_later(lambda: (gate.wait(5), writes.append(1)))
+            time.sleep(.05)
             processor._audit_later(writes.append, 2)
+            processor._audit_later(writes.append, 3)
+
             def submit():
-                processor._audit_later(writes.append, 3)
+                processor._audit_later(writes.append, 4)            # dropped: the queue is full
+                processor._audit_later(writes.append, 5, _final=True)
                 submitted.set()
             thread = threading.Thread(target=submit)
             thread.start()
             try:
-                self.assertFalse(submitted.wait(.1))
+                self.assertTrue(submitted.wait(1))
             finally:
                 gate.set()
                 thread.join(5)
                 processor._audit_flush()
                 processor._audit_executor.shutdown(wait=True)
-        self.assertEqual(writes, [1, 2, 3])
-        self.assertTrue(submitted.is_set())
+        self.assertEqual(writes, [1, 2, 3, 5])
+        self.assertEqual(processor.history_status()['writer']['dropped'], 1)
 
     def test_inline_without_the_option(self):
         processor = EventProcessor.__new__(EventProcessor)

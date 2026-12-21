@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import edition
 from .camera_profiles import valid_alias
 
 log = logging.getLogger("faceid.setup")
@@ -85,6 +86,19 @@ def _read_json(path: Path, default=None):
         return default
 
 
+def _stored_profiles(data_dir: Path) -> dict:
+    """The camera settings for a change. 7.6.19: a damaged file is never taken for an empty one."""
+    from .camera_profiles import ProfilesUnreadable
+    stored = _read_json(data_dir / PROFILES_FILE)
+    if stored is None and (data_dir / PROFILES_FILE).exists():
+        raise ProfilesUnreadable("Cannot read existing camera profiles")
+    return stored or {}
+
+
+def _entry(stored: dict, camera) -> dict:
+    return dict(stored[camera]) if isinstance(stored.get(camera), dict) else {}
+
+
 def _copy_private(source: Path, target: Path) -> None:
     temporary = target.with_name(target.name + ".tmp")
     shutil.copyfile(source, temporary)
@@ -100,6 +114,15 @@ def _restore(data_dir: Path, files: dict) -> None:
         if name not in APPLY_FILES:
             continue
         target = data_dir / name
+        if name == PROFILES_FILE:
+            # 7.6.17: an undo never gives a door permission back, nor ends local-only recognition.
+            from .camera_profiles import restored_profiles
+            earlier = _read_json(backup / name) if present else {}
+            if earlier is not None:
+                merged = restored_profiles(earlier, _read_json(target, {}))
+                if merged != earlier:           # otherwise the file comes back byte for byte
+                    _write_json(target, merged)
+                    continue
         if present:
             _copy_private(backup / name, target)
         elif target.exists():
@@ -115,6 +138,9 @@ def transaction(data_dir: Path, writes: dict, *, after_write=None) -> None:
     """
     if not writes or any(name not in APPLY_FILES for name in writes):
         raise ValueError("unknown setup file")
+    if PROFILES_FILE in writes:
+        from .camera_profiles import end_moved_permissions
+        end_moved_permissions(writes[PROFILES_FILE])
     backup = data_dir / BACKUP_DIR
     with _files_lock:
         recover_interrupted_apply(data_dir)
@@ -157,10 +183,10 @@ def rollback_available(data_dir: Path) -> bool:
     return isinstance(_read_json(data_dir / BACKUP_DIR / "manifest.json"), dict)
 
 
-def rollback(data_dir: Path) -> dict:
+def rollback(data_dir: Path, profiles=None) -> dict:
     """Restore the files as they were before the last apply (one step)."""
     backup = data_dir / BACKUP_DIR
-    with _files_lock:
+    with _files_lock, getattr(profiles, "_lock", None) or threading.RLock():
         recover_interrupted_apply(data_dir)
         manifest = _read_json(backup / "manifest.json")
         if not isinstance(manifest, dict):
@@ -274,7 +300,8 @@ class SetupState:
                                         "state": "migrated" if existing else "fresh",
                                         "created_at": time.time(), "cameras": {}})
                 log.info("setup: %s", "existing installation kept as configured" if existing
-                         else "blank installation - open FaceID from the Home Assistant sidebar to set it up")
+                         else "blank installation - open FaceID from the %s to set it up"
+                         % ("Access1 menu" if edition.standalone() else "Home Assistant sidebar"))
             return self.read()
 
     def read(self) -> dict:
@@ -455,11 +482,15 @@ def discover(cfg: dict, frigate, engine=None, enabled=lambda camera: True) -> di
     config = frigate.config() if frigate is not None and valid_url(connection["frigate"]["url"]) else None
     frigate_prefix = (((config or {}).get("mqtt") or {}).get("topic_prefix")) if config else None
     expected_prefix = (cfg.get("faceid") or {}).get("frigate_topic_prefix") or "frigate"
+    system = {"gpu_device": gpu_available(),
+              "backend": getattr(engine, "active_backend", None),
+              "native_device": getattr(engine, "native_device", None),
+              "native_precision": getattr(engine, "native_precision", None)}
+    if edition.standalone():
+        # Standalone: the UI shows the network camera search and the recorder profile.
+        system.update(edition="standalone", recorder="external" if edition.external_recorder() else "frigate")
     return {
-        "system": {"gpu_device": gpu_available(),
-                   "backend": getattr(engine, "active_backend", None),
-                   "native_device": getattr(engine, "native_device", None),
-                   "native_precision": getattr(engine, "native_precision", None)},
+        "system": system,
         "mqtt": {**connection["mqtt"], "configured": bool(connection["mqtt"]["host"])},
         "frigate": {**connection["frigate"], "configured": valid_url(connection["frigate"]["url"]),
                     "reachable": config is not None,
@@ -469,6 +500,45 @@ def discover(cfg: dict, frigate, engine=None, enabled=lambda camera: True) -> di
                     if config else []},
         "manual_fallback": config is None,
     }
+
+
+def connection_test(processor) -> dict:
+    """Standalone "Test connection" button (S2.1): Frigate login and cameras, broker
+    connection and whether Frigate events arrive. Fixed reason codes; no secrets, no payloads."""
+    if edition.external_recorder():
+        return {"checked_at": time.time(), "applicable": False,
+                "frigate": {"reason": "external_recorder", "cameras": [], "missing_cameras": []},
+                "mqtt": {"reason": "external_recorder"}}
+    frigate = getattr(processor, "frigate", None)
+    if frigate is None or not getattr(frigate, "configured", True):
+        frigate_result = {"ok": False, "reason": "not_configured", "cameras": [], "missing_cameras": []}
+    else:
+        status = frigate.connection_status()
+        code = status.get("http_status")
+        if status.get("reachable"):
+            reason = None
+        elif "error" in status:
+            reason = {"TLS certificate verification failed": "tls",
+                      "Frigate connection timed out": "timeout"}.get(status["error"], "unreachable")
+        elif code == 401:
+            reason = "login_failed" if status.get("credentials_configured") else "login_required"
+        else:
+            reason = "http_error"
+        cameras = frigate.cameras() if reason is None else []
+        expected = set(getattr(processor, "cameras", None) or ())
+        frigate_result = {"ok": reason is None, "reason": reason, "http_status": code,
+                          "url": status.get("url"), "authenticated": bool(status.get("authenticated")),
+                          "cameras": cameras,
+                          "missing_cameras": sorted(expected - set(cameras)) if reason is None else []}
+    health = getattr(processor, "mqtt_health", None)
+    connected = bool(health().get("connected")) if callable(health) else False
+    monitor = getattr(processor, "mqtt_diagnostics", None)
+    diagnostics = monitor.status(None) if monitor is not None else {}
+    return {"checked_at": time.time(), "frigate": frigate_result,
+            "mqtt": {"ok": connected, "connected": connected,
+                     "subscription": diagnostics.get("event_subscription"),
+                     "frigate_events": diagnostics.get("event_topic_messages", 0),
+                     "last_frigate_event_at": diagnostics.get("last_event_topic_at")}}
 
 
 # ---------- geometry ----------
@@ -965,11 +1035,11 @@ def apply_setup(data_dir: Path, profiles, body: dict) -> dict:
             from .camera_profiles import DECODE_KEYS, decode_override
             if not isinstance(cameras, dict):
                 raise ValueError("invalid cameras")
-            stored = _read_json(data_dir / PROFILES_FILE, {}) or {}
+            stored = _stored_profiles(data_dir)
             for camera, decode in cameras.items():
                 if not isinstance(camera, str) or not camera.strip() or len(camera) > 128:
                     raise ValueError("invalid camera name")
-                entry = dict(stored.get(camera) or {})
+                entry = _entry(stored, camera)
                 for key in DECODE_KEYS:
                     entry.pop(key, None)
                 if decode is not None:
@@ -985,13 +1055,13 @@ def apply_setup(data_dir: Path, profiles, body: dict) -> dict:
             from .camera_profiles import RESTREAM_KEY
             if not isinstance(streams, dict):
                 raise ValueError("invalid streams")
-            stored = writes.get(PROFILES_FILE) or _read_json(data_dir / PROFILES_FILE, {}) or {}
+            stored = writes.get(PROFILES_FILE) or _stored_profiles(data_dir)
             for camera, alias in streams.items():
                 if not isinstance(camera, str) or not camera.strip() or len(camera) > 128:
                     raise ValueError("invalid camera name")
                 if alias is not None and not valid_alias(alias):
                     raise ValueError(f"invalid restream for {camera}")
-                entry = dict(stored.get(camera) or {})
+                entry = _entry(stored, camera)
                 entry.pop(RESTREAM_KEY, None)
                 if alias is not None:
                     entry[RESTREAM_KEY] = alias
@@ -1002,13 +1072,13 @@ def apply_setup(data_dir: Path, profiles, body: dict) -> dict:
             # 6.11.0 "Use Frigate's setup": Frigate restream plus the operator's explicit trust, nothing else.
             if not isinstance(sources, dict):
                 raise ValueError("invalid sources")
-            stored = writes.get(PROFILES_FILE) or _read_json(data_dir / PROFILES_FILE, {}) or {}
+            stored = writes.get(PROFILES_FILE) or _stored_profiles(data_dir)
             for camera, change in sources.items():
                 if not isinstance(camera, str) or not camera.strip() or len(camera) > 128:
                     raise ValueError("invalid camera name")
                 if change != {"observation_source": "frigate_restream", "trust_local_video_network": True}:
                     raise ValueError(f"invalid source for {camera}")
-                entry = dict(stored.get(camera) or {})
+                entry = _entry(stored, camera)
                 entry.update(change)
                 if "recognition_mode" in entry:
                     entry["recognition_mode"] = "event"  # as CameraProfiles.update for a stream source
@@ -1082,7 +1152,7 @@ def _camera_view(profile: dict) -> dict:
 
 
 def export_site(cfg: dict, data_dir: Path, profiles, version: str) -> dict:
-    from .camera_profiles import CameraProfiles
+    from .camera_profiles import DECODE_KEYS, CameraProfiles
     faceid = cfg.get("faceid") or {}
     settings = {}
     for key in SITE_SETTINGS:
@@ -1095,6 +1165,11 @@ def export_site(cfg: dict, data_dir: Path, profiles, version: str) -> dict:
     stored = _read_json(data_dir / PROFILES_FILE, {}) or {}
     cameras = {name: _camera_view(profiles.get(name))
                for name in sorted(stored) if isinstance(stored[name], dict)}
+    for name, view in cameras.items():
+        if stored[name].get("liveness_mode"):
+            view["liveness_mode"] = stored[name]["liveness_mode"]   # its own setting, not the door's
+        if not set(DECODE_KEYS) & set(view):
+            view["decode_default"] = True       # 7.6.19: said, because an import keeps what is not mentioned
     return {"format": SITE_FORMAT, "version": SITE_VERSION, "faceid_version": version,
             "exported_at": round(time.time()), "settings": settings, "cameras": cameras}
 
@@ -1125,7 +1200,7 @@ def import_site(cfg: dict, data_dir: Path, profiles, site, frigate_names, *, app
     default_px = getattr(profiles, "default_min_face_px", 48)
     with _files_lock, lock, tempfile.TemporaryDirectory() as work:
         work = Path(work)
-        stored = _read_json(data_dir / PROFILES_FILE, {}) or {}
+        stored = _stored_profiles(data_dir)
         candidate = _profiles_from(stored, default_px, work / "candidate.json")
         before = _profiles_from(stored, default_px, work / "before.json")
         before_views = {name: _camera_view(before.get(name)) for name in stored}
@@ -1135,9 +1210,18 @@ def import_site(cfg: dict, data_dir: Path, profiles, site, frigate_names, *, app
                 continue
             if not isinstance(entry, dict):
                 raise ValueError(f"invalid camera {name}")
-            args = {key: entry[key] for key in SITE_CAMERA_KEYS if key in entry}
+            # 7.6.17: what the file does not mention stays as it is.
+            own = _entry(stored, name).get("liveness_mode")
+            args = {key: value for key, value in (before_views.get(name) or {}).items() if key in SITE_CAMERA_KEYS}
+            args.update({key: entry[key] for key in SITE_CAMERA_KEYS if key in entry})
+            if "liveness_mode" not in entry or entry["liveness_mode"] == own:
+                args["liveness_mode"] = None        # unchanged, so a door permission stays too
+            elif own == "local_only":
+                # Ending local-only recognition allows messages and requests: only by hand, per camera.
+                args["liveness_mode"] = None
+                result["warnings"].append({"camera": name, "reason": "local_only_kept"})
             if (args.get("observation_source") == "direct_rtsp"
-                    and not (stored.get(name) or {}).get("direct_rtsp_url")):
+                    and not _entry(stored, name).get("direct_rtsp_url")):
                 args.pop("observation_source")
                 result["warnings"].append({"camera": name, "reason": "direct_rtsp_address_needed"})
             try:
@@ -1145,12 +1229,12 @@ def import_site(cfg: dict, data_dir: Path, profiles, site, frigate_names, *, app
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"invalid camera {name}: {exc}") from None
             edited = _read_json(candidate.path, {}) or {}
-            for key in DECODE_KEYS:
-                edited[name].pop(key, None)
             decode = {key: entry[key] for key in DECODE_KEYS if key in entry}
-            if decode:
-                if set(decode) != set(DECODE_KEYS) or decode_override(decode) is None:
+            if decode or entry.get("decode_default") is True:
+                if decode and (set(decode) != set(DECODE_KEYS) or decode_override(decode) is None):
                     raise ValueError(f"invalid stream decode for {name}")
+                for key in DECODE_KEYS:
+                    edited[name].pop(key, None)
                 edited[name].update(decode)
             candidate.path.write_text(json.dumps(edited, ensure_ascii=False), encoding="utf-8")
             after = _camera_view(candidate.get(name))

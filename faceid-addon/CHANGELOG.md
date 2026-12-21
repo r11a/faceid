@@ -1,3 +1,288 @@
+## 7.7.0 - Home Assistant local recognition pilot
+
+- Integrates the 7.6.21 HA test build. A new person taking a recognized person's place can start an independent event on the first qualifying image. Existing match thresholds and confirmation requirements stay in force.
+- Includes the bounded history writer, protected gallery updates, staged restore, per-camera stream approval, camera profile recovery and updated health and setup pages.
+- Back up the previous installation through Home Assistant before updating. Keep local-only cameras isolated from entry. Door integration requires compatible Access1 camera-pool support and explicit camera approval. Verify the mapping before enabling access.
+- Pilot limitations: leave calibration recommendations unapplied pending replay validation across evidence resets. Avoid full restores and enrollment during the pilot. A queued request may still be processed when its approved stream disappears. Test access separately before production use.
+
+## 7.6.21 - A restore that cannot be undone completely blocks until the restart (testing)
+
+Only the restore changes. Recognition is the same as in 7.6.20. Needs the same Access1 update as 7.6.16.
+
+- When a failed restore was undone on the disk but the people could not be read again, FaceID went on with the people of the backup and released the door requests. Now door requests and further restores wait until FaceID is restarted. The same holds when the undo is made by the next restore. Only files that could not go back may be tried again.
+- Until that restart no change to a person is saved, and the page says why. Before, saving one photo could take reference photos out of use.
+- An error while the people are read leaves the present ones in memory untouched.
+
+## 7.6.20 - Somebody who stays is asked for once (testing)
+
+Corrections from Codex's reviews of 7.6.18 and 7.6.19, which were never installed. The limits for a match, liveness and the three live pictures a door needs are unchanged. Needs the same Access1 update as 7.6.16.
+
+Door requests:
+
+- Two people close together get no name, and FaceID follows three faces at most. Such a person counted as gone after ten seconds, and a second door request could follow although they never left. Now a face without a name is looked at before somebody counts as gone: one face a second, after the recognition has had its picture, and only while somebody who asked is missing. It holds back a second request and never makes one. Who really left may ask again as before, whoever stays.
+
+Door cameras:
+
+- A lost Frigate stream, Frigate address or camera address is damage: door requests stop, the camera is named and its reader stays. Before, another stream could be taken or the reader was dropped.
+- The stream Frigate names counts only for the permission it was asked for, not for one switched on meanwhile.
+- A camera on Frigate gets door use only when the Frigate address is set.
+- When Access1 holds a newer list and the disk is full at that moment, the refusal is saved as soon as that works again. The administrator's decision counts once it is saved.
+
+Restore:
+
+- A restore that fails at its very last step is undone too, also in memory. When even the undo fails, the page says that FaceID must be restarted.
+- After a restore with history, door requests wait until FaceID is restarted, and another restore is refused until then. Before, two restores in a row could mix two sites.
+- A database that is not FaceID's own is refused before anything changes.
+
+## 7.6.19 - A backup is restored completely or not at all (testing)
+
+Corrections from the second developer's review of 7.6.17, which was never installed. The limits for a match, liveness and the three live pictures a door needs are unchanged. Needs the same Access1 update as 7.6.16.
+
+Backup and restore:
+
+- A backup is unpacked and checked before anything changes. An error, a crash or a power cut during a restore leaves the state from before; an unfinished restore is undone at the next start. A file without a gallery, a damaged one or one from a newer FaceID is refused.
+- Merging keeps this installation's event history and Access1 requests; before, the history was replaced at the next start. It adds only people and material that are not here yet, and the page names the people it left alone.
+- The page says when FaceID must be restarted to finish a restore, and where the safety backup is (a merge needs none).
+- Two backups made within one second are two files. A backup is written straight to the disk instead of through memory.
+
+People and pictures:
+
+- One damaged person folder no longer stops FaceID from starting. The person is left out, the folder stays, and the health page names it. Merging a backup brings that person back; the damaged folder is kept under `backups/damaged`.
+- A reference photo counts only when photo, face data and list are all saved. A missing photo stays missing; another photo is never shown in its place.
+- Repairing old double file names always ends. Two unknown faces saved in the same millisecond stay two.
+
+Camera settings:
+
+- A damaged camera settings file is never overwritten by a save. The health page offers to start over, with the damaged file kept aside; merging a backup brings the settings back too.
+- Saving a camera repairs its own damaged entry, with door use off.
+- A site file that does not mention a camera's video decoding leaves it as it is. A new export says so when a camera uses the general setting.
+- A Frigate stream is saved only when Frigate confirms that it belongs to the camera.
+
+Recognition and calibration:
+
+- Calibration decides in the order of the pictures, as recognition does: the first person with enough matching pictures. Before, later pictures could hide a wrong name.
+- When another known person takes exactly the place of a recognized one, their event opens with the picture that shows it, not with the next one. All evidence still starts from zero.
+- The status request works for viewers and operators.
+
+## 7.6.18 - A door camera keeps the approved Frigate stream (testing)
+
+Three corrections from Codex's review of 7.6.17, which was never installed. Recognition, its limits, liveness, the three live pictures a door needs and the speed are unchanged. Needs the same Access1 update as 7.6.16. Cameras with a direct address are not affected by the first one.
+
+- A door camera that reads a Frigate stream reads only the stream it had when it was switched on, also when Frigate names another one for that camera later. When Frigate no longer offers that stream, the camera has no video and the reason is shown; before, FaceID went over to another stream and kept the door permission. Choose a stream in setup and switch the camera on again. A Frigate that is out of reach for a while takes no reader away.
+- Going over from pictures to a stream or back, and another Frigate server, need a new approval too.
+- A door permission with an empty or malformed field stops door requests and names the camera, also after another camera was saved; before, Access1 got a shorter list and dropped the reader. Switching that camera off always works.
+- When Access1 holds a newer list than FaceID, that stays so after a restart: only the administrator's next switch replaces it. That decision is kept after a restart too, and a refusal that was still on its way no longer undoes it.
+
+## 7.6.17 - A door permission never comes back by itself (testing)
+
+Corrections from Codex's review of 7.6.16, which was never installed. Recognition, its limits, liveness, the three live pictures a door needs and the speed are unchanged. Needs the same Access1 update as 7.6.16.
+
+Door cameras:
+
+- When Access1's permission was interrupted (an invalid or refused answer, requests switched off there, damaged camera settings), pictures and requests from before never count afterwards: three new live pictures are needed. A lost connection alone changes nothing.
+- An undo in setup and a restored backup bring settings back, but no door permission: what is switched on or off now stays. After restoring onto a new installation every door camera is switched on by hand. Neither ends local-only recognition.
+- Another Frigate stream for a camera ends its door use, like another address does, and returning to the old one does not bring it back. Setup takes only streams of that camera.
+- One damaged camera entry stops door requests and names the camera; before, the camera silently disappeared from the list and Access1 dropped its reader. Saving that camera again repairs it.
+- After a restore from an older state, only the administrator's next switch replaces the newer list in Access1, also when this computer's clock is behind.
+
+Local-only cameras:
+
+- A site file never ends local-only recognition; the import says so. An export holds the camera's own setting. A save that does not mention liveness keeps it.
+- Somebody who takes a person's place is seen also while the delay after another person's recognition runs.
+
+Calibration and settings:
+
+- Only events with enough compared faces count towards the 100; the others are shown apart. A weaker setting may let in no stranger at all in the checked events.
+- The recognition thresholds, the number of confirmations and the video delay check can be changed only by a verified administrator.
+
+## 7.6.16 - A camera asks for a door only when you switch that on (testing)
+
+From the reviews of 7.6.15 by the second developer and by Codex. Recognition, its limits, liveness, the three live pictures a door needs and the speed are unchanged. **Door requests need the Access1 update that takes the list of door cameras from FaceID; install it first.**
+
+Door cameras:
+
+- New switch per camera, off by default: "Use as Access1 door camera". Only an administrator can change it, and only while FaceID is connected to Access1; switching off always works. Access1 offers only these cameras for a reader. A door needs both.
+- A local-only camera stays local whatever Access1 has stored. Before, assigning it to a reader in Access1 made it ask for a door. Making one a door camera asks for a confirmation; switching it off makes it local only again.
+- Switching off stops queued requests and running checks at once. Off and on again, another camera address, another camera ID or a new pairing is a new door camera: Access1 asks for its reader again, also when all of it happened without a connection.
+- An answer from Access1 that is incomplete, contradictory or unreadable stops door requests until a complete one arrives. Before, the previous list stayed in use. Without a connection the confirmed doors stay, and Access1 checks every request.
+- Door requests also stop, with the reason shown, when requests are switched off in Access1, when it refuses the list, when FaceID was restored from an older backup than Access1 knows, or when the camera settings cannot be read.
+- A request always names its assignment; a refused request no longer drops that.
+- After the upgrade no camera opens a door until it is switched on here and picked again in Access1. The Access1 page lists the cameras that opened doors before.
+
+Local-only cameras:
+
+- Somebody who takes a recognized person's place without an empty picture in between gets an event of their own. Before, only door cameras noticed. It costs one face vector a second while a recognized person stays in view. The delay after a recognition does not hide the next person either.
+
+Calibration:
+
+- A setting is recommended only when it lets no more strangers through than the target, adds no wrong name, and is better than the present one. A weaker setting needs no wrong name at all. Otherwise the present settings stay.
+- The page shows the counts and both settings side by side. It read fields the server does not send: it always showed 0 events and no wrong names.
+- Applying needs 100 separate events with 30 known people and 30 strangers, and the server works the recommendation out again first.
+
+## 7.6.15 - When somebody left, and which door request a sighting belongs to (testing)
+
+For the person timeline of Access1 Standalone. Recognition, liveness, thresholds, tracking, door requests, speed and the Home Assistant edition are unchanged; FaceID runs no extra model and reads no database for this while it recognizes people.
+
+- An Access1 that asks `POST /access1/v1/sightings` with the header `X-Access1-Sightings: 2` gets two more fields per sighting. Every other Access1 gets exactly the answer of 7.6.14.
+- `door_event_id`: the ID of the door request this recognition makes, if it makes one. It is calculated the same way as the request's own ID, in one place. One visit can have several requests: somebody back after five seconds may ask again, but their visit still counts as one until they were gone for ten seconds.
+- `last_seen`: the last picture that clearly showed this person, checked once a second. It is never the end of the ten-second wait. Somebody who only walks past has the time of the recognition.
+- `last_seen` is null while the person is there and until ten seconds later, and when nobody knows: lost video, a restart, a stopped camera, crossing faces, a Frigate camera, and sightings from before 7.6.15.
+- Each sighting has its own time: camera 2, camera 3 and camera 2 again within ten seconds are three sightings, and the first one ends where it ended.
+- Known limit: a photo of the same person, held in exactly their place without one picture in between that shows no face, counts as that person until it is taken away. It cannot open a door. Telling them apart would need a liveness check of every later picture.
+
+## 7.6.14 - No useful photo is lost (testing)
+
+Contains everything in 7.6.13. Recognition, liveness, thresholds, the three live pictures a door needs, door requests and speed are unchanged.
+
+Reference photos:
+
+- FaceID never deletes a reference photo by itself. Photos that are set aside stay until a person deletes them. Before, only the newest ten were kept: adding photos above the limit, lowering the limit, the clean-up and "set aside" in the learning page each deleted older ones for good.
+- At least three photos of every camera stay in use when photos go over the limit or a clean-up runs. The match score is the average of a person's three closest photos, and those normally come from the same camera. Photos without a camera count as one group. With many cameras a person may go over the limit.
+- The clean-up starts at 0.90 instead of 0.65. Good photos of one person from one camera are often more than 0.65 alike, so the old value removed the photos recognition needs.
+- Only the same image file counts as a copy; pictures that look alike do not. The preview shows exactly what will happen, and changing the slider asks for a new preview.
+- A full disk or a power cut while a photo is set aside or restored loses nothing.
+- The settings `trimmed_keep` and `dedupe_threshold` no longer do anything. Saved options stay valid.
+
+Which photos are missing:
+
+- The learning page shows, for every person, how many photos are in use from each camera that opens a door in Access1, and which door cameras have fewer than three.
+- Suggestions look first at door and other cameras with fewer than three photos, take turns between cameras, and offer up to three photos per camera instead of one. The match they need (0.55) and your approval of each photo are unchanged.
+
+## 7.6.13 - Nothing repeats, nothing lingers, door changes arrive at once (testing)
+
+Corrections from Codex's review of 7.6.12, and Access1's door list by message instead of every 10 seconds. Recognition, liveness, thresholds, the three live pictures a door needs and the speed are unchanged. Works with today's Access1; the messages need the Access1 update that sends them.
+
+Door requests:
+
+- What may wait is read first; whether the person is still there is checked last, right before the request leaves. Before, somebody could leave during the last read of their identity.
+- Start-up and pairing go into service the same way: request journal, door claims, then Access1's own door list. Until all three are there nothing is asked and no claim is taken; who still stands at the door then is checked anew. Pairing used to skip the claims until the next restart.
+- After every start FaceID waits for a fresh door list. A camera taken off a door cannot come back through a list that could not be saved. The saved list still makes liveness mandatory.
+- A camera moved to another door starts counting again: pictures taken for the old door never count for the new one. The request names the assignment (when Access1 sends one) and Access1 compares it.
+- A queued request is never sent to another Access1 after pairing anew.
+- A request that was not sent takes back only its own entry; it could end an older request of the same visit. Two requests of one visit cannot both hold the door.
+- HTTP 401 and 422 are final at once. A refused credential stops requests until Access1 accepts it again; a lost connection does not.
+- A final result is never shown as pending again.
+
+After a restart, an upgrade or a lost request journal:
+
+- A face that looks down or is not recognized yet still counts as the person from before, also when they are recognized much later.
+- A portrait of an enrolled person in view no longer keeps that person from the door.
+- Requests of 7.6.10 and 7.6.11 give their claims back once, whatever their age. Valid video ends them within seconds when the person is gone.
+- A damaged journal is set aside and a new one started. Whoever is in view during a camera's first ten seconds then asks after leaving; nobody else is held up.
+
+Door list:
+
+- Access1 tells FaceID when a camera's door changes; FaceID then fetches the list at once. Without changes it asks every six hours. With an Access1 that does not send messages it asks every 10 seconds as before. After a failure it tries again after 2, 5, 15, 30 and then every 60 seconds.
+- The Access1 page says when door requests have to wait, and stops asking while it is hidden.
+
+History:
+
+- No more than 128 recognitions wait to be saved. Beyond that the pictures are let go and the text record is kept.
+- Every waiting picture counts towards the 64 MB limit.
+- A deleted person's picture cannot come back when it was just being written.
+- Restoring a backup keeps the newer results, and claims that have ended stay ended.
+- Frigate's messages never wait for the history. An event it cannot answer for is asked again for up to ten seconds, and is never taken as new because a read failed.
+
+## 7.6.12 - Each camera on its own, every request checked last (testing)
+
+Reliability release from Codex's review of 7.6.11. Recognition, liveness, thresholds, the three live pictures a door needs, and every door rule are unchanged; spoof results and identity dips still restart the count.
+
+- Each camera starts its checks on its own. One shared lock let a slow history read for one camera hold up the wake-ups of every other camera. The history read for a Frigate event now waits at most one second (before: up to ten, behind the history writer), and a camera's settings are checked before the history is read.
+- A request is checked again right before it leaves: the person still in view, the camera still on a door, the same person and connection, the evidence not expired. Until now a camera stream request was checked only before the waits for the journal and the walk test.
+- The request journal waits at most the request's own time in all, and always gives its lock back. Before, it could wait twice as long, and one failed setting left every later request waiting.
+- Somebody who asked for a door keeps that request after a restart until FaceID sees them gone. 7.6.11 kept it for one minute; a restart or lost video never proves somebody left. Requests wait until the journal and these claims are back.
+- Rows that 7.6.10 writes after a rollback are copied on the next start.
+- Backups include the request journal, copied the safe way like the history. A restored journal keeps the requests made since the backup; none is sent again.
+- Deleting a person finishes after an interruption, and writes still queued for that person's events can no longer bring them back.
+- The door camera list is saved before it is used. If saving fails, a camera Access1 took off a door stops at once, a new one waits, and the save is tried again. A failure no longer stops the list updates until a restart.
+- The history writer has real limits: final records (2,000 waiting) and pictures (64 MB waiting). A recognition beyond them is counted and logged; a recognition's rows outrank its picture. The health page shows losses and the slowest write of the last minute.
+- The picture of a recognition is written before the event is locked, so a slow disk no longer holds up the person's event. The "already at the door" and "request failed" notes are written through the history queue.
+- Captures record the stream frame (generation and sequence) of every liveness and identity result.
+- Removed: the full-precision liveness comparison of 7.6.11 and its model. It stays a Test Lab tool.
+
+## 7.6.11 - A busy history never stops a door check (testing)
+
+On 17 Dec 2026 the history database was locked for about two minutes: recognition froze for 13 s and ten people at cameras 2 and 3 were never checked. Recognition, its limits, liveness, the three live pictures a door needs and every door rule are unchanged.
+
+- Access1 requests have their own small database (access1-requests.db). The request is still reserved once under its fixed ID before it is sent, so it is never sent twice, and the wait for it is bounded by the request's own deadline. 7.6.10's records are copied once at the first start and left in place for a rollback; until the copy is done nothing is sent.
+- History is written by one ordered writer that recognition never waits for. A full queue merges or drops intermediate details (counted) but always keeps a recognition's own records. A locked database is retried for up to a minute. Before, a full queue stopped recognition, and saving a recognition first waited for the whole queue while holding the event.
+- A wake-up no longer depends on the history: when it cannot answer, a wake-up from a picture taken since start-up counts as new; anything else is skipped, never repeated. Before, the wake-up ended and nobody was checked.
+- Pages answer "history busy, try again" instead of an error; the health check keeps answering and says so.
+- Somebody still standing at the door after a restart is not asked for again: requests from the last minute keep their door claim until the person was away for ten seconds. Until now that was only in memory.
+- During a photo or screen attempt the rejected face's picture is saved at most once a second, instead of with every picture.
+- The full-precision liveness model scores the same faces beside the current one and both scores go to captures. It never decides; the current model alone does.
+- The health page and captures show the history writer: waiting, merged, dropped, retried and failed writes.
+- The job dispatcher and the finalizer keep running after a round that met a locked history. Before, one such moment stopped them until a restart: queued snapshot jobs waited and ended events stayed open.
+
+## 7.6.10 - Only door cameras ask for a door (testing)
+
+Update Access1 first (Standalone r32, HA add-on 234). FaceID now needs its list of door cameras; without it no door request is sent.
+
+- Access1 alone decides which cameras open doors. A recognition on any other camera is checked for liveness and kept for the history and Camera Path, but no request is made. Before, it was sent and refused. Until the first valid list arrives no camera asks; while Access1 is out of reach the last list of the same pairing stays; a new pairing starts without one. A missing or wrong list is shown on the Access1 page.
+- Camera Path shows somebody who left and came back within five minutes, on cameras woken by FaceID. A visit ends after ten seconds of video without the person. Turning away for a moment, standing there for long, or lost video does not start another one; after five minutes without video the next sighting counts as new. The history and notifications group as before.
+- The picture of the recognition stays, with its time. The clearer one of 7.6.9 is kept beside it and shown first; the event window shows either. Both are deleted together.
+- A door result is no longer shown as unconfirmed while the door command is still being carried out. FaceID asks again until Access1 has the answer, for up to eight seconds.
+- A capture and the log say why the same person could ask again: away for ten seconds, an empty door area, or a request that was never sent.
+- Not changed: recognition, its limits, liveness, the three live pictures a door needs, the ten-second rule and the speed.
+
+## 7.6.9 - A clearer picture of the person (testing)
+
+On cameras woken by FaceID, for a recognized person. The picture in the history showed the moment of recognition, when the face is still small.
+
+- After the door request FaceID goes on looking for a clearer picture while the person comes closer. It uses the look it already takes once a second, so there is no extra work for the graphics chip, and only pictures that surely show the same person. The clearest one replaces the first picture once: two seconds after the person left, or after about ten seconds in view.
+- A picture is clearer when the face shows more detail and looks more towards the camera. Small and motion-blurred faces lose.
+- The browser kept the first picture of an event for a day and did not show a later one. It now loads the picture again when it changes.
+- Not changed: recognition, liveness, the door request and its timing. Notifications still carry the first picture. Local-only cameras, cameras woken by Frigate and people who were not recognized keep their pictures as before.
+
+## 7.6.8 - Whoever stands at the door gets their turn (testing)
+
+On cameras woken by FaceID. Found with a poster, a queue and random door situations:
+
+- A face that is always in view no longer uses up the door. Access1 was asked once per person until the door area showed no face at all for two seconds; with a poster or a guard in view that moment never came, and everybody's door request worked only once. A person who was out of view for 10 seconds may now ask again, whoever else is still there. Access1 itself refuses a repeated request within 10 seconds.
+- The next person in a queue is seen the moment the first one leaves. Somebody hidden right behind a recognized person was taken for that person, for as long as their face stayed visible. While a recognized person is in view, the face is now compared once a second; somebody else gets an event of their own, a stranger after two clear pictures.
+- Somebody may try right after another person failed the liveness check. The newcomer in the same place stood in an event that already had a name and was never asked for.
+- Fixes 7.6.7: after 30 seconds in view a waiting person could fall back to the old, slower sampler.
+- An event that is renewed because a face stays in view keeps its newest 64 details instead of two more every second.
+- Not changed: three live pictures of the same person for every request, one request while the person stays, also when they look away for a moment, and an empty door area still frees everybody after two seconds. A longer time without video never counts as having left; a short hiccup no longer restarts those two seconds.
+
+## 7.6.7 - One loop: FaceID starts on the first picture (testing)
+
+- Fixes a delay that came with 7.6.3: on cameras woken by FaceID, a face had to be in almost the same place in two checks half a second apart before anything started. A walking face is not, so FaceID woke only when the person nearly stopped, 2.2 seconds after the face was first visible in 31 recorded walks. The first picture with a face now opens the event, and a walking person keeps it, also beside somebody else.
+- One loop: the pictures of these checks are also the samples. Until the person is recognized there are up to six per second, as many as before; after ten seconds without a result, and after recognition, the normal two.
+- While one person is being recognized, the detector searches a square around the face at the camera's own resolution, about a fifth of the work, and the whole picture twice a second as before. A followed face that one of the two does not show is searched in the other at once. With real faces 64 pixels wide, the whole picture showed 4 of 10 and the square all of them. If the square cannot be prepared on a device, every check searches the whole picture.
+- Saving the picture, the history and the messages no longer holds the next picture, so a slow disk or a busy Access1 does not delay a second person at the door.
+- The history database stays open while it is being written. SQLite waited for the disk after every single write (40 ms on an N100), also during a door request. It closes a few seconds after the last write. Restoring a backup first removes rows the old database had not merged yet.
+- Somebody who takes the place of a recognized person is recognized too, also when the first person waited there for a while. Access1 is still asked once per person until the door area was empty.
+- A face that only one check saw still leaves no history row.
+- Not changed: the three live pictures of the same person a door needs, the recognition limits, the liveness model and the strict video delay check. Local-only cameras keep their own pace.
+
+## 7.6.6 - One event per visit, and a lighter processor load (testing)
+
+- The wake-up box moves with the face on every sample instead of once a second. A walking person no longer leaves it, so the evidence does not start over and no second event opens.
+- One row per visit: on cameras woken by FaceID a face outside the box no longer opens its own event; on other cameras a camera track of the person just recognized joins that visit. A short video restart keeps the open event and only starts its evidence over.
+- A door request that was blocked before it was sent, because the video had just changed, is asked again at once with new live pictures. A request that was sent, accepted or denied is never repeated.
+- The processor sleeps while the Intel GPU works (`GPU_QUEUE_THROTTLE=LOW`). On an N100 a face detection takes the same 82 ms and uses 3.5 ms of processor time instead of 82.
+- The video readers use a 1 MB pipe and wait less for busy Python threads. On an N100 under full load the lab reader went from 5.7 to 8.3 pictures per second.
+- The strict video delay check stays the default. No changes to identity, liveness or the three live samples a door needs.
+
+## 7.6.5 - Door request before saving (testing)
+
+- Fixes 7.6.3/7.6.4: on a camera linked to a door, a recognized person often got no Access1 request. FaceID named the person at two samples and then saved the picture, history and messages before taking the third live sample Access1 needs. The door request now goes first and saving follows.
+- A person is still recognized at two samples. If the live proof does not complete within 2 seconds, or the person leaves, the recognition is saved and announced anyway.
+- The event window says why no door request was sent: not enough live pictures, or the request could not be queued. "Denied" appears only when Access1 was asked. A camera on no door says so when Access1 sends its door list.
+- The strict video delay check stays on by default, with its switch in Settings. No changes to identity or liveness thresholds.
+
+## 7.6.4 - 7.6.3 with the Access1 Standalone edition (testing)
+
+- One source for the Home Assistant add-on 7.6.4 and FaceID Standalone 7.6.4-s6.0 (Access1 sign-in, network camera search, recorder profiles and Access1 Camera Path).
+- Over the per-person photo limit, the photo most similar to all others (a near-duplicate) is set aside again, so night, IR and side-angle references stay. The photo just added is still never the one set aside.
+- The event list labels again show "more people at the door" and "a request was already sent for this person".
+- When an Access1 request could not be queued, the person's door claim is released, so a later event can still ask.
+- Camera names longer than 80 characters get distinct event IDs.
+- Access1 Camera Path sightings from a stream still need confirmed liveness for that person.
+- Standalone has no Home Assistant roles and no messaging bots; the add-on keeps both, off by default.
+- Liveness follows each camera's setting (advisory by default); Access1 requests always require confirmed liveness. No changes to identity thresholds, required confirmations or liveness thresholds.
+
 ## 7.6.3 - Local recognition continuity and bounded retry (testing)
 
 - A camera with a single local GPU subject can request one quick replacement after a rejected follow-up. The rejected frame clears previous votes. The retry must earn its own match and confirmation on different frames.

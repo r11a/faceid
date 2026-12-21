@@ -20,6 +20,7 @@ import numpy as np
 POS_MSEC = 0  # cv2.CAP_PROP_POS_MSEC
 OPEN_TIMEOUT = 6.0   # seconds to the first frame (RTSP connect and keyframe)
 READ_TIMEOUT = 1.5   # seconds between frames before the stream counts as stalled
+PIPE_BYTES = 1 << 20
 _SHOWINFO = re.compile(r'\bn:\s*(\d+)\s+pts:\s*(-?\d+)\s+pts_time:\s*(-?[0-9.]+)')
 _SIZE = re.compile(r'\bs:(\d+)x(\d+)\b')
 
@@ -78,6 +79,16 @@ def command(url, *, width, step, device, checksum_option=True):
             '-pix_fmt', 'bgr24', '-f', 'rawvideo', 'pipe:1']
 
 
+def _widen_pipe(stream):
+    """7.6.6: a frame is about 6 MB. Linux's 64 KB pipe needs some 95 reads for it, each
+    waiting for busy Python threads; 1 MB is the most an ordinary process may ask for."""
+    try:
+        import fcntl
+        fcntl.fcntl(stream.fileno(), fcntl.F_SETPIPE_SZ, PIPE_BYTES)
+    except (ImportError, AttributeError, OSError, ValueError):
+        pass  # the reader works the same with the normal pipe
+
+
 class VaapiCapture:
     """Minimal ``cv2.VideoCapture`` stand-in: isOpened, read, get(POS_MSEC), release."""
 
@@ -89,6 +100,7 @@ class VaapiCapture:
                                      checksum_option=checksum_option),
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, env=env, bufsize=0)
+        _widen_pipe(self.process.stdout)
         self.device = device
         self.checksum_option = checksum_option
         self.decode_width, self.decode_step = width, step

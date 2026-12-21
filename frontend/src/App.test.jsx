@@ -3,11 +3,11 @@ import { act, create } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App.jsx";
 
-const controls = vi.hoisted(() => ({ role: "admin", enforced: false, tabs: [], crashHealth: false, walk: null, setupState: "migrated" }));
+const controls = vi.hoisted(() => ({ role: "admin", enforced: false, tabs: [], crashHealth: false, walk: null, setupState: "migrated", edition: undefined }));
 vi.mock("./api.js", () => ({ api: vi.fn() }));
 vi.mock("./hooks.js", () => ({ useResource: path => ({
   loading: false, error: null,
-  data: path === "setup/walk-test" ? controls.walk : path === "health" ? { status: "ok", queue: 7, setup: { state: controls.setupState } } : { name: "Operator", role: controls.role, enforced: controls.enforced, tabs: controls.tabs },
+  data: path === "setup/walk-test" ? controls.walk : path === "health" ? { status: "ok", queue: 7, setup: { state: controls.setupState } } : { name: "Operator", role: controls.role, enforced: controls.enforced, tabs: controls.tabs, ...(controls.edition ? { edition: controls.edition } : {}) },
 }) }));
 vi.mock("./AlertCenter.jsx", () => ({ AlertCenter: "mock-alert-center" }));
 vi.mock("./ui.jsx", () => ({ ToastProvider: ({ children }) => children, Badge: ({ children }) => children }));
@@ -43,7 +43,7 @@ const mount = async () => {
 const expectPage = id => expect(renderer.root.findAllByType(`mock-${id}`)).toHaveLength(1);
 
 beforeEach(() => {
-  controls.walk = null; controls.role = "admin"; controls.enforced = false; controls.tabs = []; controls.crashHealth = false; controls.setupState = "migrated";
+  controls.walk = null; controls.role = "admin"; controls.enforced = false; controls.tabs = []; controls.crashHealth = false; controls.setupState = "migrated"; controls.edition = undefined;
   listeners = new Map(); inputFocus = vi.fn(); previousFocus = vi.fn();
   const location = { hash: "#/home", reload: vi.fn() };
   vi.stubGlobal("location", location);
@@ -75,6 +75,13 @@ describe("workspace navigation", () => {
     expect(text(renderer.root)).toContain('אין הרשאה למסך הזה');
     await click(renderer.root.findByProps({ className: 'workspace-search-toggle' }));
     expect(text(nav('workspace-search-results'))).not.toContain('רישום דרך הודעות');
+  });
+  it("hides the messaging bots (and their roles) in the Standalone edition", async () => {
+    controls.edition = "standalone";
+    location.hash = '#/bots'; await mount();
+    expect(renderer.root.findAllByType('mock-bots')).toHaveLength(0);
+    await click(renderer.root.findByProps({ "aria-label": "הגדרות מערכת" }));
+    expect(text(nav("workspace-directory"))).not.toContain('רישום דרך הודעות');
   });
   it("does not mount data screens for an enforced unassigned account", async () => {
     Object.assign(controls, { role: 'unassigned', enforced: true, tabs: [] });

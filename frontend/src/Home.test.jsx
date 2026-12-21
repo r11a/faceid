@@ -18,6 +18,16 @@ async function open() {
  useResource.mockReturnValue({data:{people:[{slug:"alice",name:"Alice",last_seen:1700000000,last_camera:"Door"}], recent:[{event_id:"e1",sample_id:"s1",person:"Alice",status:"recognized",camera:"Door",start_ts:1700000000}],cameras:["Door"],recent_total:1},reload:vi.fn()});
  await act(async () => {renderer=create(<DashboardPage navigate={vi.fn()} />);});
 }
+it.each([
+ ["others_at_door", "עוד אנשים ליד הדלת"],
+ ["same_person_at_door", "כבר נשלחה בקשה לאדם זה מהדלת"],
+])("shows the reason for a held door request (%s) on the viewer dashboard", async (status, label) => {
+ const event = {event_id:"e1", person:"Alice", status, camera:"Door", start_ts:1700000000};
+ useResource.mockReturnValue({data:{people:[],recent:[event],cameras:["Door"],recent_total:1},reload:vi.fn()});
+ await act(() => {renderer=create(<DashboardPage navigate={vi.fn()} session={viewerSession} />);});
+ expect(JSON.stringify(renderer.toJSON())).toContain(label);
+ expect(api).not.toHaveBeenCalled();
+});
 it('keeps viewer event playback available without gallery actions or protected timeline requests', async () => {
  const navigate = vi.fn();
  useResource.mockReturnValue({data:{people:[{slug:'alice',name:'Alice',photo:'media/persons/alice/face.jpg'}],recent:[{event_id:'e1',person:'Alice',status:'recognized',camera:'Door',start_ts:1700000000}],cameras:['Door']},reload:vi.fn()});

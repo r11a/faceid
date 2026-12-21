@@ -11,6 +11,7 @@ from urllib.parse import quote, urlsplit
 import cv2
 import numpy as np
 import requests
+from .camera_profiles import DoorStream
 from .live_frames import LiveFramePool
 
 log = logging.getLogger("faceid.frigate")
@@ -91,6 +92,7 @@ class FrigateAPI:
         self._main_streams = {}
         self._detect_sizes = {}
         self._go2rtc_streams = frozenset()
+        self._streams_known = False     # Frigate has answered; False during an outage
         # 6.9.8: camera -> go2rtc restream chosen in setup (e.g. the substream); empty = 6.9.4 choice.
         self.restream_overrides = {}
         self._main_captures = threading.BoundedSemaphore(2)
@@ -334,6 +336,7 @@ class FrigateAPI:
                 self._main_streams = {}
                 self._detect_sizes = {}
                 self._go2rtc_streams = frozenset()
+                self._streams_known = False
                 # Cache missing/unsupported config too, avoiding a request storm.
                 self._stream_config_until = time.monotonic() + 60
                 try:
@@ -360,15 +363,31 @@ class FrigateAPI:
                                        and value not in (".", "..")), None)
                         if stream:
                             self._main_streams[name] = stream
+                    self._streams_known = True
                 except (requests.RequestException, ValueError, TypeError, AttributeError):
                     return None
                 finally:
                     if response is not None:
                         response.close()
             override = self.restream_overrides.get(camera)
+            if isinstance(override, DoorStream):
+                # 7.6.18: a door camera reads the approved stream or none, never another one.
+                return str(override) if override in self._go2rtc_streams else None
             if override and override in self._go2rtc_streams:
                 return override
             return self._main_streams.get(camera)
+
+    def default_stream(self, camera):
+        """The restream Frigate itself names for this camera, or None."""
+        self._main_stream(camera)
+        with self._stream_config_lock:
+            return self._main_streams.get(camera)
+
+    def door_stream_missing(self, camera):
+        """Whether Frigate does not offer a door camera's approved stream. Memory only; an outage of
+        Frigate is not an answer."""
+        stream = self.restream_overrides.get(camera)
+        return isinstance(stream, DoorStream) and (not stream or self._streams_known and stream not in self._go2rtc_streams)
 
     def detect_size(self, camera):
         """Frigate's detect resolution, the coordinate space of event boxes."""

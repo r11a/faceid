@@ -2,14 +2,20 @@
 
 For each camera set to `event_source: native` (or `native_shadow`), one reader stays open on
 the camera's recognition stream (its main stream, or Frigate's restream). The face detector
-looks at it a few times per second. Each spatially distinct face inside the door area
-(the camera's `roi`) on two consecutive frames opens a Sighting; the stream observer runs the
-normal pipeline on the **same reader**: quality, liveness, decision, walk test, history.
+looks at it a few times per second. A face inside the door area (the camera's `roi`) opens a
+Sighting on the first check that sees it.
+
+7.6.7: one loop. The pictures of these checks are also the samples: each one goes straight to the
+stream observer, which runs the normal pipeline on it (quality, liveness, decision, walk test,
+history). The checks follow each other quickly until the person is recognized.
 
 - The sighting box is the face box, widened, in the reader's own pixels (`space: stream`).
 - Up to three door faces receive separate sightings. Ambiguous crossings end affected
-  sightings; even a lone face must pass spatial continuity checks.
-- Per-person access claims survive stream failures and clear only after trusted empty frames.
+  sightings; even a lone face must pass spatial continuity checks. They decide which face
+  continues a sighting, never whose face it is: every sample still proves that itself.
+- Access1 is asked once per person until that person has left: the door area showed no face for
+  2 s, or no face that can be this person was in valid frames for 10 s while others stay (7.6.8).
+  Claims survive stream failures; time without video proves nothing.
 - 2 s of valid frames without a face end it. No fresh frame for 1 s ends it at once and the
   camera shows as unavailable.
 - Shadow cameras (Frigate keeps waking FaceID) only log when the native trigger would have
@@ -17,6 +23,7 @@ normal pipeline on the **same reader**: quality, liveness, decision, walk test, 
 
 Recognition, liveness, thresholds, decision and the Access1 request are not touched here.
 """
+import hashlib
 import logging
 import math
 import re
@@ -29,32 +36,40 @@ from statistics import median
 import cv2
 import numpy as np
 
-from . import event_sources, live_frames
+from . import access1_sightings, event_sources, live_frames
 from .face_tracks import FaceTracker
 from .camera_profiles import MAX_NATIVE_CAMERAS, TRIGGER_FPS
+from .quality import picture_rank
 from .resources import camera_tag as resource_camera_tag
 from .subject_association import ANCHOR_STRONG_MIN_FACE_PX
 from .vaapi_source import VaapiCapture
 
 log = logging.getLogger(__name__)
 
-WAKE_FRAMES = 2        # distinct frames in a row with one face in the door area
 HOLD_SECONDS = 2.0     # valid frames without a face before the sighting ends
+AWAY_SECONDS = 10.0    # valid frames without this person, beside others, before a new door request;
+                       # Access1 refuses a repeated one within 10 s of the last
 STALE_SECONDS = 1.0    # no fresh frame for this long: stream unavailable
+VISIT_MAX_GAP = 300.0  # 7.6.10: after this long without valid video a Camera Path visit starts anew
+RESTORED_CLAIM = "restored-after-restart"   # 7.6.11: a claim taken from the request journal
 ABSENCE_MAX_GAP = 1.5  # allow scheduling jitter at the one-Hz active rate
 UPDATE_SECONDS = 0.5   # box refresh while the face stays
 BOX_WIDEN = 0.5        # face box grows by half its size on each side
 CPU_FPS = 2.0          # checks per second at most without a GPU (S4.2)
 IDLE_FPS = 1.0         # only after continuous trusted absence
-EVENT_FPS = 1.0        # while an event is open the pipeline does the face work; the trigger
-                       # only watches for a second face or the face leaving (S4.2)
+SAMPLE_SECONDS = 10.0  # quick checks of a person who is not recognized; then the normal rate again
+COMPARE_SECONDS = 1.0  # between two looks whether a recognized person's place was taken
+PICTURE_LOOKS = 10     # 7.6.9: so many of these looks may also give the event a clearer picture
+LEFT = ('face_left', 'face_track_changed')  # 7.6.15: valid video showed the place empty or somebody else in it;
+                       # after lost video, crossing faces or a stopped camera nobody knows
 MAX_CAMERAS = MAX_NATIVE_CAMERAS
 SYNC_SECONDS = 5.0
 MAX_PEOPLE = 3
 NEAR_WIDTHS = 1.0
-# Trigger FPS still governs acquisition. Only an unresolved local identity
-# may take three initial checks within 1.25 s. A first qualifying vote
-# can request a single priority follow-up while its frame remains current.
+# Trigger FPS governs an empty door area. A person who is not recognized yet is checked at
+# CONFIRM_FPS, about as often as the sampler did before 7.6.7. A local-only camera takes three
+# initial checks within 1.25 s instead; a first qualifying vote can request a single priority
+# follow-up while its frame remains current.
 CONFIRM_FPS = 6.0
 CONFIRM_WINDOW = 1.25
 CONFIRM_CHECKS = 3
@@ -79,7 +94,12 @@ def _picture(image, box):
 
 
 def _slug(camera):
-    return re.sub(r'[^A-Za-z0-9_.-]', '_', camera)[:80]
+    slug = re.sub(r'[^A-Za-z0-9_.-]', '_', camera)
+    if len(slug) <= 80:
+        return slug
+    # Camera names may have up to 128 characters: two long names sharing their first
+    # 80 must not share event IDs. Shorter names keep their existing IDs.
+    return f"{slug[:71]}-{hashlib.sha256(camera.encode('utf-8')).hexdigest()[:8]}"
 
 
 def _bbox(face):
@@ -221,14 +241,60 @@ def _growing_approach(path, old, new, shape, *, diagnostics=None):
     return result == 'continuous' or reject(result)
 
 
+class _Restarted:
+    """7.6.13: one camera after a start. A face seen during its first AWAY_SECONDS of valid video was
+    there before: when it is recognized later, also much later, its request of before the restart
+    still counts. A face that looks down is nobody yet; that does not make it somebody new."""
+    __slots__ = ('slugs', 'spent', 'seconds', 'marked', 'events', 'gone')
+
+    def __init__(self, slugs):
+        self.slugs = slugs          # who had asked; None after a lost journal: anybody
+        self.spent = set()          # who was refused once; they ask as usual after leaving
+        self.seconds = 0.0
+        self.marked = []            # faces from before, not recognized yet
+        self.events = deque(maxlen=64)
+        self.gone = None            # valid video since one of them was lost unrecognized
+
+    def covers(self, slug):
+        return slug not in self.spent and (self.slugs is None or slug in self.slugs)
+
+    def watch(self, people, seconds):
+        """One valid check. False once nobody from before can be there any more."""
+        self.seconds += seconds
+        if self.gone is not None:
+            self.gone += seconds
+            if self.gone >= AWAY_SECONDS:
+                self.gone = None
+        here = [person for person in people if person.streak]
+        for person in self.marked:
+            # Recognized people have their claim; only a face without a name can come back unnoticed.
+            if not any(person is other for other in here) and not person.settled:
+                self.gone = 0.0
+        early = self.seconds < AWAY_SECONDS
+        for person in here:
+            if person.before is None:
+                person.before = early or self.gone is not None
+            if person.before and person.event and person.event not in self.events:
+                self.events.append(person.event)
+        self.marked = [person for person in here if person.before]
+        return early or bool(self.marked) or self.gone is not None
+
+
 class _Person:
     """7.3.0: one door face followed from check to check; `event` is its sighting id."""
-    __slots__ = ('bbox', 'streak', 'last_face', 'last_update', 'event', 'opened', 'checks', 'priority_used')
+    __slots__ = ('bbox', 'streak', 'last_face', 'last_update', 'event', 'opened', 'checks', 'priority_used',
+                 'settled', 'slug', 'compared', 'strange', 'looks', 'rank', 'picture', 'before', 'seen_us', 'replaced')
 
     def __init__(self, bbox, now):
         self.bbox, self.streak, self.last_face, self.last_update, self.event = bbox, 0, now, 0.0, None
         self.opened, self.checks = now, 0
-        self.priority_used = False
+        self.priority_used = self.settled = False
+        self.before = None  # 7.6.13: in view since before FaceID started (see _Restarted)
+        self.slug = None    # whom the pipeline recognized, or sees in the latest picture
+        self.compared, self.strange = now, 0
+        self.looks, self.rank, self.picture = 0, None, None     # the clearest picture since then
+        self.replaced = False   # 7.6.17: somebody else stands here now; no delay of another person holds them up
+        self.seen_us = 0    # 7.6.15: the last picture after the recognition that clearly matched them
 
 
 class Watcher:
@@ -252,7 +318,8 @@ class Watcher:
         self._vote_shape = None
         self._approach = None  # Only a clock + box, never identity evidence.
         self.people = []
-        self.empty_since = None
+        self.empty_since = None     # no face and no missing picture since then: the slow idle rate
+        self.empty_seconds = None   # 7.6.8: video without a face since the last one; a hiccup does not start over
         self.skipped = 0
         self.missing_frame = False
         self.last_frame = None      # (generation, sequence)
@@ -265,6 +332,8 @@ class Watcher:
         self.last_wake = None
         self.quiet_until = 0.0      # 6.10.2: no new wake before this (after a recognized event)
         self.detect_ms = None
+        self.looked_at, self.looked = -math.inf, 0      # 7.6.20: see `_still_here`
+        self.searched_at = -math.inf    # 7.6.7: the last picture that was searched as a whole
         self.dispatch_lock = threading.RLock()
 
     # ---- decisions (no I/O except the source callbacks) ----
@@ -281,7 +350,8 @@ class Watcher:
                 inside.append(face)
         return inside
 
-    def _box(self, face, shape, frame_time):
+    @staticmethod
+    def _box(face, shape, frame_time):
         height, width = shape[:2]
         x1, y1, x2, y2 = (float(v) for v in face.bbox)
         dx, dy = (x2 - x1) * BOX_WIDEN, (y2 - y1) * BOX_WIDEN
@@ -298,20 +368,19 @@ class Watcher:
 
         Returns (pairs, crossed, new): a pair needs exactly one plausible face for the person
         and exactly one plausible person for the face; persons with more than one candidate
-        either way are `crossed`; faces in no pair are `new`. A lone pair still needs plausible spatial motion."""
+        either way are `crossed`; faces in no pair are `new`. Every pair needs plausible spatial motion."""
         boxes = [_bbox(face) for face in door]
         near = [[_near(person.bbox, box) for box in boxes] for person in self.people]
-        if self.local_only and not self.shadow and len(boxes) == 1:
-            # Held sightings survive a short absence. They must not narrow the
-            # motion gate for the sole visible walker, or compete for that move.
-            visible = [i for i, person in enumerate(self.people) if person.streak]
-            if len(self.people) == 1:
-                near[0][0] = FaceTracker._plausible_motion(np.asarray(self.people[0].bbox), np.asarray(boxes[0]))
-            elif len(visible) == 1 and not any(row[0] for row in near):
-                plausible = [i for i, person in enumerate(self.people)
-                             if FaceTracker._plausible_motion(np.asarray(person.bbox), np.asarray(boxes[0]))]
-                if plausible == visible:
-                    near[visible[0]][0] = True
+        # 7.6.7: a walking face moves further than its own width between two checks. What the near
+        # places leave over is paired over a wider distance when it is unambiguous both ways. A
+        # held sighting survives a short absence; it competes, but only a lone one is continued.
+        far = [(i, j) for i, person in enumerate(self.people) if not any(near[i])
+               for j, box in enumerate(boxes) if not any(row[j] for row in near)
+               and FaceTracker._plausible_motion(np.asarray(person.bbox), np.asarray(box))]
+        lone = len(self.people) == len(boxes) == 1
+        for i, j in far:
+            if sum(i == other for other, _ in far) == sum(j == other for _, other in far) == 1:
+                near[i][j] = bool(lone or self.people[i].streak)
         per_face = [sum(row[j] for row in near) for j in range(len(door))]
         pairs, crossed = [], []
         for i, person in enumerate(self.people):
@@ -324,10 +393,9 @@ class Watcher:
         return pairs, crossed, [face for face in door if id(face) not in used]
 
     def _observe_approach(self, faces, shape, arrival):
-        """Time an unambiguous small face in the ROI before a local wake-up."""
+        """Time an unambiguous small face in the ROI before a wake-up (diagnostics only)."""
         old, self._approach = self._approach, None
-        if (not self.local_only or self.shadow or self.people or len(faces) != 1
-                or not self._door_faces(faces, shape, 0)):
+        if self.shadow or self.people or len(faces) != 1 or not self._door_faces(faces, shape, 0):
             return
         box = _bbox(faces[0])
         start = arrival
@@ -336,6 +404,13 @@ class Watcher:
                 and _near(old[1], box)):
             start = old[0]
         self._approach = (start, box, shape[:2])
+
+    def _settled(self, person):
+        """The pipeline is done with this person's sighting (recognized or ignored). It stays true
+        while the person is there, also after the finished event has left the memory."""
+        if not person.settled and person.event:
+            person.settled, person.slug = self.source.recognized(person.event), self.source.identity(person.event)
+        return person.settled
 
     def _event_state(self, person):
         events = getattr(getattr(self.source, 'processor', None), 'events', None)
@@ -395,19 +470,21 @@ class Watcher:
             # A fresh frame after a scheduler stall cannot confirm a prior face or absence.
             self.end('stream_unavailable', now)
         previous = self.last_frame_at
+        for person in self.people:
+            self._settled(person)
         door = self._door_faces(faces, shape)
         self._observe_approach(faces, shape, arrival)
         pairs, crossed, new = self._match(door)
-        if self.local_only and not self.shadow:
-            # A different walker can occupy a settled box after a gap. Only
-            # reopen a matched box; unrelated held sightings stay intact.
-            # Same-person confirmations still collapse into one local visit.
-            for person, face in list(pairs):
-                if not person.streak and person.event and self.source.recognized(person.event):
-                    self._end(person, 'face_left', now)
-                    self.people.remove(person)
-                    pairs.remove((person, face))
-                    new.append(face)
+        # A different walker can occupy a settled box after a gap. Only
+        # reopen a matched box; unrelated held sightings stay intact.
+        # Same-person confirmations still collapse into one visit, and the
+        # door claim keeps that person at one Access1 request.
+        for person, face in list(pairs):
+            if not person.streak and self._settled(person):
+                self._end(person, 'face_left', now)
+                self.people.remove(person)
+                pairs.remove((person, face))
+                new.append(face)
         motion_event = restart_event = None
         if self.local_only and not self.shadow and new and self.people:
             reason = 'multiple_faces_or_tracks'
@@ -441,9 +518,10 @@ class Watcher:
             if person.event is not None:
                 person.checks += 1
             box = self._box(face, shape, frame_time)
-            if person.event is None and person.streak >= WAKE_FRAMES and now >= self.quiet_until:
-                self._start(person, box, frame_time, now, image)
-            elif person.event is not None and (self.local_only or now - person.last_update >= UPDATE_SECONDS):
+            if person.event is None:
+                if person.replaced or now >= self.quiet_until:
+                    self._start(person, box, frame_time, now, image)
+            elif not self.shadow or now - person.last_update >= UPDATE_SECONDS:
                 person.last_update = now
                 extra = {'restart_evidence': True} if person.event == restart_event else {}
                 self.source.emit(self, 'update', box=box, event_id=person.event, **extra)
@@ -460,22 +538,111 @@ class Watcher:
             person = _Person(_bbox(face), now)
             person.streak = 1
             self.people.append(person)
-            # Start observation early only in isolated mode. Identity still
-            # requires fresh, distinct post-trigger samples.
-            if self.local_only and not self.shadow and now >= self.quiet_until:
+            # 7.6.7: the first picture opens the sighting and is its first sample.
+            # Identity and liveness still require fresh, distinct pictures.
+            if now >= self.quiet_until:
                 self._start(person, self._box(face, shape, frame_time), frame_time, now, image)
         if door:
             self._approach = None
         self.state = 'no_face' if not door else 'face' if len(door) == 1 else 'faces'
+        elapsed = arrival - previous if previous is not None and arrival - previous <= ABSENCE_MAX_GAP else 0.0
+        after_restart = None if self.shadow else getattr(self.source, 'after_restart', None)
+        if after_restart is not None:
+            after_restart(self.camera, self.people, elapsed)
+        self.source.present(self.camera, [(person.slug, None if person.settled else person.opened) for person in self.people
+                                          if person.streak and person.slug and not person.strange], elapsed)
         # 7.3.1: the door area is empty only without any face in it (also a small one).
         if door or self._door_faces(faces, shape, 0):
-            self.empty_since = None
-        elif self.empty_since is None:
-            self.empty_since = now
-        elif now - self.empty_since >= HOLD_SECONDS:
-            self.source.release(self.camera)
-            self._idle_view = self._preview(image) if image is not None else None
+            self.empty_since = self.empty_seconds = None
+        else:
+            self.empty_since = now if self.empty_since is None else self.empty_since
+            self.empty_seconds = 0.0 if self.empty_seconds is None else self.empty_seconds + elapsed
+            if self.empty_seconds >= HOLD_SECONDS:
+                self.source.release(self.camera)
+                self._idle_view = self._preview(image) if image is not None else None
         return motion_event
+
+    def _compare(self, image, faces, now):
+        """7.6.8: who stood right behind a recognized person can take their place between two checks,
+        without a picture that shows both or nobody. Look now and then whether the face still is that
+        person; another known person gets a sighting of their own at once (7.6.19). A stranger must show
+        twice, with no picture of the person in between: in poor light the same face scored like a
+        stranger's in 9 of 414 clear pictures.
+
+        7.6.9: a person comes closer after the door request. The clearest of the first looks that
+        surely show them is kept beside the picture of the recognition.
+
+        7.6.16: a local-only camera looks too, so the next person there gets an event of their own.
+        It needs neither the clearer picture nor the time for Access1."""
+        replaced = False
+        if self.shadow:
+            return replaced
+        for person in self.people:
+            if not (person.event and person.streak and person.settled) or now - person.compared < COMPARE_SECONDS:
+                continue
+            face = next((face for face in faces if _bbox(face) == person.bbox), None)
+            if face is not None:
+                person.compared = now
+                seen = self.source.observations.compare(self.camera, image, face, person.slug)
+                person.strange = 0 if seen in ('match', 'same') else person.strange + (seen == 'stranger')
+                if person.slug and person.looks < PICTURE_LOOKS and not self.local_only:
+                    self._look(person, image, face, seen)
+                if seen == 'other' or person.strange >= 2:
+                    self._end(person, 'face_track_changed', now)
+                    if seen == 'other':
+                        # 7.6.19: this picture clearly shows another known person, so their sighting
+                        # opens with it. It proves nothing by itself: all evidence starts from zero.
+                        frame_time, replaced = self._frame_wall(), True
+                        self._start(person, self._box(face, image.shape, frame_time), frame_time, now, image)
+                elif seen == 'match' and not self.local_only:
+                    person.seen_us = round(self._frame_wall() * 1_000_000)
+        return replaced
+
+    def _still_here(self, image, faces, now):
+        """7.6.20: somebody who asked for the door is not recognized any more, but a face without a
+        name is in view. Two people close together get no name, and a fourth one is not followed.
+        Such a face is looked at before the first person counts as gone: one face a second, after
+        the recognition has had its picture. It only holds back a second request."""
+        if self.shadow or now - self.looked_at < COMPARE_SECONDS:
+            return
+        missing = self.source.missing(self.camera)
+        if not missing:
+            return
+        unnamed = []
+        for face in self._door_faces(faces, image.shape):
+            person = next((person for person in self.people if person.streak and person.bbox == _bbox(face)), None)
+            if person is None:
+                if len(self.people) >= MAX_PEOPLE:
+                    unnamed.append((face, math.inf))
+            elif not (person.settled or person.slug) and now - person.opened >= COMPARE_SECONDS \
+                    and not getattr(self._event_state(person).get('decision'), 'observations', None):
+                unnamed.append((face, person.opened))
+        if unnamed:
+            face, since = unnamed[self.looked % len(unnamed)]
+            self.looked_at, self.looked = now, self.looked + 1
+            slug = self.source.observations.resembles(self.camera, image, face)
+            # A face from before the request may be their portrait on the wall (see `present`).
+            if slug in missing and since >= missing[slug]:
+                self.source.still_here(self.camera, slug)
+
+    def _look(self, person, image, face, seen):
+        if not person.looks:
+            person.rank = self.source.picture_rank(person.event, person.slug)
+        person.looks += 1
+        found = self.source.observations.picture(self.camera, image, face) if seen == 'match' and person.rank is not None else None
+        if found and found[0] > person.rank:
+            person.rank, person.picture = found[0], (found[1], self._frame_wall())
+        if person.looks == PICTURE_LOOKS:
+            self._hand_over(person)
+
+    def _frame_wall(self):
+        """When the present picture was taken."""
+        return self.source.wall() - (self.source.clock() - self.last_frame_at)
+
+    def _hand_over(self, person):
+        picture, person.picture = person.picture, None
+        if picture is not None:
+            self.source.processor.add_better_picture(person.event, *picture)
 
     def no_frame(self, now):
         """No new frame this turn: after STALE_SECONDS the stream counts as unavailable."""
@@ -491,7 +658,9 @@ class Watcher:
 
     def _start(self, person, box, frame_time, now, image=None):
         self.wakes += 1
-        person.opened = now
+        person.opened, person.settled, person.slug, person.replaced = now, False, None, False
+        person.compared, person.strange = now, 0
+        person.looks, person.rank, person.picture, person.seen_us = 0, None, None, 0
         self.last_wake = frame_time
         person.last_update = now
         event_id = base = f'native-{_slug(self.camera)}-{int(frame_time * 1000)}'
@@ -510,17 +679,21 @@ class Watcher:
     def _end(self, person, reason, now=None):
         if person.event is None:
             return
+        self._hand_over(person)
+        if reason in LEFT and self._settled(person) and person.slug:
+            self.source.left(person.event, person.seen_us)
         if not self.shadow:
             # 6.10.2: a person who was just recognized does not open a new event at once
             # (looking away and back); anyone else waits at most REWAKE_SECONDS.
-            if self.rewake_seconds and self.source.recognized(person.event):
+            # 7.6.16: nor does somebody else in their place wait.
+            if self.rewake_seconds and self._settled(person) and reason != 'face_track_changed':
                 self.quiet_until = (self.source.clock() if now is None else now) + self.rewake_seconds
-            self.source.emit(self, 'end', reason=reason, event_id=person.event)
-        person.event = None
+            self.source.emit(self, 'end', reason=reason, event_id=person.event, seen_once=not person.checks)
+        person.event, person.replaced = None, reason == 'face_track_changed'
 
     def end(self, reason, now=None):
         """End every open sighting on this camera (stream lost, camera changed, error)."""
-        self.empty_since = None
+        self.empty_since = self.empty_seconds = None
         self._approach = None
         for person in self.people:
             self._end(person, reason, now)
@@ -528,11 +701,14 @@ class Watcher:
 
     # ---- loop ----
 
-    def _gpu_trial(self):
-        if not self.local_only or self.shadow or not getattr(self.reader, 'gpu_decoding', False):
+    def _on_gpu(self):
+        if not getattr(self.reader, 'gpu_decoding', False):
             return False
         processor = getattr(self.source, 'processor', None)
         return str(getattr(getattr(processor, 'engine', None), 'native_device', '')).startswith('GPU')
+
+    def _gpu_trial(self):
+        return self.local_only and not self.shadow and self._on_gpu()
 
     def _priority_candidates(self):
         # One priority turn per sighting, even when the first qualifying
@@ -553,15 +729,20 @@ class Watcher:
                 and 0 <= self.source.clock() - self.last_frame_at <= .5)
 
     def _confirming(self, candidates=None):
+        now = self.source.clock()
+        if not self.local_only:
+            # 7.6.7: until everybody with an open sighting is recognized, every check is a sample.
+            return not self.shadow and any(
+                person.event and not self._settled(person) and now - person.opened <= SAMPLE_SECONDS
+                for person in self.people)
         if self.missing_frame or self.state not in ('face', 'faces') or not self._gpu_trial():
             return False
-        now = self.source.clock()
         if candidates is None:
             candidates = self._priority_candidates()
         if candidates or self._retry_due():
             return True
         for person in self.people:
-            if not person.event or not person.streak or self.source.recognized(person.event):
+            if not person.event or not person.streak or self._settled(person):
                 continue
             state = self._event_state(person)
             if state.get('done'):
@@ -578,6 +759,16 @@ class Watcher:
             if person.checks < CONFIRM_CHECKS and 0 <= now - person.opened <= CONFIRM_WINDOW:
                 return True
         return False
+
+    def _selection(self, confirming):
+        """7.6.7: where this check looks. A followed face is also searched around its last place.
+        While one person is being recognized that square is enough between two searches of the
+        whole picture, which keep their normal rate: a second person is noticed as soon as before."""
+        if self.local_only or self.shadow or not self.people:
+            return {}
+        square = (confirming and len(self.people) == 1 and self.people[0].streak and not self.missing_frame
+                  and self.source.clock() - self.searched_at < 1 / self._ceiling())
+        return {'around': [person.bbox for person in self.people], 'whole': not square}
 
     def _detect(self, engine, *, confirming=False):
         backend_generation = None
@@ -611,7 +802,7 @@ class Watcher:
         with resource_camera_tag(self.camera), scheduled:
             detect_record = getattr(engine, 'detect_frame_record', None)
             if detect_record is not None:
-                selection = {'preferred': preferred} if preferred is not None else {}
+                selection = {'preferred': preferred} if preferred is not None else self._selection(confirming)
                 record, faces = detect_record(self.reader, admit=admit, **selection)
             else:
                 record = self.reader.frame_record()
@@ -624,6 +815,8 @@ class Watcher:
             record = None
         if record is not None:
             self.detect_ms = round((time.perf_counter() - queued) * 1000, 1)
+            if record.get('whole_picture', True):
+                self.searched_at = record['arrived']
         return record, faces, backend_generation
 
     def _dispatch_detection(self, record, faces, backend_generation, engine, now):
@@ -636,9 +829,14 @@ class Watcher:
         else:
             reason = None
         if reason is not None:
-            self.end(reason, now)
+            if reason == 'stream_generation_changed' and not self.local_only:
+                # 7.6.6: a short video restart is not a new visit. The observer starts its
+                # evidence over; a gap the next frame cannot bridge still ends the event.
+                self.empty_since = None
+            else:
+                self.end(reason, now)
+                self.last_frame_at, self.started_at = None, now
             self.state, self.last_frame = 'connecting', None
-            self.last_frame_at, self.started_at = None, now
             self.last_backend_generation = None
 
         current_record = getattr(self.reader, 'record_is_current', None)
@@ -664,7 +862,9 @@ class Watcher:
                                   record['image'], record['arrived'])
         if motion_event:
             record = dict(record, motion_event=motion_event)
-        if self.local_only and not self.shadow and self.active is not None:
+        if self._compare(record['image'], faces, now):
+            predecessor = None      # the picture before shows the person who stood here until now
+        if not self.shadow and self.active is not None:
             # Calibration is per watcher and image geometry. Only a primary
             # confirmed visit contributes a size. No pictures or identities.
             shape = record['image'].shape[:2]
@@ -688,6 +888,7 @@ class Watcher:
                         and not st.get('size_recorded')):
                     self._vote_sizes.append(int(px))
                     st['size_recorded'] = True
+        self._still_here(record['image'], faces, now)
 
     def _focus_px(self):
         # Anticipate the typical first vote by about one small growth step.
@@ -722,15 +923,20 @@ class Watcher:
                 if isinstance(self.reader, live_frames.LiveFrameReader):
                     self.reader.motion_enabled = bool(trial)
                 candidates = self._priority_candidates() if trial else []
-                confirming = bool(trial and self._confirming(candidates))
+                confirming = self._confirming(candidates)
                 # Leave room for one non-preemptible call and frame jitter.
                 continuity_in = None
                 if confirming and self.last_frame_at is not None:
                     age = clock() - self.last_frame_at
                     if 0 <= age < ABSENCE_MAX_GAP:
                         continuity_in = max(0.0, ABSENCE_MAX_GAP - age - 0.55)
-                work = trial(continuity_in=continuity_in, pending=bool(candidates),
-                             motion=self._motion_wake) if trial else nullcontext()
+                live_work = getattr(engine, 'live_work', None)
+                if trial:
+                    work = trial(continuity_in=continuity_in, pending=bool(candidates), motion=self._motion_wake)
+                elif confirming and live_work:
+                    work = live_work()   # a sample: other cameras' wake-up checks wait their bounded turn
+                else:
+                    work = nullcontext()
                 with work:
                     if key is not None and key != self.last_frame:
                         try:
@@ -800,7 +1006,7 @@ class Watcher:
         if (self.empty_since is not None and self._idle_view is not None
                 and rate < ceiling and not self.people and self.reader is not None):
             probe_at = began + max(0.25, 1.0 / ceiling)
-            preview = getattr(type(self.reader), 'motion_image', None) if self._gpu_trial() else None
+            preview = getattr(type(self.reader), 'motion_image', None) if self._on_gpu() else None
             deadline = began + 1.0 / rate
             # At 2 Hz a person can enter just after the 500 ms probe. Check
             # the latest decoded image until the ordinary idle tick, never
@@ -824,19 +1030,25 @@ class Watcher:
                     return
                 probe_at = max(clock(), probe_at) + 0.125
         self.stop_event.wait(max(0.0, began + 1.0 / rate - clock()))
+        if self.local_only or self.last_frame is None or not hasattr(type(self.reader), 'frame_key'):
+            return
+        # 7.6.7: a camera can send fewer pictures than there are checks. While somebody is being
+        # recognized its next picture is used when it arrives, not one whole check later.
+        deadline = clock() + 1.0 / rate
+        while (clock() < deadline and self._confirming() and self.reader.frame_key() in (None, self.last_frame)
+               and not self.stop_event.wait(.015)):
+            pass
 
     def _ceiling(self):
         return self.fps if getattr(self.reader, "gpu_decoding", False) else min(self.fps, CPU_FPS)
 
     def rate(self):
-        """Use the trigger rate for acquisition and a brief GPU burst for local confirmation."""
+        """The trigger rate, faster while somebody is being recognized and slower in an empty door area."""
         fps = self._ceiling()
         if self._confirming():
             return max(fps, CONFIRM_FPS)
         empty_since, arrived = self.empty_since, self.last_frame_at
-        if self.active is not None and not self.shadow and not self.local_only:
-            fps = min(fps, EVENT_FPS)
-        elif empty_since is not None and arrived is not None and arrived - empty_since >= HOLD_SECONDS:
+        if empty_since is not None and arrived is not None and arrived - empty_since >= HOLD_SECONDS:
             fps = min(fps, IDLE_FPS)
         return fps
 
@@ -858,9 +1070,16 @@ class NativeSource:
         self.pool = pool if pool is not None else live_frames.LiveFramePool(
             max_readers=4, capture_factory=native_capture, max_observations=MAX_CAMERAS)
         self.clock, self.wall = clock, wall
+        self.started_wall = wall()      # 7.6.11: pictures after this belong to this run
         self.lock = threading.RLock()
         self.sync_lock = threading.Lock()
-        self.claims = {}
+        self.claims = {}         # camera -> person -> [event, seconds away, since]: who has asked for the door
+        self.visits = {}         # the same for Camera Path: who is on a visit, with or without a door
+        self.freed = {}          # (camera, person) -> why the last claim ended, and since when it was held
+        self.on_release = None   # 7.6.12: (camera, person) -> None; the request journal's departures
+        self.restarted = {}      # 7.6.13: camera -> _Restarted, while somebody from before may be there
+        self.lost = None         # after a lost journal: the cameras whose first look is over
+        self.on_recovered = None # (camera) -> None: that look is over
         self.local_visits = {}   # reporting only, never access claims or identity evidence
         self.claim_lock = threading.Lock()
         self.watchers = {}
@@ -873,6 +1092,12 @@ class NativeSource:
         profiles = getattr(self.processor, 'camera_profiles', None)
         if profiles is None:
             return {}
+        frigate = getattr(self.processor, 'frigate', None)
+        if frigate is not None:
+            try:
+                profiles.confirm_door_streams(frigate)      # 7.6.18: also for cameras Frigate wakes
+            except Exception:
+                log.warning('The Frigate stream of a door camera could not be confirmed yet')
         result = {}
         for camera in sorted(profiles.all()):
             profile, direct, _ = profiles.observation_config(camera)
@@ -1009,9 +1234,136 @@ class NativeSource:
 
     def claim(self, camera, slug, event_id):
         """7.3.1: True when this event may ask Access1 for this person at this camera: no other
-        event did since the door area was last empty (Watcher.frame releases it)."""
+        event did since the person left (see `present` and `release`)."""
         with self.claim_lock:
-            return self.claims.setdefault(camera, {}).setdefault(slug, event_id) == event_id
+            state = self.restarted.get(camera)
+            if (state is not None and event_id in state.events and state.covers(slug)
+                    and slug not in (self.claims.get(camera) or {})):
+                # 7.6.13: there since before the start, and only recognized now.
+                state.spent.add(slug)
+                now = self.clock()
+                self.claims.setdefault(camera, {})[slug] = [RESTORED_CLAIM, 0.0, now, now]
+        return self._hold(self.claims, camera, slug, event_id) == event_id
+
+    def restore_claims(self, claims, lost=None):
+        """(camera, person) pairs that asked for a door before a restart and were not seen leaving
+        (7.6.12; 7.6.11: the last minute only). Each holds its claim until valid video shows the
+        person out of view for AWAY_SECONDS, like any claim.
+
+        7.6.13: `lost` after a lost request journal: nobody knows who had asked, so whoever a
+        camera sees in its first AWAY_SECONDS counts as having asked. `lost` lists the cameras
+        whose first look is over."""
+        with self.claim_lock:
+            for camera, slug in claims:
+                if isinstance(camera, str) and isinstance(slug, str):
+                    now = self.clock()
+                    self.claims.setdefault(camera, {}).setdefault(slug, [RESTORED_CLAIM, 0.0, now, now])
+                    self.restarted.setdefault(camera, _Restarted(set())).slugs.add(slug)
+            self.lost = None if lost is None else set(lost)
+
+    def after_restart(self, camera, people, seconds):
+        """7.6.13: one valid check of a camera where people from before the start may stand."""
+        done = False
+        with self.claim_lock:
+            state = self.restarted.get(camera)
+            if self.lost is not None and camera not in self.lost:
+                if state is None or state.slugs is not None:
+                    state = self.restarted[camera] = _Restarted(None)
+            if state is None:
+                return
+            if not state.watch(people, seconds):
+                self.restarted.pop(camera)
+            if self.lost is not None and state.slugs is None and state.seconds >= AWAY_SECONDS and camera not in self.lost:
+                self.lost.add(camera)
+                done = True
+        if done:
+            self._recovered(camera)
+
+    def _recovered(self, camera):
+        if self.on_recovered is not None:
+            try:
+                self.on_recovered(camera)
+            except Exception:
+                log.warning('The first look of camera %s could not be recorded', camera, exc_info=True)
+
+    def visit(self, camera, slug, event_id):
+        """7.6.10: the event that began this person's visit here. A visit ends after AWAY_SECONDS of
+        valid video without them. Unlike a door claim it survives a face that turns away in an
+        otherwise empty door area."""
+        return self._hold(self.visits, camera, slug, event_id)
+
+    def _hold(self, held, camera, slug, event_id):
+        with self.claim_lock:
+            entry = held.setdefault(camera, {}).setdefault(slug, [event_id, 0.0, self.clock(), 0.0])
+            entry[1], entry[3] = 0.0, self.clock()      # recognized right now
+            return entry[0]
+
+    def left(self, event_id, seen_us):
+        """7.6.15: a recognized person is gone. For Camera Path only; queued, and dropped under load."""
+        processor = self.processor
+        audit = getattr(processor, 'audit', None)
+        if audit is not None and access1_sightings.paired(getattr(processor, 'access1', None)):
+            processor._audit_later(audit.sighting_left, event_id, seen_us)
+
+    def _free(self, camera, slug, reason, *, left=True):
+        self.freed[camera, slug] = reason, self.claims[camera].pop(slug)[2]
+        # 7.6.12: the journal forgets the claim (never blocks). 7.6.13: only when the person left;
+        # a request that was not sent takes back its own entry there, never an older one.
+        on_release = self.on_release if left else None
+        if on_release is not None:
+            try:
+                on_release(camera, slug)
+            except Exception:
+                log.warning('Door claim release could not be recorded', exc_info=True)
+
+    def renewal(self, camera, slug):
+        """7.6.10: why this person could ask again, and the seconds since they asked before."""
+        with self.claim_lock:
+            reason, since = self.freed.pop((camera, slug), (None, None))
+        return (reason, self.clock() - since) if reason else None
+
+    def present(self, camera, people, seconds):
+        """7.6.8: one valid check, `seconds` after the last one. A person who was away for
+        AWAY_SECONDS may ask again, whoever else is still there. Until 7.6.7 a face that is always
+        in view, a poster or a guard, kept every claim forever.
+
+        `people`: (slug, None) for each recognized person in view, (slug, since when) for a face
+        that only looks like that person. Such a face counts when it came after the claim, like
+        somebody who turned away and back; their portrait on the wall was there before."""
+        with self.claim_lock:
+            for held in (self.claims, self.visits):
+                entries = held.get(camera) or {}
+                for slug, entry in list(entries.items()):
+                    if held is self.visits and self.clock() - entry[3] > VISIT_MAX_GAP:
+                        entries.pop(slug)       # no usable video for minutes: nobody knows
+                        continue
+                    # 7.6.13: after a restart every face is newer than the claim, also a portrait that
+                    # hung there all along. Only a recognized face keeps a restored claim;
+                    # somebody who looks down meanwhile is remembered by `_Restarted`.
+                    restored = held is self.claims and entry[0] == RESTORED_CLAIM
+                    if any(who == slug and (since is None or (since >= entry[2] and not restored)) for who, since in people):
+                        entry[1], entry[3] = 0.0, self.clock()
+                        continue
+                    entry[1] += seconds
+                    if entry[1] < AWAY_SECONDS:
+                        continue
+                    if held is self.claims:
+                        self._free(camera, slug, 'person_away')
+                    else:
+                        entries.pop(slug)
+
+    def missing(self, camera):
+        """7.6.20: who asked for the door here and is not recognized now -> since when they count."""
+        with self.claim_lock:
+            return {slug: entry[2] for slug, entry in (self.claims.get(camera) or {}).items()
+                    if entry[1] > 0 and entry[0] != RESTORED_CLAIM}
+
+    def still_here(self, camera, slug):
+        with self.claim_lock:
+            for held in (self.claims, self.visits):
+                entry = (held.get(camera) or {}).get(slug)
+                if entry is not None:
+                    entry[1], entry[3] = 0.0, self.clock()
 
     def local_visit(self, camera, slug, event_id, observed):
         """Group independent confirmations of one person through short track splits."""
@@ -1024,29 +1376,91 @@ class NativeSource:
             visits[slug] = (root, observed)
             return root
 
+    def unclaim(self, camera, slug, event_id):
+        """Free this event's claim when its request was never queued (connector off or
+        queue full), so a later event may still ask for this person."""
+        with self.claim_lock:
+            claims = self.claims.get(camera) or {}
+            if slug in claims and claims[slug][0] == event_id:
+                self._free(camera, slug, 'request_not_sent', left=False)
+
+    def retry(self, camera, slug, event_id):
+        """7.6.6: the event's request was never sent. Free its door claim and, if the person
+        is still there, open a new event on the next check."""
+        self.unclaim(camera, slug, event_id)
+        with self.lock:
+            watcher = self.watchers.get(camera)
+        if watcher is None:
+            return
+        with watcher.dispatch_lock:
+            for person in watcher.people:
+                if person.event == event_id:
+                    person.event = None
+
+    def replaced(self, camera, event_id):
+        """7.6.8: this event's person left and somebody else stands in the same place. End the
+        event; the next check opens one for the face that is there now."""
+        with self.lock:
+            watcher = self.watchers.get(camera)
+        if watcher is None:
+            return
+        with watcher.dispatch_lock:
+            for person in watcher.people:
+                if person.event == event_id:
+                    watcher._end(person, 'face_track_changed')
+
     def release(self, camera):
         with self.claim_lock:
+            for slug in list(self.claims.get(camera) or ()):
+                self._free(camera, slug, 'door_area_empty')
             self.claims.pop(camera, None)
             self.local_visits.pop(camera, None)
+            # 7.6.13: an empty door area: nobody from before the start is there either.
+            self.restarted.pop(camera, None)
+            done = self.lost is not None and camera not in self.lost
+            if done:
+                self.lost.add(camera)
+        if done:
+            self._recovered(camera)
 
     def recognized(self, event_id):
         """True when the stream pipeline settled this native event (recognized or ignored)."""
         st = (getattr(self.processor, 'events', None) or {}).get(event_id)
         return bool(isinstance(st, dict) and st.get('done') and st.get('final_decision') is not None)
 
+    def identity(self, event_id):
+        """Whom this event recognized, or else whom its latest picture matched."""
+        st = (getattr(self.processor, 'events', None) or {}).get(event_id) or {}
+        if self.recognized(event_id):
+            return st['final_decision'].slug
+        votes = getattr(st.get('decision'), 'observations', None)
+        return votes[-1]['slug'] if votes and votes[-1]['status'] in ('recognized_candidate', 'ambiguous') else None
+
+    def picture_rank(self, event_id, slug):
+        """7.6.9: how clear the picture is that the recognition chose for this event."""
+        st = (getattr(self.processor, 'events', None) or {}).get(event_id) or {}
+        chosen = (st.get('best_recognized') or {}).get(slug)
+        return picture_rank(chosen['crop'], chosen['frontal']) if chosen else None
+
     def emit(self, watcher, kind, *, box=None, start_time=None, event_id=None, reason=None, image=None,
-             restart_evidence=False):
+             restart_evidence=False, seen_once=False):
         sight = event_sources.sighting(
             source=event_sources.NATIVE, event_id=event_id or watcher.active, camera=watcher.camera,
             kind=kind, start_time=start_time, ended=kind == 'end', box=box, image=image)
         if reason:
             sight['reason'] = reason
-        if watcher.local_only and not watcher.shadow:
-            if kind == 'new':
+        if not watcher.shadow:
+            if kind == 'end' and seen_once and not watcher.local_only:
+                (self.processor.events.get(event_id) or {})['seen_once'] = True    # leaves no history row
+            elif kind == 'new':
                 sight['local_arrival'] = watcher.last_frame_at
+                # 7.6.11: the ID holds this run's picture time, so no earlier run can have used it.
+                # The history may then be skipped when it cannot answer (stream_observation).
+                sight['fresh'] = type(start_time) in (int, float) and start_time >= self.started_wall
                 if getattr(watcher, '_approach', None) is not None:
                     sight['first_detection'] = watcher._approach[0]
             elif kind == 'update':
+                sight['arrival'] = watcher.last_frame_at    # should this check have to renew an expired lease
                 if restart_evidence:
                     sight['restart_evidence'] = True
                 # A confirmed track may stay visible for much longer than the

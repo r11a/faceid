@@ -29,6 +29,8 @@ class Recorder:
         self.sent = []
         self.released = []
         self.done = set()   # event ids the pipeline recognized
+        self.observations = Mock()
+        self.here = []      # per check: is each face in view a recognized person; seconds since the last one
 
     def release(self, camera):
         self.released.append(camera)
@@ -39,7 +41,13 @@ class Recorder:
     def recognized(self, event_id):
         return event_id in self.done
 
-    def emit(self, watcher, kind, *, box=None, start_time=None, event_id=None, reason=None, image=None):
+    def identity(self, event_id):
+        return 'person of ' + event_id
+
+    def present(self, camera, people, seconds):
+        self.here.append(([since is None for _, since in people], round(seconds, 3)))
+
+    def emit(self, watcher, kind, *, box=None, start_time=None, event_id=None, reason=None, image=None, seen_once=False):
         self.sent.append({'kind': kind, 'id': event_id or watcher.active, 'box': box, 'reason': reason})
         if image is not None:
             self.sent[-1]['image'] = image
@@ -70,19 +78,18 @@ class WakeRuleTest(unittest.TestCase):
         self.assertEqual([s['kind'] for s in source.sent], ['new', 'new'])
         self.assertNotEqual(source.sent[0]['id'], source.sent[1]['id'])
 
-    def test_two_frames_with_one_face_open_one_sighting(self):
+    def test_the_first_face_opens_one_sighting_and_every_check_moves_its_box(self):
+        # 7.6.7: one loop. The first picture with a face opens the sighting and is its first sample.
         w, source = watcher()
         w.frame(ONE, SHAPE, 0.0, 100.0)
-        self.assertEqual(source.sent, [])
-        w.frame(ONE, SHAPE, 0.25, 100.25)
         self.assertEqual([s['kind'] for s in source.sent], ['new'])
         box = source.sent[0]['box']
         self.assertEqual(box['space'], 'stream')
         self.assertEqual(box['box'], [850.0, 340.0, 1050.0, 580.0])   # widened by half on each side
         self.assertTrue(source.sent[0]['id'].startswith('native-door-'))
-        w.frame(ONE, SHAPE, 0.5, 100.5)    # 0.25 s after the wake: too soon for a box refresh
-        w.frame(ONE, SHAPE, 1.0, 101.0)
-        self.assertEqual([s['kind'] for s in source.sent], ['new', 'update'])
+        w.frame(ONE, SHAPE, 0.25, 100.25)
+        w.frame(ONE, SHAPE, 0.5, 100.5)
+        self.assertEqual([s['kind'] for s in source.sent], ['new', 'update', 'update'])
 
     def test_wake_carries_the_face_picture(self):
         w, source = watcher()
@@ -91,15 +98,24 @@ class WakeRuleTest(unittest.TestCase):
         w.frame(ONE, SHAPE, 0.25, 100.25, image)
         self.assertEqual(source.sent[0]['image'].shape, (240, 200, 3))   # the widened box
 
-    def test_checks_slow_down_without_gpu_and_during_an_event(self):
-        w, _ = watcher()
+    def test_checks_are_quick_until_the_person_is_recognized(self):
+        w, source = watcher()
         w.reader = SimpleNamespace(gpu_decoding=True)
         self.assertEqual(w.rate(), 4.0)
         w.reader.gpu_decoding = False
         self.assertEqual(w.rate(), 2.0)
         w.frame(ONE, SHAPE, 0.0, 100.0)
-        w.frame(ONE, SHAPE, 0.25, 100.25)
-        self.assertEqual(w.rate(), 1.0)
+        self.assertEqual(w.rate(), native_source.CONFIRM_FPS)
+        w.frame([], SHAPE, 0.2, 100.2)                         # a missed face is looked for at once
+        self.assertEqual(w.rate(), native_source.CONFIRM_FPS)
+        source.clock = lambda: native_source.SAMPLE_SECONDS + .1    # somebody unknown stays at the door
+        self.assertEqual(w.rate(), 2.0)
+        source.clock = lambda: 1.0
+        self.assertEqual(w.rate(), native_source.CONFIRM_FPS)
+        source.done.add(w.active)
+        self.assertEqual(w.rate(), 2.0)
+        source.done.clear()                                    # the finished event left the memory
+        self.assertEqual(w.rate(), 2.0)
         shadow, _ = watcher(event_source='frigate', native_shadow=True)
         shadow.reader = SimpleNamespace(gpu_decoding=True)
         shadow.frame(ONE, SHAPE, 0.0, 100.0)
@@ -130,7 +146,7 @@ class WakeRuleTest(unittest.TestCase):
         w, source = watcher()
         w.frame(ONE, SHAPE, 0, 0); w.frame(ONE, SHAPE, .25, .25)
         w.frame([], SHAPE, 1.5, 1.5)
-        self.assertEqual(source.sent[-1]['kind'], 'new')
+        self.assertEqual([s['kind'] for s in source.sent], ['new', 'update'])
         w.frame([], SHAPE, 2.3, 2.3)
         self.assertEqual((source.sent[-1]['kind'], source.sent[-1]['reason']), ('end', 'face_left'))
 
@@ -138,7 +154,7 @@ class WakeRuleTest(unittest.TestCase):
         w, source = watcher()
         w.frame(ONE, SHAPE, 0, 0); w.frame(ONE, SHAPE, .25, .25)
         w.no_frame(.9)
-        self.assertEqual(source.sent[-1]['kind'], 'new')
+        self.assertEqual([s['kind'] for s in source.sent], ['new', 'update'])
         w.no_frame(1.3)
         self.assertEqual((source.sent[-1]['kind'], source.sent[-1]['reason'], w.state),
                          ('end', 'stream_unavailable', 'unavailable'))
@@ -152,7 +168,7 @@ class WakeRuleTest(unittest.TestCase):
         w.frame([], SHAPE, 2.3, 2.3)                       # face left: event ends
         for t in (2.5, 3.0, 4.0, 7.0):
             w.frame(ONE, SHAPE, t, t)
-        self.assertEqual([s['kind'] for s in source.sent], ['new', 'end'])
+        self.assertEqual([s['kind'] for s in source.sent], ['new', 'update', 'end'])
         w.frame(ONE, SHAPE, 7.4, 7.4)                      # 5 s after the end: wakes again
         self.assertEqual(source.sent[-1]['kind'], 'new')
         self.assertNotEqual(source.sent[-1]['id'], first)
@@ -161,8 +177,8 @@ class WakeRuleTest(unittest.TestCase):
         w, source = watcher()
         w.frame(ONE, SHAPE, 0, 0); w.frame(ONE, SHAPE, .25, .25)
         w.frame([], SHAPE, 2.3, 2.3)
-        w.frame(ONE, SHAPE, 2.5, 2.5); w.frame(ONE, SHAPE, 2.75, 2.75)
-        self.assertEqual([s['kind'] for s in source.sent], ['new', 'end', 'new'])
+        w.frame(ONE, SHAPE, 2.5, 2.5)
+        self.assertEqual([s['kind'] for s in source.sent], ['new', 'update', 'end', 'new'])
 
     def test_idle_rate_defaults_to_two_checks_per_second(self):
         w, _ = watcher(trigger_fps=None)
@@ -172,7 +188,7 @@ class WakeRuleTest(unittest.TestCase):
     def test_shadow_only_reports_the_wake(self):
         w, source = watcher(event_source='frigate', native_shadow=True)
         self.assertTrue(w.shadow)
-        w.frame(ONE, SHAPE, 0, 0); w.frame(ONE, SHAPE, .25, 50.0)
+        w.frame(ONE, SHAPE, 0, 50.0); w.frame(ONE, SHAPE, .25, 50.25)    # the same rule as the real trigger
         w.frame([], SHAPE, 5, 55)
         self.assertEqual([s['kind'] for s in source.sent], ['new'])
         self.assertEqual(source.sent[0]['id'], 'native-door-50000')
@@ -745,10 +761,12 @@ class NativePipelineTest(unittest.TestCase):
     def test_wake_picture_becomes_the_event_picture(self):
         self.use_native()
         self.p.audit = Mock()
-        self.p._audit_later = lambda write, *args: write(*args)
+        self.p._audit_later = lambda write, *args, **kwargs: write(
+            *args, **{key: value for key, value in kwargs.items() if not key.startswith('_')})
         picture = np.zeros((40, 30, 3), np.uint8)
         self.native_sighting(image=picture)
-        self.p.audit.save_evidence.assert_called_once_with('native-front-1', picture)
+        # 7.6.11: provisional, so a late one never replaces the recognition's picture.
+        self.p.audit.save_evidence.assert_called_once_with('native-front-1', picture, provisional=True)
 
     def test_two_faces_give_no_identity(self):
         self.use_native()

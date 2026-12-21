@@ -8,6 +8,9 @@ afterEach(() => { vi.useRealTimers(); });
 test("native evidence URLs change on revision while legacy event URLs stay stable", () => {
   expect(eventImageUrl({ event_id: "faceid-door/1", updated_ts: 100.25 })).toBe("api/activity/faceid-door%2F1/image?faceid_version=100.25");
   expect(eventImageUrl({ event_id: "faceid-door/1", updated_ts: 101 })).toBe("api/activity/faceid-door%2F1/image?faceid_version=101");
+  // 7.6.9: FaceID-woken cameras. A clearer picture may replace the first one.
+  expect(eventImageUrl({ event_id: "native-door-1", updated_ts: 101 })).toBe("api/activity/native-door-1/image?faceid_version=101");
+  expect(eventImageUrl({ event_id: "native-door-1", updated_ts: 101 }, { original: true })).toBe("api/activity/native-door-1/image?original=true&faceid_version=101");
   for (const updated_ts of [100, 101]) {
     expect(eventImageUrl({ event_id: "legacy/1", updated_ts })).toBe("api/activity/legacy%2F1/image");
     expect(eventImageUrl({ event_id: "legacy/1", updated_ts, image: "api/faces/sample/s1/image?crop=1#face" })).toBe("api/faces/sample/s1/image?crop=1#face");

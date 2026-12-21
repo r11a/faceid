@@ -375,7 +375,8 @@ class ContinuousRecognitionTests(unittest.TestCase):
                                   to_dict=lambda: {'score': .95, 'sharpness': .95})
         with patch('app.continuous_recognition.measure_face_quality', return_value=quality):
             self.frame([self.face(n=3)])
-        self.assertNotEqual(self.audit.evidence_path(eid).read_bytes(), before)
+        self.assertEqual(self.audit.evidence_path(eid).read_bytes(), before)
+        self.assertNotEqual(self.audit.better_picture_path(eid).read_bytes(), before)
         self.assertEqual(len(self.messages()), 1)
 
     def test_access_only_legacy_event_cannot_duplicate_continuous_alert_at_finalization(self):

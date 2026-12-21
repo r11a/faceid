@@ -320,6 +320,7 @@ class ContinuousRecognition:
                 state["attempts"] += 1
                 state["decision"].policy = p.policy
                 state["context_frame"] = img
+                state["sighting_frame_ts"] = now
                 state["walk_sample_at"] = sample_at
                 state["access1_evidence_ts"] = None
                 state["recognition_guard"] = lambda: self.current(camera, expected)
@@ -370,7 +371,7 @@ class ContinuousRecognition:
         crop = crop_face(img, face.bbox).copy()
         state.setdefault("best_recognized", {})[slug] = {"rank": rank, "crop": crop}
         if p.audit:
-            p.audit.save_evidence(eid, crop)
+            p.audit.save_better_picture(eid, crop, time.time())
 
     def report(self):
         streams = (self.processor.frigate.live_frames.report()

@@ -44,6 +44,11 @@ There's a second safety net on the way *in*: a genuinely new photo is only store
 adds something — a near-duplicate of one you already have is skipped before it's ever
 saved.
 
+**Three photos of every camera always stay in use** (7.6.14). The match score is the average
+of a person's three closest photos, and the closest ones normally come from the same camera.
+With many cameras a person may therefore go over the limit. Photos without a camera (uploads)
+count as one group.
+
 ## Nothing disappears silently
 
 Trimmed photos are **not deleted**. They move to a "set aside" area shown on the person's
@@ -72,11 +77,9 @@ does *not* auto-restore — bring photos back yourself, so nothing reappears une
 
 **Remove duplicates** looks for two different things, because they need different tools:
 
-1. **The same image twice** — detected by a perceptual hash of the picture itself. This
-   catches cases face-similarity *cannot* see: if the identical crop is stored twice, the
-   two entries may carry embeddings of different faces, so the recognizer sees no
-   similarity at all while your eyes see an obvious duplicate. Such a reference can't be
-   judged on its own and is set aside.
+1. **The same image twice** — the same image file stored under two names. The two entries may
+   carry different face vectors, so such a reference can't be judged on its own. One of them
+   is set aside. Two pictures that only look alike are not copies.
 2. **Near-identical faces** — detected by embedding similarity, with the sensitivity
    slider (see below).
 
@@ -86,23 +89,22 @@ The per-person cap only acts when you go *over* it. But even under the limit, se
 near-identical photos add nothing to recognition. **Settings → Remove duplicates** scans
 every person and sets aside photos near-identical to one you already have:
 
-- A **Duplicate sensitivity** slider controls how strict "near-identical" is, with a live
-  preview of how many photos would be set aside. **Important:** small camera crops score
-  much lower than phone photos — two near-identical doorbell frames may only be ~0.66
-  similar (a phone would be 0.95+). So on camera data, useful values are around
-  **0.60–0.70**, not 0.9. Use the live preview to dial it to your cameras.
+- A slider controls how strict "near-identical" is, with a preview of how many photos would
+  be set aside. It starts at **0.90** (7.6.14; 0.65 before). Two useful photos of one person
+  from one camera are often more than 0.65 alike, so the old value removed photos that
+  recognition needs.
+- A camera's last three photos are never set aside, whatever the slider says.
 - Of each too-similar pair, the **more redundant** one is set aside, so a diverse set
   always remains.
 - Everything goes to the set-aside area — fully reversible.
 
 It's a button, not an automatic step: you decide when to compact a gallery.
 
-## It won't pile up forever
+## Only you delete
 
-Set-aside photos are capped too: FaceID keeps only the most recent **`trimmed_keep`** per
-person (default 10, in Settings) and deletes older ones. So even after years of a person
-walking past the camera, the set-aside area stays small. A **clear all** button per person
-removes them on demand.
+FaceID never deletes a set-aside photo by itself (7.6.14; before, it kept the newest ten and
+deleted the rest). They are small files, and they only appear when somebody adds, limits or
+cleans up photos. Delete the ones you don't need on the person's card.
 
 Note: recognizing a face live does **not** add it to the gallery — only *you* do, by
 assigning or uploading. Walking past the camera costs nothing in storage.
