@@ -321,7 +321,15 @@ class EventProcessor:
     def _enqueue_job_locked(self, eid: str, kind: str = "snapshot") -> bool:
         if (eid, kind) in self._queued_jobs:
             return True
-        if self.audit:
+        state = self.events.get(eid)
+        if (kind == "snapshot" and state and self.audit
+                and callable(getattr(type(self.audit), "queue_snapshot", None))):
+            if not self.camera_enabled(state["camera"]) or not self.audit.queue_snapshot(
+                    eid, state["camera"], state["start_time"]):
+                return False
+            # Normal admission below. On a real queue.Full the dispatcher
+            # can still recover the durable pending job in its next round.
+        elif self.audit:
             self.audit.queue_job(eid, kind)
             self._dispatch_pending_jobs()
             return (eid, kind) in self._queued_jobs
@@ -568,7 +576,10 @@ class EventProcessor:
             st["last_try"] = time.time()
             if not self._enqueue_job(eid, "snapshot"):
                 capture_emit(self, eid, cam, 'snapshot_skipped', reason='queue_rejected')
-                log.warning("queue full, skipping event %s", eid)
+                if self.queue.full():
+                    log.warning("snapshot queue full, event %s not dispatched immediately", eid)
+                else:
+                    log.debug("snapshot not eligible for immediate dispatch: %s", eid)
             else:
                 capture_emit(self, eid, cam, 'snapshot_queued', queue_depth=self.queue.qsize())
         else:
@@ -1467,13 +1478,17 @@ class EventProcessor:
                     return
             self._process_face(eid, st, img, face, quality=quality, source=source)
 
-    def _audit_writer(self):
-        writer = self.__dict__.get("_audit_executor")
+    def _audit_writer(self, *, retention=False):
+        # Retention only removes obsolete files. Its two coalescing jobs may
+        # never stand between two ordered history writes or a flush barrier.
+        name = "_retention_executor" if retention else "_audit_executor"
+        writer = self.__dict__.get(name)
         if writer is None:
             with _AUDIT_WRITER_LOCK:
-                writer = self.__dict__.get("_audit_executor")
+                writer = self.__dict__.get(name)
                 if writer is None:
-                    writer = self._audit_executor = HistoryWriter(limit=AUDIT_QUEUE_LIMIT)
+                    writer = HistoryWriter(limit=2 if retention else AUDIT_QUEUE_LIMIT)
+                    setattr(self, name, writer)
         return writer
 
     def _audit_later(self, write, *args, _key=None, _final=False, **kwargs):
@@ -1489,7 +1504,8 @@ class EventProcessor:
             except Exception:
                 log.exception("Audit write failed")
             return None
-        result = self._audit_writer().submit(write, *args, key=_key, final=_final, **kwargs)
+        retention = _key in (("prune_evidence",), ("prune_face_evidence",))
+        result = self._audit_writer(retention=retention).submit(write, *args, key=_key, final=_final, **kwargs)
         if result == "closed":
             # Shutting down: older writes have run; write in place rather than lose the record.
             try:
@@ -1512,7 +1528,9 @@ class EventProcessor:
         with _AUDIT_WRITER_LOCK:
             records = dict(getattr(self, "_records_counts", None) or {},
                            waiting=getattr(self, "_records_pending", 0), limit=RECORDS_LIMIT)
-        return {"writer": writer.status() if writer is not None else None, "records": records}
+        retention = self.__dict__.get("_retention_executor")
+        return {"writer": writer.status() if writer is not None else None, "records": records,
+                "retention": retention.status() if retention is not None else None}
 
     def _write_held_records(self, eid, st):
         """Write a held recognition once. The caller holds the event's processing lock.
@@ -1534,8 +1552,21 @@ class EventProcessor:
         if (st.get("held_records") is None or st.get("records_queued")
                 or not (st["ended"] or time.monotonic() >= st["records_due"])):
             return
-        st["records_queued"] = True
-        self._save_off_thread(st, lambda: self._write_held_records(eid, st))
+        # Unlike the live sample caller, the periodic sampler does not
+        # already own the event lock. Reserve the save without ever waiting
+        # for a concurrent finalization (or its history barrier).
+        if not st["processing_lock"].acquire(blocking=False):
+            return
+        try:
+            if st.get("held_records") is None or st.get("records_queued"):
+                return
+            st["records_queued"] = st["records_queuing"] = True
+        finally:
+            st["processing_lock"].release()
+        try:
+            self._save_off_thread(st, lambda: self._write_held_records(eid, st))
+        finally:
+            st.pop("records_queuing", None)
 
     def _save_off_thread(self, st, save, gate=None, *, optional=False):
         """Run one event's saving on the records thread, in order.
@@ -1588,10 +1619,23 @@ class EventProcessor:
             if name in st:
                 st[name] = {} if name == "best_recognized" else () if name == "pending_face_samples" else None
 
+        # This fallback runs *on* the history FIFO. The finalizer cannot
+        # drain it while holding this event's lock until the save is done.
+        with _AUDIT_WRITER_LOCK:
+            st["pending_overflow"] = st.get("pending_overflow", 0) + 1
+
+        def finished():
+            with _AUDIT_WRITER_LOCK:
+                st["pending_overflow"] -= 1
+
         def rows():
-            with st["processing_lock"]:
-                save()
-        self._audit_later(rows, _final=True)
+            try:
+                with st["processing_lock"]:
+                    save()
+            finally:
+                finished()
+        if self._audit_later(rows, _final=True) == "lost":
+            finished()  # the finalizer still owns any held records
 
     def add_better_picture(self, eid, crop, taken):
         """7.6.9: a clearer picture of the person this event recognized, taken after the door
@@ -2250,7 +2294,7 @@ class EventProcessor:
                                                 end_time=ev["end_time"], polled=True)
         log.info("poll: picked up completed event %s (%s)", eid, cam)
         if not self._enqueue_job(eid, "snapshot"):
-            log.warning("queue full — dropped polled event %s", eid)
+            log.info("polled event %s not dispatched immediately (queue depth %s)", eid, self.queue.qsize())
 
     def _finalizer(self):
         """Beendete Events abschließen: Unknown ablegen, 'unbekannt' melden, aufräumen."""
@@ -2279,6 +2323,8 @@ class EventProcessor:
             if not event_lock.acquire(blocking=False):
                 continue
             try:
+                if st.get("records_queuing") or st.get("pending_overflow"):
+                    continue
                 expired = now - st["created"] > 600
                 if expired and st.pop('stream_rearm_after', None) and not st.get('native_event'):
                     # The event may have ended outside the poller's recent-start

@@ -71,6 +71,7 @@ class AuditStore:
         self.defer = None
         self._wal_ready = False
         self._evidence_lock = threading.Lock()
+        self._retention_lock = threading.RLock()
         self._final_evidence = OrderedDict()
         # 7.6.12: events of a deleted person. Writes still queued for them are skipped, so a late
         # writer cannot bring the history back; their remaining clean-up resumes after a failure.
@@ -106,9 +107,7 @@ class AuditStore:
             self._evidence_since_prune += 1
             if self._evidence_since_prune >= 25:
                 self._evidence_since_prune = 0
-                self._later(self.prune_evidence,
-                    self.evidence_known_days, self.evidence_unknown_days,
-                    self.evidence_known_max, self.evidence_unknown_max, key=("prune_evidence",))
+                self._later(self._prune_current, key=("prune_evidence",))
             return target
         except (OSError, ValueError):
             return None
@@ -1011,13 +1010,26 @@ class AuditStore:
         known_max: int = 300, unknown_max: int = 300,
     ) -> int:
         """Bound evidence by age and count without deleting event metadata."""
-        self.evidence_known_days = int(known_days)
-        self.evidence_unknown_days = int(unknown_days)
-        self.evidence_known_max = max(0, int(known_max))
-        self.evidence_unknown_max = max(0, int(unknown_max))
+        with self._retention_lock:
+            self.evidence_known_days = int(known_days)
+            self.evidence_unknown_days = int(unknown_days)
+            self.evidence_known_max = max(0, int(known_max))
+            self.evidence_unknown_max = max(0, int(unknown_max))
+            return self._prune_current()
+
+    def _prune_current(self):
+        # Never restore the limits that happened to apply when a sweep was queued.
+        with self._retention_lock:
+            return self._prune_event_images() + self.prune_face_evidence()
+
+    def _prune_event_images(self):
+        images = {path.stem for path in self.evidence_dir.glob("*.jpg") if path.is_file()}
+        if not images:
+            return 0
         now = time.time()
         removed = 0
-        with self._lock, self._connection() as con:
+        # Independent WAL read, not the history/Access1 write mutex.
+        with self._connection() as con:
             rows = con.execute(
                 "SELECT event_id, status, updated_ts FROM events "
                 "WHERE status!='processing' ORDER BY updated_ts DESC"
@@ -1025,10 +1037,9 @@ class AuditStore:
         kept = {"known": 0, "unknown": 0}
         for event_id, status, updated_ts in rows:
             kind = "known" if status == "recognized" else "unknown"
-            days = known_days if kind == "known" else unknown_days
+            days = self.evidence_known_days if kind == "known" else self.evidence_unknown_days
             maximum = self.evidence_known_max if kind == "known" else self.evidence_unknown_max
-            path = self.evidence_path(event_id)
-            if not path.is_file():
+            if hashlib.sha256(event_id.encode("utf-8")).hexdigest() not in images:
                 continue
             kept[kind] += 1
             expired = days > 0 and float(updated_ts or now) < now - days * 86400
@@ -1039,36 +1050,50 @@ class AuditStore:
                     removed += 1
                 except OSError:
                     pass
-        return removed + self.prune_face_evidence()
+        return removed
 
     def prune_face_evidence(self) -> int:
         """Apply the same configured evidence policy to indexed face crops."""
-        with self._lock, self._connection() as con:
+        with self._retention_lock:
+            return self._prune_search_images()
+
+    def _prune_search_images(self):
+        # Usually only hundreds of images survive, while the vector table
+        # holds months of history. Query its primary key for this snapshot
+        # only. Never unlink a new sample that arrived after the query.
+        root = self.path.parent / "face_search_images"
+        images = {path.stem: path for path in root.glob("*.jpg") if path.is_file()}
+        if not images:
+            return 0
+        ids, rows = list(images), []
+        with self._connection() as con:
             if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='face_samples'").fetchone():
                 return 0
-            rows = con.execute("SELECT s.sample_id,e.status,e.updated_ts FROM face_samples s JOIN events e ON e.event_id=s.event_id ORDER BY e.updated_ts DESC,s.created_ts DESC").fetchall()
-        root = self.path.parent / "face_search_images"
+            for start in range(0, len(ids), 400):
+                chunk = ids[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                rows.extend(con.execute(
+                    "SELECT s.sample_id,e.status,e.updated_ts,s.created_ts,s.rowid "
+                    "FROM face_samples s JOIN events e ON e.event_id=s.event_id "
+                    f"WHERE s.sample_id IN ({marks})", chunk))
+        rows.sort(key=lambda row: (-row[2], -row[3], row[4]))
         kept = {"known":0,"unknown":0}
-        allowed = set()
         now = time.time()
-        for sample_id,status,updated_ts in rows:
-            path = root / f"{sample_id}.jpg"
-            if not path.is_file():
-                continue
+        for sample_id, status, updated_ts, _, _ in rows:
             kind = "known" if status == "recognized" else "unknown"
             days = self.evidence_known_days if kind == "known" else self.evidence_unknown_days
             maximum = self.evidence_known_max if kind == "known" else self.evidence_unknown_max
             if (days <= 0 or updated_ts >= now-days*86400) and maximum > 0 and kept[kind] < maximum:
-                allowed.add(path.name)
+                images.pop(sample_id)
                 kept[kind] += 1
         removed = 0
-        for path in root.glob("*.jpg"):
-            if path.name not in allowed:
-                try:
+        for path in images.values():
+            try:
+                with self._evidence_lock:
                     path.unlink(missing_ok=True)
-                    removed += 1
-                except OSError:
-                    pass
+                removed += 1
+            except OSError:
+                pass
         return removed
 
     def delete_person_history(self, person: str) -> int:
@@ -1357,9 +1382,32 @@ class AuditStore:
                 ).fetchall()
             ]
 
-    def queue_job(self, event_id: str, kind: str):
+    def queue_snapshot(self, event_id: str, camera: str, start_ts: float) -> bool:
+        """Admit this snapshot without polling every kind of pending job.
+
+        The ordered history writer may not yet have committed start_event.
+        Make the parent and its pending job durable in the same transaction.
+        A delayed retry remains delayed, including after a fresh MQTT update.
+        """
+        return self.queue_job(event_id, "snapshot", source=(camera, start_ts))
+
+    def queue_job(self, event_id: str, kind: str, *, source=None):
         now = time.time()
         with self._lock, self._connection() as con:
+            if source is not None:
+                camera, start_ts = source
+                if self.erased(event_id):
+                    return False
+                con.execute(
+                    """INSERT INTO events(event_id, camera, start_ts, created_ts, updated_ts)
+                       VALUES(?, ?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING""",
+                    (event_id, camera, start_ts, now, now),
+                )
+                if not con.execute(
+                    "SELECT 1 FROM events WHERE event_id=? AND camera=? AND status='processing'",
+                    (event_id, camera),
+                ).fetchone():
+                    return False
             con.execute(
                 """
                 INSERT INTO jobs(event_id, kind, status, available_ts, updated_ts)
@@ -1371,6 +1419,11 @@ class AuditStore:
                 """,
                 (event_id, kind, now, now),
             )
+            if source is not None:
+                return bool(con.execute(
+                    "SELECT 1 FROM jobs WHERE event_id=? AND kind=? AND status='pending' AND available_ts<=?",
+                    (event_id, kind, now),
+                ).fetchone())
 
     def mark_job_running(self, event_id: str, kind: str):
         with self._lock, self._connection() as con:

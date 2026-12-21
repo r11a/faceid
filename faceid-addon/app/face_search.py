@@ -110,7 +110,8 @@ class FaceSearch:
         vector = normalized_vector(embedding)
         sample_id = hashlib.sha256(event_id.encode() + vector.tobytes()).hexdigest()
         with self.audit._lock, self.audit._connection() as con:
-            if not con.execute('SELECT 1 FROM events WHERE event_id=?', (event_id,)).fetchone():
+            event = con.execute('SELECT status,updated_ts FROM events WHERE event_id=?', (event_id,)).fetchone()
+            if not event:
                 return None
             rows = con.execute('SELECT sample_id, embedding FROM face_samples WHERE event_id=?', (event_id,)).fetchall()
             for sid, blob in rows:
@@ -121,13 +122,20 @@ class FaceSearch:
             con.execute('INSERT OR IGNORE INTO face_samples VALUES(?,?,?,?)',
                         (sample_id, event_id, vector.tobytes(), time.time()))
         if crop is not None and crop.size:
+            # Retention runs separately. Never stage a picture disallowed by
+            # its current category or age, even while the sweeper is busy.
+            known = event[0] == 'recognized'
+            limit = self.audit.evidence_known_max if known else self.audit.evidence_unknown_max
+            days = self.audit.evidence_known_days if known else self.audit.evidence_unknown_days
+            if limit <= 0 or (days > 0 and event[1] < time.time() - days * 86400):
+                return sample_id
             height, width = crop.shape[:2]
             scale = min(1., 200 / max(height, width))
             image = cv2.resize(crop, (max(1, int(width*scale)), max(1, int(height*scale))))
             ok, encoded = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 85])
             if ok:
                 self.audit.save_search_image(event_id, self.image_dir / f'{sample_id}.jpg', encoded.tobytes())
-                self.prune_images()
+                self.audit._later(self.prune_images, key=('prune_face_evidence',))
         return sample_id
 
     def prune_images(self):
