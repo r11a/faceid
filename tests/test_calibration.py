@@ -63,8 +63,9 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(report["current"]["false_identification_rate"], 1.0)
 
     def test_preliminary_tuning_is_not_claimed_as_security_validation(self):
-        rows = [event(f"known-{i}", "Alice", []) for i in range(15)]
-        rows += [event(f"unknown-{i}", UNKNOWN_LABEL, []) for i in range(5)]
+        looks = [{"person": "Alice", "score": .3, "margin": .01}] * 2
+        rows = [event(f"known-{i}", "Alice", looks) for i in range(15)]
+        rows += [event(f"unknown-{i}", UNKNOWN_LABEL, looks) for i in range(5)]
         report = build_calibration_report(
             rows, current_threshold=.5, current_margin=.08, confirmations=2,
         )

@@ -12,10 +12,10 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 let renderer;
 const text = node => typeof node === "string" ? node : (node.children || []).map(text).join("");
 const settings = {
-  thresholds: { match_threshold: 0.5, unknown_threshold: 0.35, match_margin: 0.08, suggest_threshold: 0.4, cluster_eps: 0.55, ignore_threshold: 0.5, ignore_margin: 0.12, dedupe_threshold: 0.65 },
-  ranges: { match_threshold: [0.2, 0.9], unknown_threshold: [0.1, 0.8], match_margin: [0, 0.5], suggest_threshold: [0.1, 0.9], cluster_eps: [0.3, 0.8], ignore_threshold: [0.1, 0.9], ignore_margin: [0, 0.5], dedupe_threshold: [0.5, 0.95] },
+  thresholds: { match_threshold: 0.5, unknown_threshold: 0.35, match_margin: 0.08, suggest_threshold: 0.4, cluster_eps: 0.55, ignore_threshold: 0.5, ignore_margin: 0.12 },
+  ranges: { match_threshold: [0.2, 0.9], unknown_threshold: [0.1, 0.8], match_margin: [0, 0.5], suggest_threshold: [0.1, 0.9], cluster_eps: [0.3, 0.8], ignore_threshold: [0.1, 0.9], ignore_margin: [0, 0.5] },
   backup: { enabled: false, hour: 3, keep: 7, dir: "" },
-  max_faces_per_person: 40, trimmed_keep: 10, match_top_k: 3, min_confirmations: 2, hires_enroll: true,
+  max_faces_per_person: 40, match_top_k: 3, min_confirmations: 2, hires_enroll: true,
 };
 
 beforeEach(() => {
@@ -40,5 +40,28 @@ describe("settings page", () => {
     expect(body.max_faces_per_person).toBe(30);
     expect(body.match_threshold).toBe(0.5);
     expect(body.backup_hour).toBe(3);
+  });
+
+  it("says what a restore did and whether it is finished", async () => {
+    vi.stubGlobal("confirm", () => true);
+    await act(() => { renderer = create(<SettingsPage />); });
+    const press = async name => {
+      const button = renderer.root.findAllByType("button").find(node => text(node).includes(name));
+      await act(async () => { await button.props.onClick(); });
+    };
+    await act(() => { renderer.root.findAllByType("input").find(node => node.props.type === "file").props.onChange({ target: { files: [new Blob(["x"])] } }); });
+    api.mockResolvedValueOnce({ restart_required: false, kept: ["Dana"], damaged: [], safety_backup: null });
+    await press("מיזוג בטוח");
+    expect(api.mock.calls[0][0]).toBe("restore?merge=true");
+    const shown = () => text(renderer.root.findByProps({ className: "restore-result" }));
+    expect(shown()).toContain("הוחזר במלואו");
+    expect(shown()).toContain("לא שונו: Dana");
+    expect(shown()).not.toContain("גיבוי הבטיחות");
+    api.mockResolvedValueOnce({ restart_required: true, kept: [], damaged: ["noa"], safety_backup: "/data/b.tar.gz" });
+    await press("החלפה מלאה");
+    expect(shown()).toContain("להפעיל מחדש");
+    expect(shown()).toContain("לא הוחזרו: noa");
+    expect(shown()).toContain("/data/b.tar.gz");
+    vi.unstubAllGlobals();
   });
 });

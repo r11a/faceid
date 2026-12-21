@@ -40,6 +40,12 @@ describe("camera controls", () => {
     expect(renderer.root.findAllByType('select')).toHaveLength(0);
     expect(api).not.toHaveBeenCalled();
   });
+  it("locks liveness to required on a camera Access1 assigns to a door", async () => {
+    resource.data.cameras[0] = { ...camera, liveness_mode: "required", access1_door: true };
+    await act(() => { renderer = create(<LivenessPage />); });
+    expect(JSON.stringify(renderer.toJSON())).toContain("חובה · דלת Access1");
+    expect(renderer.root.findByType("select").props.disabled).toBe(true);
+  });
   it("shows the live source, resolution and reason small faces cannot be recognized", async () => {
     resource.data.cameras[0].recognition_mode = "presence";
     resource.data.performance = { camera_sampling: { cameras: { "front/door": {
@@ -97,12 +103,64 @@ describe("camera controls", () => {
 
   it("exposes the immediate enable switch with its camera and checked state", async () => {
     await mount();
-    const control = renderer.root.findByProps({ role: "switch" });
+    const control = renderer.root.findByProps({ "aria-label": "זיהוי במצלמה front/door" });
     expect(control.props["aria-label"]).toContain(camera.camera);
     expect(control.props["aria-checked"]).toBe(true);
     await act(async () => { await control.props.onClick(); });
     expect(api).toHaveBeenCalledWith("cameras/front%2Fdoor/enabled", { method: "POST", body: JSON.stringify({ enabled: false }) });
     expect(resource.reload).toHaveBeenCalledOnce();
+  });
+
+  const door = () => renderer.root.findByProps({ "aria-label": "שימוש כמצלמת דלת front/door" });
+  const row = () => text(door().parent);
+  const asked = enabled => ["access1/door-camera", { method: "POST", headers: { "X-Access1-Pairing": "1" },
+    body: JSON.stringify({ camera: "front/door", enabled, end_local_only: false }) }];
+
+  it("switches door use on and off at once and only when Access1 is connected", async () => {
+    await mount();
+    expect(door().props.disabled).toBe(true);
+    expect(row()).toContain("חברו קודם את FaceID");
+    resource.data.enabled = true;
+    await mount();
+    expect([door().props.disabled, door().props["aria-checked"]]).toEqual([false, false]);
+    await act(async () => { await door().props.onClick(); });
+    expect(api).toHaveBeenLastCalledWith(...asked(true));
+    resource.data.enabled = false;                  // off also works while Access1 is away
+    resource.data.cameras[0].access1_door = true;
+    await mount();
+    expect([door().props.disabled, door().props["aria-checked"]]).toEqual([false, true]);
+    await act(async () => { await door().props.onClick(); });
+    expect(api).toHaveBeenLastCalledWith(...asked(false));
+  });
+
+  it("asks before a local-only camera becomes a door camera", async () => {
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("window", { confirm });
+    try {
+      resource.data.enabled = true;
+      resource.data.cameras[0].liveness_mode = "local_only";
+      await mount();
+      await act(async () => { await door().props.onClick(); });
+      expect([confirm.mock.calls.length, api.mock.calls.length]).toEqual([1, 0]);
+      confirm.mockReturnValue(true);
+      await act(async () => { await door().props.onClick(); });
+      expect(JSON.parse(api.mock.calls[0][1].body)).toEqual({ camera: "front/door", enabled: true, end_local_only: true });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("says what a door camera is waiting for", async () => {
+    resource.data.enabled = true;
+    resource.data.cameras[0].access1_door = true;
+    for (const [state, reason, words] of [["waiting_sync", null, "ממתינה לסנכרון"], ["waiting_assignment", null, "ממתינה לשיוך"],
+      ["assigned", null, "משויכת לקורא"], ["blocked", "access1_update_required", "נדרש עדכון Access1"], ["blocked", "camera_stream_missing", "הזרם שאושר לדלת"]]) {
+      resource.data.door_states = { "front/door": { state, reason } };
+      await mount();
+      expect(row()).toContain(words);
+    }
+    resource.data.cameras[0].access1_door = false;  // paired again or another camera address
+    resource.data.door_states = { "front/door": { state: "blocked", reason: "camera_changed" } };
+    await mount();
+    expect(row()).toContain("הפעילו שוב");
   });
 
   it("saves grouped options only on save and preserves security and camera thresholds", async () => {

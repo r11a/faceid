@@ -24,6 +24,20 @@ function resources(values) {
 }
 
 describe("actual health contract", () => {
+  it("names damaged people and offers the way out of damaged camera settings", async () => {
+    resources({ health: {}, "system-report": {} });
+    expect(renderToStaticMarkup(<HealthPage />)).not.toContain("פגו");
+    resources({ health: { damaged_people: ["noa"], camera_settings_damaged: true }, "system-report": {} });
+    vi.stubGlobal("confirm", vi.fn(() => false));
+    await act(() => { renderer = create(<ToastProvider><HealthPage /></ToastProvider>); });
+    expect(JSON.stringify(renderer.toJSON())).toContain("noa");
+    const button = renderer.root.findAllByType("button").find(node => node.children.includes("התחלה מחדש של הגדרות המצלמות"));
+    await act(async () => { await button.props.onClick(); });
+    expect(api).not.toHaveBeenCalled();
+    confirm.mockReturnValue(true);
+    await act(async () => { await button.props.onClick(); });
+    expect(api.mock.calls[0][0]).toBe("cameras/settings/start-over");
+  });
   it("separates native camera timing and actual precision from MQTT timing", () => {
     resources({ health: { engine: {native_precision:"f16"}, performance: {native_live_to_recognition: { Axis: {samples:3,p50_ms:725,p95_ms:1290} }} }, "system-report": {} });
     const html = renderToStaticMarkup(<HealthPage />);
@@ -93,10 +107,25 @@ describe("actual health contract", () => {
     expect(html).toContain('מצב החיבור אינו זמין');
   });
   it('keeps calibration recommendations readable without offering operators an admin write', () => {
-    resources({calibration:{ready:true,labeled_events:30}});
+    resources({calibration:{ready:true,security_ready:true,recommended:{threshold:.52,margin:.08}}});
     const html=renderToStaticMarkup(<CalibrationPage session={operator} />);
     expect(html).toContain('המלצת המערכת');
     expect(html).not.toContain('החלת ההמלצה');
+  });
+  it('compares the present and proposed calibration and lets only a validated one be applied', () => {
+    const numbers={events:20,known_events:10,unknown_events:10,tar:.9,frr:.1,far:0,false_accepts:0,false_identifications:1,false_identification_rate:.1};
+    const page=report=>renderToStaticMarkup((resources({calibration:report}),<CalibrationPage />));
+    const current={threshold:.5,margin:.08,...numbers},recommended={threshold:.6,margin:.1,...numbers,false_identifications:0,false_identification_rate:0};
+    const early=page({ready:true,security_ready:false,current,recommended});
+    for(const words of ['<strong>20</strong>','10 אנשים מוכרים · 10 זרים','1 · 10%','0 · 0%','0.50','0.60'])expect(early).toContain(words);
+    expect(early).toMatch(/disabled=""[^>]*>.*החלת ההמלצה/);
+    expect(page({ready:true,security_ready:true,current,recommended})).not.toContain('disabled=""');
+    const none=page({ready:true,security_ready:true,current,recommended:null});
+    expect(none).toContain('להשאיר את ההגדרות הנוכחיות');
+    expect(none).not.toContain('החלת ההמלצה');
+    expect(page({ready:false})).toContain('—');
+    expect(page({ready:true,current,unusable_events:7})).toContain('עוד 7 אירועים');
+    expect(none).not.toContain('אינם נספרים');
   });
   it("shows successful Frigate and MQTT reports without an invented entity count", () => {
     resources({ health: { version: "6.4.11", engine: { providers: ["CPU"] } }, "system-report": { frigate: { reachable: true, tls_verified: false }, mqtt: { connected: true } } });
@@ -179,6 +208,24 @@ describe("HTTP ingress reviews", () => {
     event.updated_ts = 101;
     await act(() => renderer.update(<EventModal {...props} />));
     expect(renderer.root.findByProps({ alt: "צילום האירוע" }).props.src).toBe("/ingress/api/activity/faceid-door-1/image?faceid_version=101");
+  });
+
+  it("shows the clearer picture first and the picture of the recognition on request", async () => {
+    const event = { event_id: "native-door-1", updated_ts: 100, status: "recognized" };
+    resources({ "audit/native-door-1": { event } });
+    const props = { eventId: event.event_id, people: [], onClose: vi.fn() };
+    const button = name => renderer.root.findAllByType("button").find(item => item.children.includes(name));
+    const picture = () => renderer.root.findByProps({ alt: "צילום האירוע" }).props.src;
+    await act(() => { renderer = create(<EventModal {...props} />); });
+    await act(() => button("חזרה לתמונה").props.onClick());
+    expect(button("הצג את תמונת הזיהוי")).toBeUndefined();
+    Object.assign(event, { picture_ts: 90, better_picture_ts: 93 });
+    await act(() => renderer.update(<EventModal {...props} />));
+    expect(picture()).not.toContain("original");
+    await act(() => button("הצג את תמונת הזיהוי").props.onClick());
+    expect(picture()).toContain("image?original=true&faceid_version=100");
+    await act(() => button("הצג תמונה ברורה").props.onClick());
+    expect(picture()).not.toContain("original");
   });
 
   it("keeps event rows as a single button with a noninteractive thumbnail", () => {

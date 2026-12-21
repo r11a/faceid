@@ -12,6 +12,8 @@ import logging
 from fastapi import HTTPException, Request
 from websockets.legacy.client import connect
 
+from . import edition
+
 log = logging.getLogger("faceid.access1.pairing")
 
 
@@ -76,6 +78,10 @@ async def require_setup_admin(request: Request):
 
 
 async def require_admin(request: Request, confirm_header: str, purpose: str):
+    if edition.standalone():
+        # Standalone: the verified Access1 administrator session (standalone_auth).
+        from .standalone_auth import require_admin as access1_login_admin
+        return await access1_login_admin(request, confirm_header, purpose)
     # HA documents this exact Ingress source. Do not broaden to the addon subnet.
     # Pairing is deliberately unavailable through the optional public UI port.
     if not request.client or request.client.host != "172.30.32.2":

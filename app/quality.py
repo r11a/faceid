@@ -9,6 +9,9 @@ import numpy as np
 NEUTRAL_PITCH_RATIO = 0.49
 
 
+PICTURE_PX = 96    # 7.6.9: every face is compared at this size
+
+
 @dataclass
 class FaceQuality:
     score: float
@@ -89,3 +92,19 @@ def measure_face_quality(
         round(illumination, 4), round(contrast, 4), round(frontal, 4), usable,
         None if pitch is None else round(pitch, 4),
     )
+
+
+def picture_rank(crop, frontal) -> float:
+    """7.6.9: how clearly a cut-out (`crop_face`) shows its person, to choose between pictures of
+    the same one.
+
+    The fine detail left at one common size, times how frontal the face is; of two that are about
+    as clear the larger one wins. A small face and a smeared one both lack detail, while
+    `sharpness` is full for nearly every walking face. Never used for recognition."""
+    height, width = crop.shape[:2]
+    face = crop[height // 5:height - height // 5, width // 5:width - width // 5]     # without the margin
+    if face.size == 0:
+        return 0.0
+    gray = cv2.resize(cv2.cvtColor(face, cv2.COLOR_BGR2GRAY), (PICTURE_PX, PICTURE_PX),
+                      interpolation=cv2.INTER_AREA if min(face.shape[:2]) > PICTURE_PX else cv2.INTER_LINEAR)
+    return float(cv2.Laplacian(gray, cv2.CV_64F).std()) * frontal * face.shape[1] ** .5

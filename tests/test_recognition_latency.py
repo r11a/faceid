@@ -174,7 +174,7 @@ class RecognitionLatencyTests(unittest.TestCase):
         profile = {'enabled': True, 'fast_recognition': True, 'high_resolution': False,
                    'min_face_px': 24, 'night_min_face_px': 24}
         p.camera_profiles = SimpleNamespace(get=lambda _: profile, all=lambda: {'door': profile})
-        p.access1 = SimpleNamespace(transport=object(), enqueue=Mock())
+        p.access1 = SimpleNamespace(door_camera=lambda camera: True, transport=object(), enqueue=Mock())
         p.frigate.latest_frame_bytes.side_effect = [cv2.imencode('.jpg', np.full((100, 100, 3), n, dtype=np.uint8))[1].tobytes()
                                                   for n in (40, 100)]
         faces = [SimpleNamespace(bbox=np.array([0, 0, 80, 80]), det_score=.99,
@@ -292,7 +292,7 @@ class RecognitionLatencyTests(unittest.TestCase):
     def test_access1_enqueue_precedes_nonessential_persistence(self):
         p, state = self.processor()
         order = []
-        p.access1 = SimpleNamespace(enqueue=lambda _: order.append('access1'))
+        p.access1 = SimpleNamespace(door_camera=lambda camera: True, enqueue=lambda _: order.append('access1'))
         p.face_search = SimpleNamespace(record=lambda *a: order.append('index'))
         self.face(p, state, 1); self.face(p, state, 2)
         self.assertLess(order.index('access1'), order.index('index'))

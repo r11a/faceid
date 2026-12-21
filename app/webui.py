@@ -3,7 +3,9 @@ import base64
 import io
 import json
 import logging
+import math
 import secrets
+import sqlite3
 import tarfile
 import threading
 import time
@@ -17,12 +19,12 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
-from . import logbuffer, VERSION
+from . import edition, logbuffer, recorder_api
 from .engine import FaceEngine, crop_face, find_face_padded
-from .gallery import _atomic_write_json
+from .gallery import CLEAN_UP_SIMILARITY, _atomic_write_json
 from .backup_util import build_backup_gz, write_backup_file, prune_backups, validate_backup_dir
 from .calibration import UNKNOWN_LABEL, build_calibration_report
-from .gallery_coach import gallery_coach_report
+from .gallery_coach import add_door_coverage, gallery_coach_report
 from .quality import measure_face_quality
 from .frigate_api import camera_frame_bytes
 from .enrollment import choose_enrollment_face
@@ -32,7 +34,8 @@ from .realtime import register_realtime_routes
 from .alerting import register_alert_routes
 from .acquisition_diagnostics import register_acquisition_routes
 from .recognition_capture import emit as recognition_capture_emit, active as recognition_capture_active
-from .camera_profiles import profile_capture_fields
+from .camera_profiles import ProfilesUnreadable, profile_capture_fields
+from .gallery import Outdated
 from .camera_calibration import CameraCalibration, CalibrationUnavailable
 from .image_delivery import ImageDelivery
 from .bot_api import register as register_bot_routes, WEBHOOK_PATH as BOT_WEBHOOK_PATH
@@ -56,6 +59,29 @@ class RenameBody(BaseModel):
 
 def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path) -> FastAPI:
     app = FastAPI(title="FaceID")
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def history_busy(request, exc):
+        # 7.6.11: a locked or busy history answers "try again" instead of an error page.
+        text = str(exc).lower()
+        if "locked" in text or "busy" in text:
+            return JSONResponse(status_code=503, content={"detail": "history_busy"},
+                                headers={"Retry-After": "2", "Cache-Control": "no-store"})
+        log.exception("History query failed")
+        return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
+
+    @app.exception_handler(ProfilesUnreadable)
+    async def profiles_unreadable(request, exc):
+        # 7.6.19: nothing is saved over a damaged settings file; the health page offers the way out.
+        return JSONResponse(status_code=503, headers={"Cache-Control": "no-store"}, content={
+            "detail": "קובץ הגדרות המצלמות פגום, ולכן לא נשמר דבר. אפשר לטפל בו בעמוד תקינות המערכת"})
+
+    @app.exception_handler(Outdated)
+    async def people_outdated(request, exc):
+        return JSONResponse(status_code=409, headers={"Cache-Control": "no-store"}, content={"detail": str(exc)})
+    # Standalone only: the local recorder (Frigate) control; no route in the add-on.
+    recorder_api.register(app)
+    # 7.2.0 (from 7.0.2): bounded review-image fetches and 160 px list thumbnails.
     image_delivery = ImageDelivery()
     app.add_event_handler('shutdown', image_delivery.close)
     camera_calibration = CameraCalibration(processor, engine)
@@ -64,7 +90,10 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
     register_realtime_routes(app, processor)
     register_alert_routes(app, processor, gallery)
     register_acquisition_routes(app, processor, static_dir)
-    register_bot_routes(app, cfg, engine, gallery, processor, data_dir)
+    if not edition.standalone():
+        # Telegram/WhatsApp need internet; Standalone runs offline. The bot modules stay
+        # in the source for a later Standalone integration.
+        register_bot_routes(app, cfg, engine, gallery, processor, data_dir)
     capture_previews: dict[str, tuple[float, bytes]] = {}
     capture_preview_lock = threading.Lock()
 
@@ -113,7 +142,7 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
                 "Pragma": "no-cache",
                 "Expires": "0",
                 "Surrogate-Control": "no-store",
-                "X-FaceID-UI-Version": VERSION,
+                "X-FaceID-UI-Version": edition.build(),
             },
         )
 
@@ -229,11 +258,18 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
     @app.post("/api/deduplicate")
     def deduplicate(body: dict = None):
         b = body or {}
-        thr = float(b.get("threshold", cfg["faceid"].get("dedupe_threshold", 0.65)))
+        try:
+            thr = float(b.get("threshold", CLEAN_UP_SIMILARITY))
+        except (TypeError, ValueError):
+            thr = math.nan
+        if not 0.5 <= thr <= 0.95:
+            raise HTTPException(400, "threshold must be between 0.50 and 0.95")
         dry = bool(b.get("dry_run", False))
-        # zuerst echte Bild-Dubletten (identisches Foto), dann aehnliche Gesichter
-        pix = gallery.deduplicate_pixels_all(dry_run=dry)
-        emb = gallery.deduplicate_all(thr, dry_run=dry)
+        try:
+            pix, emb = gallery.clean_up(thr, dry_run=dry)
+        except OSError as exc:
+            log.exception("Gallery clean-up stopped")
+            raise HTTPException(503, "לא ניתן להעביר תמונות הצידה כרגע. אף תמונה לא אבדה. בדקו שיש מקום פנוי ונסו שוב") from exc
         key = "would_remove" if dry else "moved"
         return {key: pix + emb, "same_image": pix, "similar_face": emb, "threshold": thr}
 
@@ -664,10 +700,9 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         "cluster_eps": (0.3, 0.8),
         "ignore_threshold": (0.1, 0.9),
         "ignore_margin": (0.0, 0.5),
-        "dedupe_threshold": (0.50, 0.95),
     }
     BACKUP_SPEC = {"hires_enroll": bool, "backup_enabled": bool, "backup_hour": (0, 23), "backup_keep": (1, 90), "backup_dir": str}
-    INT_SPEC = {"max_faces_per_person": (5, 100), "trimmed_keep": (0, 100),
+    INT_SPEC = {"max_faces_per_person": (5, 100),
                 "match_top_k": (1, 10), "min_confirmations": (1, 6)}
     settings_file = data_dir / "settings.json"
 
@@ -688,12 +723,8 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         if "max_faces_per_person" in updates:
             gallery.max_per_person = int(updates["max_faces_per_person"])
             trimmed = gallery.enforce_cap_all()
-        if "trimmed_keep" in updates:
-            gallery.trimmed_keep = int(updates["trimmed_keep"])
         if "match_top_k" in updates:
             gallery.top_k = max(1, int(updates["match_top_k"]))
-        if "dedupe_threshold" in updates:
-            gallery.dedupe_threshold = float(updates["dedupe_threshold"])
         if "hires_enroll" in updates:
             processor.hires_enroll = bool(updates["hires_enroll"])
         if "stream_lag_check" in updates:
@@ -717,7 +748,7 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         return {
             "thresholds": {k: float(f.get(k, {"match_threshold":0.5,"unknown_threshold":0.35,
                 "match_margin":0.08,"suggest_threshold":0.40,"cluster_eps":0.55,
-                "ignore_threshold":0.5,"ignore_margin":0.12,"dedupe_threshold":0.65}[k]))
+                "ignore_threshold":0.5,"ignore_margin":0.12}[k]))
                 for k in SETTINGS_SPEC},
             "ranges": {k: v for k, v in SETTINGS_SPEC.items()},
             "backup": {"enabled": bool(f.get("backup_enabled", False)),
@@ -725,15 +756,24 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
                        "keep": int(f.get("backup_keep", 7)),
                        "dir": str(f.get("backup_dir") or "")},
             "max_faces_per_person": int(f.get("max_faces_per_person", 40)),
-            "trimmed_keep": int(f.get("trimmed_keep", 10)),
             "match_top_k": int(f.get("match_top_k", 3)),
             "min_confirmations": int(f.get("min_confirmations", 2)),
             "hires_enroll": bool(f.get("hires_enroll", True)),
             "stream_lag_check": "follow" if f.get("stream_lag_check") == "follow" else "strict",
         }
 
+    # 7.6.17: what decides who is recognized at a door: changed by an administrator only.
+    DOOR_SETTINGS = {"match_threshold": .5, "unknown_threshold": .35, "match_margin": .08, "match_top_k": 3,
+                     "min_confirmations": 2, "stream_lag_check": "strict"}
+
     @app.post("/api/settings")
-    def post_settings(body: dict):
+    async def post_settings(body: dict, request: Request):
+        if any(key in body and body[key] != cfg["faceid"].get(key, default) for key, default in DOOR_SETTINGS.items()):
+            from .access1_admin import require_pairing_admin
+            await require_pairing_admin(request)
+        return await run_in_threadpool(save_settings, body)
+
+    def save_settings(body: dict):
         if body.get("backup_dir"):
             try:
                 validate_backup_dir(data_dir, Path(body["backup_dir"]))
@@ -795,63 +835,24 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
     @app.post("/api/restore")
     async def restore(file: UploadFile, merge: bool = False):
         """Backup einspielen. merge=false (Default) ersetzt persons+ignored komplett;
-        merge=true fügt nur fehlende Personen/Anker hinzu (bestehende bleiben)."""
-        raw = await file.read()
+        merge=true fügt nur fehlende Personen/Anker hinzu (bestehende bleiben). 7.6.19: see restore.py."""
+        from . import restore as restoring
+        profiles = getattr(processor, "camera_profiles", None)
         try:
-            tar = tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz")
-        except tarfile.TarError:
-            raise HTTPException(400, "Not a valid .tar.gz backup")
-        members = tar.getmembers()
-        allowed_roots = {"persons", "ignored", "body", "guests", "system", "manifest.json"}
-        for m in members:
-            norm = Path(m.name)
-            if (m.name.startswith("/") or ".." in norm.parts or
-                    (norm.parts and norm.parts[0] not in allowed_roots)):
-                raise HTTPException(400, f"Refusing unsafe path in archive: {m.name}")
-            if norm.name == "classifier.pkl":
-                raise HTTPException(400, "Executable body models are never accepted from backups; restore material and retrain")
-        if not merge:
-            write_backup_file(data_dir, data_dir / "backups" / "before-restore")
-            for sub in ("persons", "ignored", "body", "guests"):
-                d = data_dir / sub
-                if d.exists():
-                    for f in d.rglob("*"):
-                        if f.is_file():
-                            f.unlink()
-                    for f in sorted(d.rglob("*"), reverse=True):
-                        if f.is_dir():
-                            f.rmdir()
-        added = 0
-        for m in members:
-            if not m.isfile():
-                continue
-            norm = Path(m.name)
-            if norm.parts[0] == "manifest.json":
-                continue
-            if norm.parts[0] == "system":
-                if len(norm.parts) != 2 or norm.parts[1] not in {
-                    "settings.json", "learning_runs.json", "frigate_sync.json",
-                    "camera_profiles.json", "access_control.json", "guest_access.json",
-                    "site_map.json", "schema.json", "access1.json",
-                    "audit.db"
-                }:
-                    continue
-                target = (data_dir / "audit.restore-pending" if norm.parts[1] == "audit.db"
-                          else data_dir / norm.parts[1])
-            else:
-                target = data_dir / m.name
-            if merge and target.exists():
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with tar.extractfile(m) as src:
-                target.write_bytes(src.read())
-            added += 1
-        tar.close()
-        gallery.reload()
-        return {"restored_files": added, "mode": "merge" if merge else "replace",
-                "persons": len(gallery.persons()),
-                "restart_required": (data_dir / "audit.restore-pending").is_file(),
-                "safety_backup": "data/backups/before-restore"}
+            result = await run_in_threadpool(restoring.restore, file.file, data_dir=data_dir, gallery=gallery,
+                                             profiles=profiles, merge=merge)
+        except restoring.Busy as exc:
+            raise HTTPException(409, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except Exception as exc:
+            log.exception("A restore failed")
+            raise HTTPException(500, "השחזור נכשל. הפעילו מחדש את FaceID כדי לחזור למצב הקודם; עד אז אין בקשות פתיחה"
+                                if restoring.waiting(Path(data_dir).resolve()) else
+                                "השחזור נכשל. הנתונים נשארו כפי שהיו") from exc
+        if profiles is not None:
+            profiles.on_change()       # 7.6.16: the restored door permissions count now
+        return result
 
     @app.get("/api/logs")
     def logs(limit: int = 300, level: str | None = None):
@@ -886,8 +887,9 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         return result
 
     @app.get("/api/activity/{event_id}/image")
-    async def activity_image(event_id: str, thumbnail: bool = False):
-        """Proxy and cache a review image without exposing Frigate credentials."""
+    async def activity_image(event_id: str, thumbnail: bool = False, original: bool = False):
+        """Proxy and cache a review image without exposing Frigate credentials. The clearer later
+        picture is shown when there is one; `original` is always the picture of the recognition."""
         if processor.audit is None:
             raise HTTPException(404, "Audit is not available")
         exists = getattr(processor.audit, "event_exists", None)
@@ -900,7 +902,10 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
             raise HTTPException(
                 404, "The event image is no longer available in Frigate"
             )
-        headers = {"Cache-Control": "private, no-cache" if event_id.startswith("faceid-") else "private, max-age=86400"}
+        better = processor.audit.better_picture_path(event_id)
+        if not original and await run_in_threadpool(better.is_file):
+            cached = better
+        headers = {"Cache-Control": "private, no-cache" if event_id.startswith(("faceid-", "native-")) else "private, max-age=86400"}
         if thumbnail:
             try:
                 content = await run_in_threadpool(image_delivery.thumbnail, cached)
@@ -1285,12 +1290,19 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
 
     @app.get("/api/gallery-coach")
     def gallery_coach():
-        return gallery_coach_report(gallery)
+        report = gallery_coach_report(gallery)
+        connector = getattr(processor, "access1", None)
+        return add_door_coverage(report, gallery, getattr(connector, "door_names", ()) or ())
 
     @app.post("/api/gallery-coach/set-aside")
     def gallery_coach_set_aside(body: dict):
         slug, file = str(body.get("slug") or ""), str(body.get("file") or "")
-        if not gallery.set_aside_face(slug, file, str(body.get("reason") or "")):
+        try:
+            moved = gallery.set_aside_face(slug, file, str(body.get("reason") or ""))
+        except OSError as exc:
+            log.exception("A photo could not be set aside")
+            raise HTTPException(503, "לא ניתן להעביר את התמונה הצידה כרגע. היא נשארה בשימוש") from exc
+        if not moved:
             raise HTTPException(404, "Reference image was not found")
         return {"ok": True, "slug": slug, "file": file}
 
@@ -2020,23 +2032,67 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
             current_margin=processor.match_margin,
             confirmations=processor.min_confirmations,
             target_far=float(cfg["faceid"].get("calibration_target_far", 0.01)),
+            unknown_threshold=processor.unknown_thr,
         )
+
+    class CalibrationChoice(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        threshold: float
+        margin: float
+
+    @app.post("/api/calibration/apply")
+    async def apply_calibration(body: CalibrationChoice, request: Request):
+        """7.6.16: only the recommendation as it stands now, worked out again here from the present
+        labels and settings. Settings can still be chosen by hand on the settings page."""
+        report = await run_in_threadpool(calibration)
+        proposed = report.get("recommended")
+        if not report.get("security_ready"):
+            raise HTTPException(409, "not_enough_events")
+        if not proposed or (proposed["threshold"], proposed["margin"]) != (round(body.threshold, 3), round(body.margin, 3)):
+            raise HTTPException(409, "recommendation_changed")
+        from .access1_admin import require_pairing_admin
+        await require_pairing_admin(request)
+        updates = {"match_threshold": proposed["threshold"], "match_margin": proposed["margin"]}
+        await run_in_threadpool(_apply_settings, updates)
+        return {"ok": True, "applied": updates}
+
+    @app.post("/api/cameras/settings/start-over")
+    async def start_camera_settings_over(request: Request):
+        """7.6.19: only for a damaged settings file: it is kept aside and every camera starts anew."""
+        from .access1_admin import require_pairing_admin
+        await require_pairing_admin(request)
+        kept = await run_in_threadpool(processor.camera_profiles.set_damaged_aside)
+        if kept is None:
+            raise HTTPException(409, "קובץ ההגדרות תקין")
+        return {"ok": True, "kept_as": kept}
 
     @app.get("/api/health")
     def health(request: Request):
         session = getattr(request.state, "faceid_session", {})
         if session.get("enforced") and session.get("role") != "admin":
-            return {"status":"ok","version":VERSION,"queue":len(list((data_dir / "unknowns").glob("*.json")))}
+            return {"status":"ok","version":edition.build(),"queue":len(list((data_dir / "unknowns").glob("*.json")))}
         # "queue" ist die Review-Queue — das ist es, was der Header zeigt. Die interne
         # Verarbeitungs-Warteschlange steht separat unter "processing".
-        jobs = processor.audit.pending_jobs() if processor.audit else []
-        return {"status": "ok", "version": VERSION,
+        # 7.6.11: health stays answering while the history is busy; it says so instead.
+        try:
+            jobs = processor.audit.pending_jobs() if processor.audit else []
+            history = "ok"
+        except sqlite3.OperationalError:
+            jobs, history = None, "busy"
+        writers = processor.history_status() if hasattr(processor, "history_status") else None
+        observer = getattr(processor, "stream_observations", None)
+        return {"status": "ok", "version": edition.build(),
+                "history": {"database": history, **(writers or {}),
+                            "wake_ups_decided_without_history": getattr(observer, "history_unanswered", 0)},
                 "persons": len(gallery.persons()),
+                "damaged_people": damaged if isinstance(damaged := getattr(gallery, "damaged", None), list) else [],
+                "camera_settings_damaged": getattr(processor, "camera_profiles", None) is not None
+                                           and processor.camera_profiles.unreadable() is True,
                 "queue": len(list((data_dir / "unknowns").glob("*.json"))),
                 "processing": processor.queue.qsize(),
                 "performance": processor.performance() if hasattr(processor, "performance") else {},
                 "open_events": len(processor.events),
-                "pending_jobs": len(jobs),
+                "pending_jobs": len(jobs) if jobs is not None else None,
                 "engine": engine.health() if hasattr(engine, "health") else {},
                 "ai": (processor.ai_context.health()
                        if getattr(processor, "ai_context", None) else {"enabled": False}),

@@ -15,6 +15,7 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StrictBool
 
+from . import edition
 from .access1_admin import ha_accounts, ingress_user_id, require_setup_admin
 
 
@@ -242,6 +243,17 @@ class AssignmentBody(BaseModel):
 
 
 def register(app, processor):
+    if edition.standalone():
+        # Access1 sign-in (standalone_auth) admits administrators only; HA-account roles
+        # need Home Assistant ingress users, so neither the guard nor its routes exist here.
+        @app.get("/api/session")
+        def standalone_session(request: Request):
+            user = (request.scope.get("state") or {}).get("access1_user") or {}
+            name = user.get("username") or "Access1"
+            return {"id":"access1:" + name, "name":name, "role":"admin", "tabs":["*"], "enforced":False,
+                    "edition":"standalone", "build":edition.build(),
+                    "recorder":"external" if edition.external_recorder() else "frigate"}
+        return
     service = getattr(processor,"access_control",None)
 
     if service is not None:

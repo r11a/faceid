@@ -46,9 +46,12 @@ class DuplicateClaimHistoryTests(unittest.TestCase):
         from app.mqtt_listener import EventProcessor, STREAM_SOURCE
         audit = Mock()
         connector = Mock()
-        native = SimpleNamespace(claim=lambda *args: False)
+        native = SimpleNamespace(visit=lambda *args: 'first', claim=lambda *args: False)
         processor = SimpleNamespace(setup_walk_test=None, access1=connector, audit=audit,
                                     stream_observations=SimpleNamespace(native=native))
+        # 7.6.12: through the history queue (written in place here, as without audit_async)
+        processor._audit_later = lambda write, *a, _key=None, _final=False, **k: EventProcessor._audit_later(
+            processor, write, *a, _key=_key, _final=_final, **k)
         state = {"camera": "front", "native_event": True, "stream_observation": True, "attempts": 3}
         decision = SimpleNamespace(slug="alice", person="Alice", score=.9)
         self.assertIsNone(EventProcessor._submit_access1(processor, "again", state, decision, STREAM_SOURCE, lambda: True))

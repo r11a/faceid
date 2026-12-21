@@ -24,10 +24,19 @@ function EventThumb({ event, onClick }) {
   return <Element className="event-thumb" onClick={onClick}>{image.failed ? <ImageOff /> : <img src={assetUrl(image.url)} onError={image.onError} alt="תמונת אירוע" decoding="async" loading="lazy" />}</Element>;
 }
 
-function EventAccess({ eventId }) {
+// Recognition and access are separate results: "denied" appears only when Access1 was asked.
+export function doorStatus(observations, camera, doorCameras) {
+  const seen = new Set((observations || []).map(row => row.status));
+  const status = ["door_request_failed", "door_request_not_sent", "same_person_at_door"].find(key => seen.has(key));
+  if (status) return decision[status][0];
+  if (Array.isArray(doorCameras) && camera && !doorCameras.includes(camera)) return "המצלמה אינה מקושרת לדלת";
+  return "אין תוצאת כניסה לאירוע ברשומות האחרונות";
+}
+
+function EventAccess({ eventId, camera, observations }) {
   const access = useResource("access1", { poll: 5000 });
   const attempt = access.data?.attempts?.find(row => row.face_event_id === eventId);
-  let label = access.loading ? "בודק תוצאה…" : access.error ? "נתוני הכניסה אינם זמינים" : "אין תוצאת כניסה לאירוע ברשומות האחרונות";
+  let label = access.loading ? "בודק תוצאה…" : access.error ? "נתוני הכניסה אינם זמינים" : doorStatus(observations, camera, access.data?.door_cameras);
   if (attempt && !access.error) {
     let result = attempt.result;
     if (typeof result === "string") {
@@ -52,6 +61,7 @@ export function EventModal({ eventId, people = [], onClose, onChanged, session, 
   const detail = useResource(`audit/${encodeURIComponent(eventId)}`, { poll: 3000 });
   const references = useResource(`activity/${encodeURIComponent(eventId)}/references`, { enabled: canEdit });
   const [clip, setClip] = useState(true);
+  const [original, setOriginal] = useState(false);
   const [label, setLabel] = useState("");
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
@@ -92,14 +102,15 @@ export function EventModal({ eventId, people = [], onClose, onChanged, session, 
   return <Modal title="בדיקת אירוע" subtitle={`${dateTime(event.start_ts || event.updated_ts)} · ${event.camera || "מצלמה לא ידועה"}`} onClose={onClose} wide>
     <div className="event-review-layout">
       <div className={`event-media-large ${isBlacklistedEvent(event, people) ? "blacklist-outline" : ""}`}>
-        {clip ? <EventVideo eventId={eventId} /> : <img src={assetUrl(eventImageUrl({ ...event, event_id: eventId }))} alt="צילום האירוע" />}
+        {clip ? <EventVideo eventId={eventId} /> : <img src={assetUrl(eventImageUrl({ ...event, event_id: eventId }, { original }))} alt="צילום האירוע" />}
+        {!clip && event.better_picture_ts && <div className="inline-form"><small>{original ? "תמונת הזיהוי" : "תמונה ברורה יותר, לאחר הזיהוי"} · {dateTime(original ? event.picture_ts : event.better_picture_ts)}</small><button className="text-button" onClick={() => setOriginal(!original)}>{original ? "הצג תמונה ברורה" : "הצג את תמונת הזיהוי"}</button></div>}
         <div className="media-toolbar"><button className="button primary" onClick={() => setClip(!clip)}>{clip ? <Images /> : <Play />}{clip ? "חזרה לתמונה" : "נגן קליפ"}</button><a className="button secondary" href={assetUrl(`api/activity/${eventId}/clip?download=true`)}><Download />הורדה</a></div>
       </div>
       <div className="review-summary">
         {detail.loading ? <Loading /> : detail.error ? <ErrorState error={detail.error} retry={detail.reload} /> : <>
         <div className="review-decision"><Badge tone={info[1]}>{info[0]}</Badge><h3>{event.ground_truth === "__unknown__" ? "אדם לא מוכר" : event.ground_truth || (event.status === "recognized" ? event.person : predicted ? `ייתכן שזה ${predicted}` : null) || "אדם לא מוכר"}</h3><p>התאמה {percent(event.score)} · פער {percent(event.margin)} · {event.confirmations || 0} תמונות תומכות</p></div>
         <div className="evidence-list">
-          {canAdmin && <EventAccess eventId={eventId} />}
+          {canAdmin && <EventAccess eventId={eventId} camera={event.camera} observations={detail.data?.observations} />}
           <div><ShieldAlert /><span><b>בדיקת חיוּת</b><small>{event.liveness_status === "live" ? `עברה · ${percent(event.liveness_score)}` : event.liveness_status === "spoof" ? "חשד לתמונה או מסך" : "לא הושלמה"}</small></span></div>
           <div><Camera /><span><b>מקור</b><small>{event.camera || "—"}</small></span></div>
           <div><Sparkles /><span><b>הקשר AI</b><small>{event.ai_description || "לא הופעל או שאין תיאור"}</small></span></div>

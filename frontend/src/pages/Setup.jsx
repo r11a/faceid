@@ -5,6 +5,7 @@ import { useResource } from "../hooks.js";
 import { IntercomPage, LiveFrame } from "./Security.jsx";
 import { ReadinessLines, VIEW_RESULTS } from "./setupChecks.jsx";
 import { CameraCheck } from "./CameraCheck.jsx";
+import { ConnectionTest, ExternalRecorderNote, SiteCameras } from "./SiteCameras.jsx";
 import { Badge, ErrorState, Loading, PageHeader, Panel, percent, useToast } from "../ui.jsx";
 
 // 6.9.1 guided setup. Every setup call is admin-only on the server; writes carry the setup confirm header.
@@ -33,7 +34,7 @@ function Row({ ok, title, text }) {
     <div><b>{title}</b><small>{text}</small></div></div>;
 }
 
-function useAction() {
+export function useAction() {
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const run = async (work, done) => {
@@ -283,7 +284,7 @@ export function ViewStep({ discovery, status, reload, reloadStatus, selectedCame
   </Panel>;
 }
 
-const IMPORT_WARNINGS = { direct_rtsp_address_needed: "מקור RTSP ישיר דורש כתובת באתר הזה: נשאר המקור הנוכחי" };
+const IMPORT_WARNINGS = { local_only_kept: "המצלמה נשארה בזיהוי מקומי בלבד. אפשר לשנות זאת בהגדרות המצלמה", direct_rtsp_address_needed: "מקור RTSP ישיר דורש כתובת באתר הזה: נשאר המקור הנוכחי" };
 
 // 6.9.3: one secret-free file to copy this setup to another installation.
 export function SiteTransfer({ reloadStatus }) {
@@ -328,7 +329,7 @@ export function SiteTransfer({ reloadStatus }) {
   </div>;
 }
 
-export function SetupPage({ navigate }) {
+export function SetupPage({ navigate, session }) {
   const status = useResource("setup/status");
   const discovery = useResource("setup/discover");
   const native = useResource("setup/native");
@@ -342,14 +343,22 @@ export function SetupPage({ navigate }) {
   const requested = query.get("camera");
   const [selected, setSelected] = useState(requested);
   const [serviceOpen, setServiceOpen] = useState(false);
+  // Standalone: the network camera search (open by default while no camera exists yet).
+  const [searching, setSearching] = useState(null);
   useEffect(() => setSelected(requested), [requested]);
   if (status.loading || discovery.loading || native.loading || studio.loading) return <Loading text="בודק חיבורים ומצלמות…" />;
   const error = status.error || discovery.error || native.error || studio.error;
-  if (error?.status === 403) return <Panel><Row ok={false} title="נדרש מנהל Home Assistant" text="פתחו את FaceID מסרגל הצד של Home Assistant עם משתמש מנהל." /></Panel>;
+  if (error?.status === 403) return <Panel>{session?.data?.edition === "standalone"
+    ? <Row ok={false} title="נדרש מנהל מערכת של Access1" text="פתחו את FaceID מתפריט Access1 עם משתמש מנהל מערכת." />
+    : <Row ok={false} title="נדרש מנהל Home Assistant" text="פתחו את FaceID מסרגל הצד של Home Assistant עם משתמש מנהל." />}</Panel>;
   if (error) return <ErrorState error={error} retry={() => { status.reload(); discovery.reload(); native.reload(); studio.reload(); }} />;
   const reload = () => { discovery.reload(); status.reload(); studio.reload(); native.reload(); };
   const direct = native.data?.direct_cameras || [];
   const cameras = [...new Set([...(discovery.data?.frigate?.cameras || []).map(item => item.camera), ...direct])];
+  const system = discovery.data?.system || {};
+  const standalone = system.edition === "standalone";
+  const external = standalone && system.recorder === "external";
+  const searchOpen = standalone && (searching ?? !cameras.length);
   const startCamera = name => { setSelected(name); navigate?.(`setup?camera=${encodeURIComponent(name)}`); };
   const close = () => { setSelected(null); navigate?.("live"); };
   const walk = walkTest.data;
@@ -365,9 +374,13 @@ export function SetupPage({ navigate }) {
     {walk?.active && <div className="camera-check-note" role="status"><b>בדיקה פעילה במצלמה {walk.camera}</b><span>בקשות ל־Access1 ממצלמה זו מושהות למשך הבדיקה.</span>
       <button className="button secondary" onClick={() => startCamera(walk.camera)}>חזרה לבדיקה</button>
       <button className="button secondary" disabled={busy} onClick={() => run(async () => { await setupApi("walk-test/stop", { camera: walk.camera, started_at: walk.started_at }); walkTest.reload(); })}>עצירת בדיקה</button></div>}
-    {(!discovery.data?.frigate?.reachable || !discovery.data?.mqtt?.configured) && <ConnectStep discovery={discovery.data} reload={reload} />}
+    {external ? <ExternalRecorderNote navigate={navigate} />
+      : (!discovery.data?.frigate?.reachable || !discovery.data?.mqtt?.configured) && <ConnectStep discovery={discovery.data} reload={reload} />}
     <FaceIdCameras frigateCameras={discovery.data.frigate.cameras} reload={reload} />
-    <Panel><div className="panel-heading"><h2>המצלמות שלך</h2><span className="muted">הגדרה ובדיקה במקום אחד</span></div>
+    <Panel><div className="panel-heading"><h2>המצלמות שלך</h2><span className="muted">הגדרה ובדיקה במקום אחד</span>
+      {standalone && <button className="button secondary" onClick={() => setSearching(!searchOpen)} aria-expanded={searchOpen}>מצלמות ומקליטים ברשת</button>}</div>
+      {searchOpen && <SiteCameras existing={cameras} reload={reload} onAdded={name => { setSearching(false); startCamera(name); }}
+        frigateAvailable={!external && Boolean(discovery.data?.frigate?.reachable)} />}
       <div className="setup-camera-list">{cameras.map(name => {
         const camera = discovery.data.frigate.cameras.find(item => item.camera === name);
         const enabled = direct.includes(name) || camera?.used_by_faceid;
@@ -377,12 +390,13 @@ export function SetupPage({ navigate }) {
             if (!enabled) { await api(`cameras/${encodeURIComponent(name)}/enabled`, { method: "POST", body: JSON.stringify({ enabled: true }) }); reload(); }
             startCamera(name);
           })}>{enabled ? "הגדרה ובדיקה" : "חיבור ובדיקה"}</button></div>;
-      })}{!cameras.length && <p className="muted">לא נמצאו מצלמות. בדוק את החיבור או הוסף מצלמה בחיבור ידני.</p>}</div>
+      })}{!cameras.length && <p className="muted">{standalone ? "עדיין אין מצלמות. חפשו מצלמות ברשת, או הוסיפו מצלמה בחיבור ידני." : "לא נמצאו מצלמות. בדוק את החיבור או הוסף מצלמה בחיבור ידני."}</p>}</div>
     </Panel>
     <Panel><div className="setup-next-actions"><div><Users /><h2>מי צריך להיות מזוהה?</h2><p className="muted">הוסף אנשים ותמונות ברורות. אפשר לעדכן אותם בכל עת.</p><button className="button secondary" onClick={() => navigate("people")}>ניהול אנשים</button></div>
       <div><DoorOpen /><h2>בקרת כניסה</h2><p className="muted">חיבור אופציונלי. זיהוי אנשים זמין גם ללא בקרת כניסה.</p><button className="button secondary" onClick={() => navigate("access1")}>חיבור בקרת כניסה</button></div></div></Panel>
     <details className="camera-check-service" onToggle={event => setServiceOpen(event.currentTarget.open)}><summary>חיבורים וכלי התקנה מתקדמים</summary>
-      {serviceOpen && <><ConnectStep discovery={discovery.data} reload={reload} />
+      {serviceOpen && <>{external ? <ExternalRecorderNote navigate={navigate} /> : <ConnectStep discovery={discovery.data} reload={reload} />}
+      {standalone && !external && <ConnectionTest />}
       <SiteTransfer reloadStatus={status.reload} />
       {status.data.rollback_available && <button className="button secondary" disabled={busy} onClick={() => run(async () => { await setupApi("rollback", {}); reload(); }, "השינוי האחרון בוטל")}>ביטול שינוי ההגדרה האחרון</button>}</>}
     </details>

@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-from . import VERSION
+from . import VERSION, edition
 from .diagnostic_mode import OPENVINO_TEST_BUILD
 
 MAX_EVENTS = 32
@@ -358,6 +358,16 @@ class RecognitionCapture:
                     result['warm_seconds'] = getattr(pool, 'observation_linger', None)
             except Exception:
                 pass
+        # 7.6.11: the history writer and the records thread (waiting, merged, dropped, failed).
+        status = getattr(self.processor, 'history_status', None)
+        if callable(status):
+            try:
+                history = status()
+                writer, records = history.get('writer') or {}, history.get('records') or {}
+                result['history'] = {key: value for key, value in writer.items() if _number(value)}
+                result['records'] = {key: value for key, value in records.items() if _number(value)}
+            except Exception:
+                pass
         return result
 
     def _prune_locked(self, now):
@@ -392,7 +402,7 @@ class RecognitionCapture:
             self.anchor_saved.clear()
             self.preview_pending.clear()
             self.preview_recent = []
-            self.run = {'capture_id': str(uuid4()), 'runtime_id': self.runtime_id, 'build': VERSION,
+            self.run = {'capture_id': str(uuid4()), 'runtime_id': self.runtime_id, 'build': edition.build(),
                         'camera': camera, 'expected_source': expected_source, 'state': 'recording',
                         'recording': True, 'started_at': time.time(), 'started_monotonic': now,
                         'deadline_monotonic': now + duration_seconds, 'duration_seconds': duration_seconds,
@@ -702,7 +712,7 @@ class RecognitionCapture:
         with self.lock:
             self._check_owner_locked(owner)
             if self.run is None:
-                return {'state': 'idle', 'recording': False, 'build': VERSION, 'runtime_id': self.runtime_id}
+                return {'state': 'idle', 'recording': False, 'build': edition.build(), 'runtime_id': self.runtime_id}
             value = {key: item for key, item in self.run.items() if key not in
                      {'events', 'resources', 'records', 'last_cpu', 'last_throttle', 'last_container_cpu',
                       'reader_seen', 'started_monotonic', 'deadline_monotonic', 'ended_monotonic'}}

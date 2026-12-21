@@ -216,10 +216,13 @@ def finish(integration, *, expected_session=None):
             integration._pairing=None;integration.state='pairing_expired'
             raise HTTPException(410,'Setup expired; start again in Access1')
         atomic(integration.path.parent/'access1-connector.json',options)
-        integration.options=options;integration.transport=transport
-        integration.start_worker()
+        integration.options=options
+        integration.forget_door_cameras()
+        integration.connect(transport)
         integration.state='ready';integration._pairing=None
-        return {'state':'connected'}
+    # 7.6.13: the same way into service as start-up, outside the lock: it reads the request journal.
+    integration.activate()
+    return {'state':'connected'}
 
 
 def disconnect(integration):
@@ -227,5 +230,6 @@ def disconnect(integration):
         integration.transport=None;integration._pairing=None
         if integration.server:integration.server.should_exit=True
         integration.state='disabled'
+        integration.forget_door_cameras()
         atomic(integration.path.parent/'access1-connector.json',{'enabled':False,'paired':True})
         return {'state':'disabled'}

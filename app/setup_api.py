@@ -7,7 +7,7 @@ import requests
 from fastapi import Depends, HTTPException
 
 from .camera_profiles import MAX_NATIVE_CAMERAS, NATIVE_KEYS, SHADOW_KEYS
-from . import live_frames
+from . import edition, live_frames
 from . import setup_wizard as setup
 from .access1_admin import require_setup_admin
 
@@ -131,10 +131,15 @@ def register(app, cfg, engine, gallery, processor, data_dir):
         log.info("setup: %s role %s", camera, result.get("role"))
         return {"camera": camera, "role": result.get("role"), "mode": result.get("mode")}
 
+    if edition.standalone():
+        register_standalone_site(app, admin, cfg, processor, data_dir, profiles_store, native_sync,
+                                 frigate_cameras)
+
     def refresh_streams(profiles):
         if profiles is not None:
             # Takes effect when each camera's stream reader is next opened.
             live_frames.CAMERA_DECODE = profiles.decode_map()
+            profiles.on_change()        # 7.6.16: these files were written without the profile store
             if getattr(processor, "frigate", None) is not None:
                 processor.frigate.restream_overrides = profiles.restream_map()
 
@@ -183,6 +188,21 @@ def register(app, cfg, engine, gallery, processor, data_dir):
     @app.post("/api/setup/apply", dependencies=admin)
     def setup_apply(body: dict):
         profiles = getattr(processor, "camera_profiles", None)
+        streams = body.get("streams")
+        if isinstance(streams, dict) and any(streams.values()):
+            # 7.6.17: as the stream test does, only a restream of this camera. 7.6.19: one that
+            # cannot be checked is not saved either; a choice already saved may stay.
+            config = processor.frigate.config() or {}
+            chosen = profiles.restream_map() if profiles is not None else {}
+            for camera, alias in streams.items():
+                if not alias or alias == chosen.get(camera):
+                    continue
+                if not config.get("cameras"):
+                    raise HTTPException(503, "Frigate לא ענה, ולכן אי אפשר לאמת את הזרם. דבר לא נשמר")
+                listed = config["cameras"].get(camera)
+                if listed is None or alias not in {item["alias"] for item in setup.stream_candidates(
+                        camera, listed, (config.get("go2rtc") or {}).get("streams") or {})}:
+                    raise HTTPException(400, "Unknown restream for this camera")
         try:
             result = setup.apply_setup(data_dir, profiles, body)
         except ValueError as exc:
@@ -194,7 +214,7 @@ def register(app, cfg, engine, gallery, processor, data_dir):
     @app.post("/api/setup/rollback", dependencies=admin)
     def setup_rollback():
         try:
-            result = setup.rollback(data_dir)
+            result = setup.rollback(data_dir, getattr(processor, "camera_profiles", None))
         except LookupError as exc:
             raise HTTPException(409, str(exc)) from None
         refresh_streams(getattr(processor, "camera_profiles", None))
@@ -355,6 +375,11 @@ def register(app, cfg, engine, gallery, processor, data_dir):
 
     @app.post("/api/setup/restart", dependencies=admin)
     def setup_restart():
+        if edition.standalone():
+            # Standalone: FaceID exits and Docker (restart: unless-stopped) starts it again.
+            import signal
+            threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+            return {"restarting": True}
         token = os.environ.get("SUPERVISOR_TOKEN", "")
         if not token:
             raise HTTPException(503, "Restart through Home Assistant is unavailable")
@@ -367,3 +392,90 @@ def register(app, cfg, engine, gallery, processor, data_dir):
                 log.warning("setup: add-on restart request failed")
         threading.Timer(0.5, restart).start()
         return {"restarting": True}
+
+
+def register_standalone_site(app, admin, cfg, processor, data_dir, profiles_store, native_sync,
+                             frigate_cameras):
+    """Standalone edition only. Find cameras on the network and add them to the local
+    Frigate (S2.2) or as FaceID-only NVR channels (S4.1), and the live connection test
+    (S2.1). The add-on registers none of these routes."""
+    from . import site_setup
+    site_apply = site_setup.Apply(str(data_dir), getattr(processor, "frigate", None), processor)
+
+    def frigate_client():
+        if edition.external_recorder():
+            raise HTTPException(409, "External NVR mode")
+        frigate = getattr(processor, "frigate", None)
+        if frigate is None or not getattr(frigate, "configured", True):
+            raise HTTPException(503, "Frigate is not configured")
+        return frigate
+
+    @app.get("/api/setup/connections/test", dependencies=admin)
+    def setup_connections_test():
+        return setup.connection_test(processor)
+
+    @app.get("/api/setup/site/scan", dependencies=admin)
+    def site_scan():
+        return site_setup.scan()
+
+    @app.post("/api/setup/site/check", dependencies=admin)
+    def site_check(body: dict):
+        try:
+            return site_setup.check_device(str(body.get("ip", "")).strip(), body.get("username", ""),
+                                           body.get("password", ""), onvif_url=str(body.get("onvif_url") or ""),
+                                           channel=body.get("channel", 1))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.get("/api/setup/site/storage", dependencies=admin)
+    def site_storage():
+        return {"storage": site_setup.storage(frigate_client())}
+
+    @app.get("/api/setup/site/apply", dependencies=admin)
+    def site_apply_status():
+        return site_apply.status()
+
+    @app.post("/api/setup/site/apply", dependencies=admin)
+    def site_apply_start(body: dict):
+        frigate_client()
+        try:
+            return site_apply.start(body)
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from None
+        except LookupError as exc:
+            raise HTTPException(410, str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, str(exc)) from None
+        except requests.RequestException:
+            raise HTTPException(502, "Frigate did not answer") from None
+
+    @app.post("/api/setup/site/restore", dependencies=admin)
+    def site_restore():
+        frigate_client()
+        try:
+            return site_apply.restore()
+        except LookupError as exc:
+            raise HTTPException(409, str(exc)) from None
+        except (PermissionError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post("/api/setup/site/native", dependencies=admin)
+    def site_native_add(body: dict):
+        """A checked camera or NVR channel becomes a FaceID-only camera (the NVR records)."""
+        try:
+            found = site_setup.candidate(str(body.get("candidate", "")))
+        except LookupError as exc:
+            raise HTTPException(410, str(exc)) from None
+        store = profiles_store()
+        used = set(store.all()) | frigate_cameras()
+        wanted = body.get("name") or f"nvr_{found['ip'].replace('.', '_')}_ch{found.get('channel', 1)}"
+        name = site_setup.safe_name(wanted, used)
+        try:
+            store.add_direct_camera(name, found["streams"]["main"]["url"])
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from None
+        native_sync()
+        log.info("setup: %s added as a FaceID-only camera (FaceID wake-up, direct stream)", name)
+        return {"camera": name}

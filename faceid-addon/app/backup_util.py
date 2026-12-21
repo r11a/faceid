@@ -1,5 +1,6 @@
 """Backup der Galerie (persons + ignored) als tar.gz — geteilt von API und Auto-Scheduler."""
 import io
+import itertools
 import logging
 import tarfile
 import threading
@@ -15,6 +16,7 @@ log = logging.getLogger("faceid.backup")
 
 # Nur die unersetzliche Handarbeit sichern — nicht die Unknown-Queue oder Frigate-Vollbilder.
 BACKUP_SUBDIRS = ("persons", "ignored", "body", "guests")
+FORMAT = 6
 BACKUP_FILES = (
     "settings.json", "learning_runs.json", "frigate_sync.json",
     "camera_profiles.json", "access_control.json", "guest_access.json",
@@ -30,8 +32,9 @@ def _safe_backup_member(info: tarfile.TarInfo):
     return info
 
 
-def _add_audit_snapshot(tar: tarfile.TarFile, audit: Path):
-    """Use SQLite's online backup API so WAL-resident events are included."""
+def _add_audit_snapshot(tar: tarfile.TarFile, audit: Path, arcname: str = "system/audit.db"):
+    """Use SQLite's online backup API so WAL-resident events are included.
+    7.6.12: also for the Access1 request journal, under its own name."""
     descriptor, temporary = tempfile.mkstemp(prefix="faceid-audit-", suffix=".db")
     os.close(descriptor)
     try:
@@ -41,7 +44,7 @@ def _add_audit_snapshot(tar: tarfile.TarFile, audit: Path):
             source.backup(destination)
         finally:
             destination.close(); source.close()
-        tar.add(temporary, arcname="system/audit.db")
+        tar.add(temporary, arcname=arcname)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
@@ -49,7 +52,12 @@ def _add_audit_snapshot(tar: tarfile.TarFile, audit: Path):
 def build_backup_gz(data_dir: Path) -> bytes:
     """Aktuelle Galerie als gzip-tar-Bytes."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+    _build_backup(data_dir, buf)
+    return buf.getvalue()
+
+
+def _build_backup(data_dir: Path, output):
+    with tarfile.open(fileobj=output, mode="w:gz") as tar:
         for sub in BACKUP_SUBDIRS:
             d = data_dir / sub
             if d.exists():
@@ -61,32 +69,46 @@ def build_backup_gz(data_dir: Path) -> bytes:
         audit = data_dir / "audit.db"
         if audit.is_file():
             _add_audit_snapshot(tar, audit)
+        journal = data_dir / "access1-requests.db"
+        if journal.is_file():
+            _add_audit_snapshot(tar, journal, "system/access1-requests.db")
         manifest = json.dumps({
-            "format": 6, "created": time.time(),
-            "includes": [*BACKUP_SUBDIRS, "settings", "learning-runs", "sync-ledger", "camera-profiles", "access-policy", "guest-access", "site-map", "schema", "audit-history"],
+            "format": FORMAT, "created": time.time(),
+            "includes": [*BACKUP_SUBDIRS, "settings", "learning-runs", "sync-ledger", "camera-profiles", "access-policy", "guest-access", "site-map", "schema", "audit-history", "access1-requests"],
             "excludes": ["frigate-credentials", "mqtt-credentials", "clips", "media-cache"],
             "restore_note": "body classifier is rebuilt from reviewed material after restore",
         }, indent=2).encode("utf-8")
         info = tarfile.TarInfo("manifest.json")
         info.size = len(manifest); info.mtime = int(time.time())
         tar.addfile(info, io.BytesIO(manifest))
-    return buf.getvalue()
 
 
 def write_backup_file(data_dir: Path, backup_dir: Path) -> Path:
     backup_dir = validate_backup_dir(data_dir, backup_dir)
     backup_dir.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d-%H%M%S")
-    path = backup_dir / f"faceid-backup-{ts}.tar.gz"
-    temporary = backup_dir / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    temporary = backup_dir / f".faceid-backup-{ts}.{uuid.uuid4().hex}.tmp"
+    claimed = None
     try:
         with temporary.open("xb") as handle:
-            handle.write(build_backup_gz(data_dir))
+            _build_backup(data_dir, handle)     # 7.6.19: straight to the disk, not through memory
             handle.flush()
             os.fsync(handle.fileno())
+        # 7.6.19: the name is claimed first, so two backups of one second are two files.
+        for number in itertools.count(1):
+            path = backup_dir / f"faceid-backup-{ts}{f'-{number}' if number > 1 else ''}.tar.gz"
+            try:
+                path.open("xb").close()
+                break
+            except FileExistsError:
+                continue
+        claimed = path
         os.replace(temporary, path)
+        claimed = None
     finally:
         temporary.unlink(missing_ok=True)
+        if claimed is not None:
+            claimed.unlink(missing_ok=True)
     return path
 
 
@@ -105,7 +127,8 @@ def validate_backup_dir(data_dir: Path, backup_dir: Path) -> Path:
 def prune_backups(backup_dir: Path, keep: int):
     if keep <= 0:
         return
-    files = sorted(backup_dir.glob("faceid-backup-*.tar.gz"), reverse=True)
+    files = sorted(backup_dir.glob("faceid-backup-*.tar.gz"), reverse=True,
+                   key=lambda path: (path.name[:29], len(path.name), path.name))     # by second, then "-2", "-3"
     for old in files[keep:]:
         old.unlink(missing_ok=True)
 

@@ -52,6 +52,17 @@ export function Access1Page() {
     identity_changed:tr('The person identity changed. Check the user mapping.','זהות האדם השתנתה. בדקו את מיפוי המשתמש.'),
     processing_failed:tr('Connector processing failed; the event will not be replayed automatically.','עיבוד המחבר נכשל; האירוע לא יישלח שוב אוטומטית.')
   };
+  // 7.6.16: why no door request leaves at the moment.
+  const waits={
+    access1_credentials_invalid:tr('Access1 refused this FaceID. Door requests stop until it is paired again.','Access1 דחה את FaceID הזה. בקשות פתיחה מושהות עד לחיבור מחדש.'),
+    access1_update_required:tr('Update Access1: door requests need a version that takes the door cameras chosen in FaceID. Recognition continues.','נדרש עדכון Access1: בקשות פתיחה דורשות גרסה שמקבלת את מצלמות הדלת שנבחרו ב־FaceID. הזיהוי ממשיך.'),
+    access1_answer_invalid:tr('Access1 sent an invalid answer. Door requests stop until the next valid one; FaceID keeps trying.','Access1 שלח תשובה לא תקינה. בקשות פתיחה מושהות עד לתשובה תקינה; FaceID ממשיך לנסות.'),
+    access1_refused:tr('Access1 refused the list of door cameras. Door requests stop; FaceID keeps trying.','Access1 דחה את רשימת מצלמות הדלת. בקשות פתיחה מושהות; FaceID ממשיך לנסות.'),
+    access1_requests_disabled:tr('FaceID requests are switched off in Access1.','בקשות FaceID כבויות ב־Access1.'),
+    door_pool_outdated:tr('FaceID was restored from an older backup. Check the door cameras, then switch one off and on to confirm.','FaceID שוחזר מגיבוי ישן. בדקו את מצלמות הדלת, ואז כבו והפעילו אחת מהן כדי לאשר.'),
+    camera_settings_unreadable:tr('The camera settings cannot be read. Door requests stop. If a camera is named, save its settings again.','לא ניתן לקרוא את הגדרות המצלמות. בקשות פתיחה מושהות. אם מוצג שם מצלמה, שמרו שוב את ההגדרות שלה.'),
+    restart_required:tr('A backup restore is not finished. Restart FaceID; door requests wait until then.','שחזור גיבוי לא הסתיים. הפעילו מחדש את FaceID; עד אז בקשות פתיחה מושהות.')
+  };
   function setupFailure(error){
     const diagnostic=/^Access1 pairing: stage=(dns|tls_config|connect|tls|request|response|decode) reason=(dns_failed|private_address_required|certificate_verification_failed|tls_failed|connection_refused|timeout|invalid_response|response_too_large|invalid_status|network_failed|operation_failed|http_[1-5][0-9]{2})$/.exec(error.message||'');
     if(diagnostic){
@@ -74,6 +85,12 @@ export function Access1Page() {
     if(error.status===503)return tr("Administrator or secure connection unavailable.","אימות מנהל או חיבור מאובטח אינם זמינים.");
     if(error.status===410)return tr("Code expired. Start again in Access1.","הקוד פג. התחילו שוב ב־Access1.");
     return tr("Connection not completed.","החיבור לא הושלם.");
+  }
+  async function notADoor(camera){
+    setBusy(true);setSetupError('');
+    try{await api('access1/door-camera',{method:'POST',headers:{'X-Access1-Pairing':'1'},body:JSON.stringify({camera,enabled:false})});status.reload();}
+    catch(error){setSetupError(setupFailure(error));}
+    finally{setBusy(false);}
   }
   async function checkConnection(){
     setBusy(true);setSetupError('');
@@ -133,6 +150,12 @@ export function Access1Page() {
         "בקשות גישה חסומות עד לקבלת תמונות מ־Frigate בחיבור HTTPS מאומת ומזוהה, עם חיוּת מאושרת."
       )}</p>}
       {!!status.data.local_stream_cameras?.length && <p role="note">{tr('Local-network stream evidence: bounded local delivery, not verified camera capture time. Access1 TLS authenticates the connector only.','ראיות זרם ברשת מקומית: הגעה מקומית מוגבלת בזמן, לא זמן צילום מאומת. TLS של Access1 מאמת רק את המחבר.')}</p>}
+      {status.data.enabled && status.data.door_sync?.requests_wait && <p role="alert">{status.data.damaged_profile&&<b>{status.data.damaged_profile} · </b>}{waits[status.data.door_sync.requests_wait]
+        ||tr('Door requests wait until Access1 has confirmed its door cameras.','בקשות פתיחה ממתינות עד ש־Access1 יאשר את מצלמות הדלת שלו.')}</p>}
+      {!!status.data.door_before?.length && <div role="note">
+        <p>{tr('These cameras opened doors before this update. They ask for nothing until you switch on "Use as Access1 door camera" under Cameras, and then pick them again for their reader in Access1.','המצלמות האלה פתחו דלתות לפני העדכון. הן לא יבקשו פתיחה עד שתפעילו "שימוש כמצלמת דלת ב־Access1" במסך המצלמות, ואז תבחרו אותן שוב לקורא ב־Access1.')}</p>
+        {status.data.door_before.map(camera=><p key={camera}><b>{camera}</b> <button type="button" className="button secondary" disabled={busy} onClick={()=>notADoor(camera)}>{tr('Not a door camera','לא מצלמת דלת')}</button></p>)}
+      </div>}
       <p>{tr("Instance ID","מזהה התקנה")}</p>
       <div style={{display:'flex',gap:8,flexWrap:'wrap',alignItems:'center'}}>
         <code style={{overflowWrap:'anywhere'}}>{status.data.instance_id}</code>
@@ -152,7 +175,7 @@ export function Access1Page() {
         <button className="button primary" type="button" disabled={busy||!code.trim()} onClick={()=>act('submit')}>{tr("Submit","שליחה")}</button>
       </>}
       {step==='review'&&<p role="status">{tr("Return to Access1 and press Approve connection.","חזרו ל־Access1 ולחצו אישור חיבור.")}</p>}
-      {step==='connected'&&<p role="status">{tr("Next in Access1: cameras in Doors; faces in user cards.","כעת ב־Access1: מצלמות בלשונית דלתות; פנים בכרטיסי משתמשים.")}</p>}
+      {step==='connected'&&<p role="status">{tr("Next: switch on the door cameras under Cameras. Then in Access1: cameras in Doors, faces in user cards.","כעת: הפעילו את מצלמות הדלת במסך המצלמות. לאחר מכן ב־Access1: מצלמות בלשונית דלתות, פנים בכרטיסי משתמשים.")}</p>}
       {setupError&&<div role="alert" style={{marginBlock:12,padding:12,border:'1px solid var(--red)',borderRadius:8,color:'var(--text)',background:'var(--red-soft)'}}>
         {setupError}<button type="button" className="button secondary" disabled={busy} onClick={()=>act(step==='review'?'finish':'start')}>{tr("Retry","ניסיון נוסף")}</button>
       </div>}

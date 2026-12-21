@@ -418,6 +418,8 @@ class BotEnrollment:
         lock = self.gallery.assignment_lock if data['kind'] == 'person' else self.processor.guest_access._lock
         with lock:
             # Promotion is atomic; a replay after a crash reuses only this exact registration.
+            if data['kind'] == 'person':
+                self.gallery.refuse_if_outdated()
             if target.exists():
                 saved = json.loads((target / 'registration.json').read_text(encoding='utf-8'))
                 if saved.get('id') != data['id']:

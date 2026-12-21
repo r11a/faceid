@@ -64,7 +64,7 @@ class LiveConsensusTests(unittest.TestCase):
         p.liveness.analyze=Mock(return_value={'state':'live','live':True,'face_px':80,'score':.9})
         p.gallery.match_candidates.return_value=[('d','David',.8),('other','Other',.1)]
         p.gallery.match_ignored_detail.return_value=(0,None,None)
-        p.access1=SimpleNamespace(enqueue=Mock())
+        p.access1=SimpleNamespace(door_camera=lambda camera: True, enqueue=Mock())
         p._publish_recognition=Mock()
         st=p._new_event_state('e','front');p.events['e']=st
         return p,st

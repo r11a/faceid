@@ -166,13 +166,9 @@ class StreamVisitAndMessageTests(unittest.TestCase):
         self.p.dispatcher = None
         self.p.client = Mock(); self.p.client.publish.return_value = SimpleNamespace(rc=0)
         if not known:
-            # Preserve our recognition-only behavior for initially unmapped cameras.
-            # Here mapping disappears after proof collection, immediately before enqueue.
-            enqueue = self.h.integration.enqueue
-            def lose_mapping(event):
-                self.h.integration.config["cameras"].pop("front", None)
-                return enqueue(event)
-            self.h.integration.enqueue = lose_mapping
+            # The connector blocks the request at once, before anything is sent.
+            self.h.integration._present = lambda event, defer=False: {
+                "state": "blocked", "reason": "refresh_camera_directory"}
         self.h.integration.start_worker()
         s = self.walk("pass-1", time.time(), (1, 2, 3))
         deadline = time.monotonic() + 3

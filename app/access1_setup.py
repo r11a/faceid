@@ -62,6 +62,11 @@ def prepare_certificate(integration):
 
 def addon_hostname():
     """Read only our own addon identity; never return Supervisor options."""
+    from . import edition
+    if edition.standalone():
+        # Standalone: FaceID's private host name for the Access1 directory listener.
+        from .standalone_auth import hostname
+        return hostname()
     token = os.environ.get("SUPERVISOR_TOKEN", "")
     if not token:
         return ""

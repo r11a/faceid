@@ -17,7 +17,7 @@ class LiveSamplingTests(unittest.TestCase):
         p.camera_profiles=SimpleNamespace(get=lambda _: {'enabled':True,'fast_recognition':True,
             'high_resolution':True,'mode':'standard','min_face_px':24,'night_min_face_px':24})
         p.camera_profiles.all=lambda: {'front':p.camera_profiles.get('front')}
-        p.access1=SimpleNamespace(transport=object())
+        p.access1=SimpleNamespace(door_camera=lambda camera: True, transport=object())
         st=p._new_event_state('e','front',start_time=time.time()-8)
         st['live_updated_at']=time.time();st['live_snapshot_ts']=time.time()-1;p.events['e']=st
         return p,st

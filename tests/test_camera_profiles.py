@@ -122,5 +122,24 @@ class CameraProfilesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 profiles.update("door", min_face_px=120, role="intercom", liveness_mode="pretend")
 
+    def test_a_door_camera_always_requires_liveness_and_keeps_its_own_setting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            profiles = CameraProfiles(Path(folder) / 'profiles.json')
+            profiles.update('front', min_face_px=40, role='entry', liveness_mode='local_only')
+            profiles.door_pairing = lambda: '1' * 64
+            profiles.door_frigate = lambda: 'frigate.invalid'
+            self.assertEqual(profiles.get('front')['liveness_mode'], 'local_only')
+            profiles.set_door_use('front', True, end_local_only=True)
+            door = profiles.get('front')
+            self.assertEqual((door['liveness_mode'], door['access1_door']), ('required', True))
+            self.assertEqual(profiles.observation_config('front')[0]['liveness_mode'], 'required')
+            profiles.update('front', min_face_px=48, role='entry', liveness_mode='off')
+            self.assertEqual(profiles.get('front')['liveness_mode'], 'required')
+            profiles.set_door_use('front', False)
+            plain = profiles.get('front')
+            self.assertEqual((plain['liveness_mode'], plain['min_face_px']), ('local_only', 48))
+            self.assertNotIn('access1_door', plain)
+
+
 if __name__ == "__main__":
     unittest.main()

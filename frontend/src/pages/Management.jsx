@@ -4,7 +4,7 @@ import {
   Gauge, HardDrive, HeartPulse, Home, MemoryStick, MessageSquare, Radio,
   RefreshCw, Server, ShieldCheck, Users, Wifi,
 } from "lucide-react";
-import { assetUrl } from "../api.js";
+import { api, assetUrl } from "../api.js";
 import { useResource } from "../hooks.js";
 import { hasPermission } from "../permissions.js";
 import { Badge, Empty, ErrorState, Loading, Metric, PageHeader, Panel, dateTime, percent, useToast } from "../ui.jsx";
@@ -48,6 +48,7 @@ function NativeTiming({ camera, timing, performance }) {
 export function HealthPage({ session } = {}) {
   const canAdmin = hasPermission(session, '*');
   const health = useResource("health", { poll: 10000 });
+  const toast = useToast();
   const report = useResource("system-report", { poll: 20000, enabled: canAdmin });
   if (health.loading || (canAdmin && report.loading)) return <Loading text="בודק את כל רכיבי המערכת…" />;
   if (health.error || (canAdmin && report.error)) return <ErrorState error={health.error || report.error} retry={() => { health.reload(); if (canAdmin) report.reload(); }} />;
@@ -57,6 +58,10 @@ export function HealthPage({ session } = {}) {
     <Panel><h2>{h.status === 'ok' ? 'FaceID זמין' : 'מצב השירות לא דווח'}</h2><p>גרסה {h.version || '—'}</p></Panel>
     <Metric icon={Gauge} label="ממתינים לבדיקה" value={h.queue ?? '—'} />
   </>;
+  const startCamerasOver = async () => {
+    if (!confirm("להתחיל מחדש את הגדרות כל המצלמות? הקובץ הפגום יישמר בצד, ויהיה צורך להגדיר שוב כל מצלמה ולאשר מחדש מצלמות דלת. אם יש גיבוי, עדיף למזג אותו.")) return;
+    try { await api("cameras/settings/start-over", { method: "POST", headers: { "X-Access1-Pairing": "1" } }); toast("הגדרות המצלמות התחילו מחדש"); health.reload(); } catch (error) { toast(error.message, "error"); }
+  };
   const r = report.data || {};
   const frigateOptional = r.frigate?.configured === false;
   const mqttOptional = r.mqtt?.configured === false;
@@ -74,11 +79,13 @@ export function HealthPage({ session } = {}) {
       : r.frigate?.error || (r.frigate?.http_status ? `Frigate HTTP ${r.frigate.http_status}` : "החיבור לא אומת")],
     ["Home Assistant / MQTT", mqttOk, mqttOptional ? "אופציונלי · לא הוגדר" : mqttOk ? "מחובר לברוקר; רישום הישויות נבדק ב־Home Assistant" : r.mqtt?.connected === false ? "אין חיבור פעיל לברוקר" : "מצב החיבור לא דווח"],
     ["מנוע זיהוי", Boolean(activeBackend || provider || h.backend), activeBackend || provider || h.backend || "לא דווח"],
+    ...(h.damaged_people?.length ? [["גלריית האנשים", false, `תיקיות פגומות שאינן משתתפות בזיהוי: ${h.damaged_people.join(", ")}. מיזוג של גיבוי מחזיר אותם`]] : []),
+    ...(h.camera_settings_damaged ? [["הגדרות מצלמות", false, "הקובץ פגום ולכן אי אפשר לשמור. מיזוג של גיבוי מחזיר את ההגדרות, או התחילו מחדש"]] : []),
   ];
   return <>
     <PageHeader eyebrow="תקינות" title="תקינות המערכת" description={checks.every(([, ok]) => ok) ? "כל הרכיבים תקינים" : "יש רכיבים שדורשים בדיקה"} actions={<button className="button secondary" onClick={() => { health.reload(); report.reload(); }}><RefreshCw />בדיקה מחדש</button>} />
     <div className="metrics-grid"><Metric icon={Gauge} label="תור בדיקה" value={h.queue || 0} note="תמונות ממתינות לאישור" tone={h.queue > 100 ? "amber" : "green"} /><Metric icon={Activity} label="בעיבוד עכשיו" value={h.processing || 0} note={`${h.open_events || 0} אירועים פתוחים`} tone="turquoise" /><Metric icon={Users} label="אנשים" value={h.persons || 0} note="גלריות פעילות" tone="purple" /><Metric icon={Database} label="עבודות רקע" value={h.pending_jobs?.length || h.pending_jobs || 0} note="פעולות ארוכות שנשמרות" tone="amber" /></div>
-    <Panel className="health-list"><div className="panel-heading"><div><span className="eyebrow">שירותים</span><h2>בדיקת חיבורים</h2></div></div>{checks.map(([name, ok, note]) => <div className="health-row" key={name}><span className={ok ? "good" : "bad"}>{ok ? <CheckCircle2 /> : <AlertTriangle />}</span><div><b>{name}</b><small>{note}</small></div><Badge tone={ok ? "success" : "danger"}>{ok ? "תקין" : "דורש טיפול"}</Badge></div>)}</Panel>
+    <Panel className="health-list"><div className="panel-heading"><div><span className="eyebrow">שירותים</span><h2>בדיקת חיבורים</h2></div></div>{checks.map(([name, ok, note]) => <div className="health-row" key={name}><span className={ok ? "good" : "bad"}>{ok ? <CheckCircle2 /> : <AlertTriangle />}</span><div><b>{name}</b><small>{note}</small></div><Badge tone={ok ? "success" : "danger"}>{ok ? "תקין" : "דורש טיפול"}</Badge></div>)}{h.camera_settings_damaged && <button className="button danger-ghost" onClick={startCamerasOver}>התחלה מחדש של הגדרות המצלמות</button>}</Panel>
     <Panel><details><summary>מדידות מהירות ומנוע</summary><p>InsightFace {engine.runtime?.insightface || "—"} · {engine.model_pack || "—"} · {provider || "לא דווח"}{engine.native_precision && ` · ${engine.native_precision === "f16" ? "FP16" : engine.native_precision === "f32" ? "FP32" : engine.native_precision}`}</p><div className="metrics-grid compact"><Metric label="עיבוד תמונה — חציון" value={engine.inference?.p50_ms == null ? "—" : `${Math.round(engine.inference.p50_ms)} ms`} /><Metric label="עיבוד תמונה — P95" value={engine.inference?.p95_ms == null ? "—" : `${Math.round(engine.inference.p95_ms)} ms`} note={`${engine.inference?.samples || 0} מדידות · ${engine.inference?.failures || 0} שגיאות`} /><Metric label="המתנת תמונות בתור — P95" value={h.performance?.snapshot_queue_wait?.p95_ms == null ? "—" : `${Math.round(h.performance.snapshot_queue_wait.p95_ms)} ms`} /><Metric label="קליפים בתור נפרד" value={h.performance?.clip_queue ?? "—"} />{Object.entries(h.performance?.native_live_to_recognition || {}).map(([camera, timing]) => <NativeTiming key={camera} camera={camera} timing={timing} performance={h.performance} />)}{[["native_model_wait", "המתנה למנוע"], ["native_model_compute", "חישוב במנוע"]].map(([key, label]) => {
       const timing = h.performance?.[key];
       return timing?.samples ? <Metric key={key} label={`זיהוי מקומי · ${label}`} value={`${Math.round(timing.p50_ms)} ms`} note={`חציון לפריים · P95 ${Math.round(timing.p95_ms)} ms · ${timing.samples} מדידות`} /> : null;

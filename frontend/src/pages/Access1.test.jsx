@@ -43,6 +43,30 @@ describe("Access1 pairing wizard", () => {
     expect(resource.setData).toHaveBeenCalledWith({state:'connected',requests_enabled:false});
   });
 
+  it("lists the cameras that opened doors before the update until somebody decides", async () => {
+    await mount();
+    expect(JSON.stringify(renderer.toJSON())).not.toContain("opened doors before");
+    resource.data.door_before = ["front"];
+    await mount();
+    expect(JSON.stringify(renderer.toJSON())).toContain("opened doors before");
+    await click("Not a door camera");
+    expect(api).toHaveBeenCalledWith("access1/door-camera", { method: "POST", headers: { "X-Access1-Pairing": "1" },
+      body: JSON.stringify({ camera: "front", enabled: false }) });
+  });
+
+  it("says why door requests wait", async () => {
+    resource.data.enabled = true;
+    for (const [wait, words] of [[null, ""], ["door_list_unconfirmed", "has confirmed its door cameras"],
+                                 ["access1_credentials_invalid", "paired again"], ["access1_update_required", "Update Access1"],
+                                 ["access1_answer_invalid", "invalid answer"], ["access1_requests_disabled", "switched off in Access1"],
+                                 ["door_pool_outdated", "older backup"], ["restart_required", "Restart FaceID"]]) {
+      resource.data.door_sync = { requests_wait: wait };
+      await mount();
+      const shown = renderer.root.findAllByProps({ role: "alert" }).map(text).join("");
+      expect(words ? shown.includes(words) : !shown.includes("Door requests")).toBe(true);
+    }
+  });
+
   it("keeps setup gated while the administrator check is pending and after denial", async () => {
     let rejectAdmin;
     api.mockImplementation(() => new Promise((_, reject) => { rejectAdmin = reject; }));
@@ -92,7 +116,7 @@ describe("Access1 pairing wizard", () => {
     expect(resource.reload).not.toHaveBeenCalled();
     approved = true;
     await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
-    expect(text(renderer.root.findByProps({ role: "status" }))).toContain("Next in Access1: cameras in Doors; faces in user cards.");
+    expect(text(renderer.root.findByProps({ role: "status" }))).toContain("Then in Access1: cameras in Doors, faces in user cards.");
     expect(resource.reload).toHaveBeenCalledTimes(1);
     const count = api.mock.calls.length;
     await act(async () => { await vi.advanceTimersByTimeAsync(9000); });

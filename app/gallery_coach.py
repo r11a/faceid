@@ -5,6 +5,7 @@ from copy import deepcopy
 import json
 import hashlib
 import time
+from collections import Counter, defaultdict
 from contextlib import nullcontext
 from pathlib import Path
 import threading
@@ -13,6 +14,7 @@ import cv2
 import numpy as np
 
 from .engine import crop_face
+from .gallery import KEEP_PER_CAMERA
 from .quality import measure_face_quality
 from .subject_association import ANCHOR_PITCH_LIMITS
 
@@ -73,6 +75,26 @@ def gallery_coach_report(gallery) -> dict:
         if _report_signature(gallery, gallery.persons()) == signature:
             gallery._coach_report_cache = (signature, deepcopy(report))
         return report
+
+
+def add_door_coverage(report: dict, gallery, doors) -> dict:
+    """7.6.14: how many photos in use each person has from every camera that opens a door in Access1.
+
+    The match score averages a person's three closest photos, and those that look like a camera's
+    picture normally come from that camera. `other` are photos of other cameras and uploads."""
+    people = gallery.persons()
+    for row in report["people"]:
+        person = people.get(row["slug"]) or {}
+        count = camera_counts(person)
+        row["door_coverage"] = [{"camera": camera, "photos": count[camera], "enough": count[camera] >= KEEP_PER_CAMERA}
+                                for camera in sorted(doors)]
+        row["other_photos"] = len(person.get("files") or []) - sum(item["photos"] for item in row["door_coverage"])
+    return report
+
+
+def camera_counts(person: dict) -> Counter:
+    sources = person.get("sources") or {}
+    return Counter((sources.get(file) or {}).get("camera") for file in person.get("files") or [])
 
 
 def _build_report(gallery, people: dict) -> dict:
@@ -197,11 +219,18 @@ def review_references(gallery, processor, engine, slug, person, cache):
         with audit._connection() as con:
             rows = con.execute('''SELECT event_id,camera,start_ts FROM events
                 WHERE status='recognized' AND person=? AND (ground_truth IS NULL OR ground_truth=person)
-                AND confirmations>=2 ORDER BY start_ts DESC LIMIT 48''', (person['name'],)).fetchall()
-        checked = 0
+                AND confirmations>=2 ORDER BY start_ts DESC LIMIT 200''', (person['name'],)).fetchall()
+        # 7.6.14: cameras with fewer than three photos first, taking turns, so that a busy
+        # camera does not use up the few pictures one review looks at.
+        have, turn = camera_counts(person), defaultdict(int)
+        order = []
         for event_id, camera, ts in rows:
-            if event_id in seen:
-                continue
+            if event_id not in seen:
+                order.append((have[camera] >= KEEP_PER_CAMERA, turn[camera], event_id, camera, ts))
+                turn[camera] += 1
+        order.sort(key=lambda row: row[:2])     # stable: the latest event first within a turn
+        checked = 0
+        for _, _, event_id, camera, ts in order:
             try:
                 data = audit.evidence_path(event_id).read_bytes()
             except OSError:
@@ -239,10 +268,8 @@ def review_references(gallery, processor, engine, slug, person, cache):
 
     suggestions = []
     for row in sorted(candidates, key=lambda r: (not angles[r['angle']], r['score']), reverse=True):
-        if any(row['camera'] == s['camera'] or row['embedding'] @ s['embedding'] >= .90 for s in suggestions):
-            continue
-        suggestions.append(row)
-        if len(suggestions) == 3:
-            break
+        if (sum(row['camera'] == s['camera'] for s in suggestions) < KEEP_PER_CAMERA
+                and all(row['embedding'] @ s['embedding'] < .90 for s in suggestions)):
+            suggestions.append(row)
     return dict(angles=angles, missing=[k for k,v in angles.items() if not v],
                 unmeasured=len(person['files'])-sum(angles.values()), partial=partial), suggestions

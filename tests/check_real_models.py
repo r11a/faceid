@@ -137,7 +137,28 @@ def compare_image(reference, native, image, count, label):
     similarity = float(np.min(np.sum(vectors[0] * vectors[1], axis=1)))
     require(similarity >= .999, f"{label}: minimum paired cosine {similarity:.8g} below .999")
     result["paired_cosine_min"] = similarity
+    result["around"] = compare_around(native, image, detections[1], label)
     return result
+
+
+def compare_around(engine, image, faces, label):
+    """7.6.7: the square around a followed face finds that same face at the camera's own resolution,
+    unless it cuts a neighbour; then the whole picture is searched."""
+    import numpy as np
+
+    alone, cosines, moved = 0, [], []
+    for face in faces:
+        near, cut = engine._detect_around(image, face.bbox)
+        if cut or not near:
+            continue
+        alone += 1
+        same = min(near, key=lambda other: float(np.abs(other.bbox - face.bbox).max()))
+        moved.append(float(np.abs(same.kps - face.kps).max() / (face.bbox[2] - face.bbox[0])))
+        cosines.append(float(engine.embed_face(image, same).normed_embedding @ face.normed_embedding))
+    require(alone, f"{label}: the square around a followed face never answered")
+    require(max(moved) <= .1, f"{label}: landmarks moved by {max(moved):.3f} face widths")
+    require(min(cosines) >= .9, f"{label}: a face vector changed (cosine {min(cosines):.4f})")
+    return {"faces": alone, "landmarks_moved_max": max(moved), "cosine_min": min(cosines)}
 
 
 def accept_models(model_root, target):

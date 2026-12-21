@@ -58,7 +58,9 @@ class CropTests(TestCase):
         self.assertTrue(cache.get('owner','scene').startswith(b'\xff\xd8'))
         with self.assertRaises(HTTPException):cache.get('other','scene')
         self.assertFalse(cache.status('other')['available'])
-        time.sleep(.06);self.assertEqual(cache.items,{})
+        until=time.monotonic()+3        # the cleanup timer may run late on a busy computer
+        while cache.items and time.monotonic()<until:time.sleep(.01)
+        self.assertEqual(cache.items,{})
         with self.assertRaises(HTTPException):cache.get('owner','scene')
         cache.put('owner',{'scene':np.zeros((50,50,3),np.uint8)});cache.clear()
         self.assertFalse(cache.status('owner')['available'])
