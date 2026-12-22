@@ -78,6 +78,20 @@ it("shows the configured snapshot size and day/night limits without applying a s
   expect(content).not.toContain("המסלול הישן");
   expect(api.mock.calls.some(([path]) => path.endsWith("/use-frigate"))).toBe(false);
 });
+it("shows the actual liveness minimum on HD snapshots without a low resolution warning", async () => {
+  resources["setup/readiness"].data.cameras = [{
+    camera: "Enterance", path: "snapshots", ready: true, notes: ["snapshot_path"], blockers: [],
+    liveness_mode: "required", snapshot_input: { width: 1920, height: 1080, min_face_px: 28,
+      night_min_face_px: 48, minimum_pad_face_px: 64, low_resolution: false },
+  }];
+  await mount(); await click("הגדרה ובדיקה");
+  const content = text(renderer.root);
+  expect(content).toContain("1920×1080");
+  expect(content).toContain("28 פיקסלים ביום ו־48 בלילה");
+  expect(content).toContain("אימות חיות דורש לפחות 64 פיקסלים");
+  expect(content).not.toContain("מקור גילוי חד יותר");
+  expect(api.mock.calls.some(([path]) => path.endsWith("/use-frigate"))).toBe(false);
+});
 it("resolves a camera deep link without restarting whole-site setup", async () => {
   location.hash = "#/setup?camera=nvr_ch1"; await mount();
   expect(text(renderer.root)).toContain("nvr_ch1"); expect(text(renderer.root)).toContain("המשך לתמונה");

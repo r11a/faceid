@@ -29,7 +29,7 @@ from .decision import DecisionAccumulator, DecisionPolicy
 from .quality import measure_face_quality
 from .face_tracks import FaceTracker
 from .subject_association import single_anchor, mutual_assignments, overlapping_indices, usable_faces
-from .liveness import MIN_PAD_FACE_PX, qualified_live_consensus
+from .liveness import LivenessDetector, MIN_PAD_FACE_PX, qualified_live_consensus
 from .clip_analyzer import ClipAnalyzer
 from .presence import RecognitionSessionTracker
 from .frigate_api import fetch_anchor, TRANSIENT_ANCHOR, ANCHOR_RETRY_SECONDS
@@ -692,7 +692,8 @@ class EventProcessor:
     _native_stages = ("native_live_to_recognition", "native_detection_to_recognition",
                       "native_quality_to_recognition", "native_candidate_to_recognition",
                       "native_rebound_to_recognition", "native_first_quality_to_recognition",
-                      "native_usable_to_recognition", "native_detection_to_candidate")
+                      "native_usable_to_recognition", "native_detection_to_candidate",
+                      "native_continuous_to_recognition")
     _frame_metrics = ("wait", "detect_wait", "embed_wait", "detect", "embed", "age")
 
     def _sample_window(self, camera):
@@ -765,7 +766,7 @@ class EventProcessor:
                 return None
             approach = detection - candidate if detection is not None and candidate is not None else None
             row = (elapsed, detection, quality, candidate, rebound, since_first("first_seen_quality_offset"),
-                   since_first("first_usable_offset"), approach)
+                   since_first("first_usable_offset"), approach, since_first("continuous_usable_offset"))
             timings = zip(self._native_stages, row)
             camera = st["camera"]
             with self._timing_lock:
@@ -1359,7 +1360,8 @@ class EventProcessor:
             capture_emit(self, eid, st['camera'], 'archive_fallback', source=source,
                          reason='snapshot_without_live_access_proof',
                          event_ended=bool(st.get('ended') or st.get('end_time')))
-        fingerprint = hashlib.sha256(img.tobytes()).hexdigest()
+        # Hash the same BGR bytes without copying each full-resolution snapshot.
+        fingerprint = hashlib.sha256(np.ascontiguousarray(img)).hexdigest()
         if fingerprint == st.get("snapshot_fingerprint") or (live_access and fingerprint in st.get("live_fingerprints", ())):
             timing_frame_wait(self, eid, st, "duplicate_image")
             return
@@ -1802,12 +1804,18 @@ class EventProcessor:
         previous_slug = getattr(st.get('final_decision'), 'slug', '')
         guest_proof_pending = stream and str(previous_slug).startswith('guest:')
         if liveness_service is not None and (liveness_mode != "off" or stream_access or guest_proof_pending):
-            scheduled = (self.engine.liveness_work(liveness_service) if hasattr(self.engine, "liveness_work")
-                         else self.engine.model_work() if hasattr(self.engine, "model_work") else nullcontext())
-            with timing_stage(self, eid, "liveness_with_queue"):
-                with scheduled:
-                    with timing_stage(self, eid, "liveness_inference"):
-                        liveness_frame = liveness_service.analyze(img, face)
+            # Only after subject association. Keep the failed frame in consensus
+            # and the review evidence, without reserving a model for a size check.
+            if (source == "secure_live_snapshot" and liveness_mode == "required"
+                    and isinstance(liveness_service, LivenessDetector)):
+                liveness_frame = liveness_service.reject_undersized(img, face)
+            if not liveness_frame:
+                scheduled = (self.engine.liveness_work(liveness_service) if hasattr(self.engine, "liveness_work")
+                             else self.engine.model_work() if hasattr(self.engine, "model_work") else nullcontext())
+                with timing_stage(self, eid, "liveness_with_queue"):
+                    with scheduled:
+                        with timing_stage(self, eid, "liveness_inference"):
+                            liveness_frame = liveness_service.analyze(img, face)
             capture_emit(self, eid, st['camera'], 'liveness_result', source=source,
                          liveness_state=liveness_frame.get('state'), liveness_score=liveness_frame.get('score'),
                          accepted=liveness_frame.get('live') is True, face_px=liveness_frame.get('face_px'),
@@ -1827,13 +1835,19 @@ class EventProcessor:
                 self._audit_later(self.audit.update_liveness, eid, dict(st["liveness"]), _key=("liveness", eid))
             if liveness_mode == "required" and not st["liveness"]["confirmed"]:
                 state = st["liveness"]["state"]
+                # Consensus stays pending. Report the actual reason and visible
+                # size of this sample rather than a generic pending diagnosis.
+                if (source == "secure_live_snapshot" and state == "pending"
+                        and liveness_frame.get("state") == "insufficient"):
+                    state = "insufficient"
                 st["liveness_blocked"] = True
                 if self.audit:
                     self._audit_later(
                         self.audit.observation,
                         eid, st["attempts"], f"liveness_{state}",
                         det_score=float(face.det_score),
-                        face_px=int(min(face.bbox[2] - face.bbox[0], face.bbox[3] - face.bbox[1])),
+                        face_px=(liveness_frame.get("face_px") if state == "insufficient" else
+                                 int(min(face.bbox[2] - face.bbox[0], face.bbox[3] - face.bbox[1]))),
                         quality=float(quality.score) if quality else 0.0,
                         source=source, ts=time.time(),
                     )

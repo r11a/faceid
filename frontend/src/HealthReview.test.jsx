@@ -70,11 +70,13 @@ describe("actual health contract", () => {
   it("shows full approach time and identifies the subset with restarted evidence", () => {
     const row = { samples: 5, p50_ms: 4145, p95_ms: 4728 };
     resources({health:{performance:{native_live_to_recognition:{Axis:row},
-      native_detection_to_recognition:{Axis:row}, native_rebound_to_recognition:{
+      native_detection_to_recognition:{Axis:row},
+      native_continuous_to_recognition:{Axis:{samples:5, p50_ms:636, p95_ms:1031}},
+      native_rebound_to_recognition:{
         Axis: { samples: 2, p50_ms: 862, p95_ms: 928 }
       }}}, "system-report":{}});
     const html = renderToStaticMarkup(<HealthPage />);
-    for (const value of ["4145 ms", "862 ms", "2 מתוך 5", "חידוש המעקב"]) expect(html).toContain(value);
+    for (const value of ["4145 ms", "862 ms", "2 מתוך 5", "חידוש המעקב", "636 ms", "1031 ms", "הרצף האחרון"]) expect(html).toContain(value);
   });
   it("keeps candidate-to-confirmation separate from the 64 px quality clock", () => {
     const row = { samples: 5, p50_ms: 1500, p95_ms: 2110 };

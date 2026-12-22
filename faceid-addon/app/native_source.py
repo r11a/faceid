@@ -281,13 +281,14 @@ class _Restarted:
 
 class _Person:
     """7.3.0: one door face followed from check to check; `event` is its sighting id."""
-    __slots__ = ('bbox', 'streak', 'last_face', 'last_update', 'event', 'opened', 'checks', 'priority_used',
+    __slots__ = ('bbox', 'streak', 'last_face', 'last_update', 'event', 'opened', 'checks', 'priority_used', 'reacquired',
                  'settled', 'slug', 'compared', 'strange', 'looks', 'rank', 'picture', 'before', 'seen_us', 'replaced')
 
     def __init__(self, bbox, now):
         self.bbox, self.streak, self.last_face, self.last_update, self.event = bbox, 0, now, 0.0, None
         self.opened, self.checks = now, 0
         self.priority_used = self.settled = False
+        self.reacquired = None
         self.before = None  # 7.6.13: in view since before FaceID started (see _Restarted)
         self.slug = None    # whom the pipeline recognized, or sees in the latest picture
         self.compared, self.strange = now, 0
@@ -663,6 +664,9 @@ class Watcher:
     def _start(self, person, box, frame_time, now, image=None):
         self.wakes += 1
         person.opened, person.settled, person.slug, person.replaced = now, False, None, False
+        if self.local_only:
+            # A different walker can open a fresh event on the same box.
+            person.checks, person.priority_used, person.reacquired = 0, False, None
         person.compared, person.strange = now, 0
         person.looks, person.rank, person.picture, person.seen_us = 0, None, None, 0
         self.last_wake = frame_time
@@ -726,12 +730,17 @@ class Watcher:
         return [p for p in self.people if not p.priority_used and self._pending(p)]
 
     def _retry_due(self):
-        if (self.missing_frame or not self._single_frame or len(self.people) != 1
-                or self.last_frame_at is None or not self._gpu_trial()):
+        if (self.missing_frame or self.last_frame_at is None or not self._gpu_trial()
+                or not 0 <= self.source.clock() - self.last_frame_at <= .5):
+            return False
+        # A fresh candidate after a split can need a full scan even with
+        # another walker in view. Never reuse that candidate on another frame.
+        if self.last_frame and any(p.reacquired == self.last_frame and self._pending(p) for p in self.people):
+            return True
+        if not self._single_frame or len(self.people) != 1:
             return False
         state = self._event_state(self.people[0])
-        return (not state.get('done') and state.get('retry_at') == self.last_frame_at
-                and 0 <= self.source.clock() - self.last_frame_at <= .5)
+        return not state.get('done') and state.get('retry_at') == self.last_frame_at
 
     def _confirming(self, candidates=None):
         now = self.source.clock()
@@ -953,6 +962,17 @@ class Watcher:
                 successor = self._approach_successor(record)
             with resource_camera_tag(self.camera):
                 self.source.observations.local_frame(self.camera, self.reader, record, faces)
+            if self._gpu_trial() and record.get('whole_picture', True):
+                for person in self.people:
+                    if person.priority_used and person.reacquired is None and self._pending(person):
+                        state = self._event_state(person)
+                        # Priority was already spent on a previous candidate.
+                        # If this is the first vote since a reset, shorten one
+                        # interval only. No GPU priority, anchor or vote transfer.
+                        if (state.get('frame_key') == self.last_frame and state.get('retry_at') != record['arrived']
+                                and all(o['status'] in ('unknown', 'ambiguous')
+                                        for o in state['decision'].observations[:-1])):
+                            person.reacquired = self.last_frame
             if self._gpu_trial() and len(self.people) == 1 and self._single_frame:
                 if successor and self._pending(self.people[0]):
                     self._approach_frame = self.people[0].event, self.last_frame, successor

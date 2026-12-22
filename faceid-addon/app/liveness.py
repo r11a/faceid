@@ -83,7 +83,7 @@ class LivenessDetector:
             return False
 
     @staticmethod
-    def _crop(image: np.ndarray, bbox, expansion: float = 1.5):
+    def _geometry(image, bbox):
         height, width = image.shape[:2]
         x1, y1, x2, y2 = (float(value) for value in bbox)
         if not all(math.isfinite(value) for value in (x1, y1, x2, y2)) or x2 <= x1 or y2 <= y1:
@@ -91,6 +91,30 @@ class LivenessDetector:
         # Reflected context must never count as captured face detail.
         face_size = int(min(max(0, min(width, x2) - max(0, x1)),
                             max(0, min(height, y2) - max(0, y1))))
+        return (x1, y1, x2, y2), face_size
+
+    @staticmethod
+    def _insufficient(face_px):
+        return {
+            "state": "insufficient", "live": None, "score": None,
+            "face_px": face_px, "message": f"face must be at least {MIN_PAD_FACE_PX}px",
+        }
+
+    def reject_undersized(self, image, face):
+        """Only reject. Disabled/invalid inputs go through normal analyze error handling."""
+        if self.enabled:
+            try:
+                _, size = self._geometry(image, face.bbox)
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                return None
+            if size < MIN_PAD_FACE_PX:
+                return self._insufficient(size)
+        return None
+
+    @classmethod
+    def _crop(cls, image: np.ndarray, bbox, expansion: float = 1.5):
+        height, width = image.shape[:2]
+        (x1, y1, x2, y2), face_size = cls._geometry(image, bbox)
         if face_size < MIN_PAD_FACE_PX:
             return None, face_size
         size = max(1, int(max(x2 - x1, y2 - y1) * expansion))
@@ -134,10 +158,7 @@ class LivenessDetector:
         try:
             crop, face_px = self._crop(image, face.bbox)
             if crop is None:
-                return {
-                    "state": "insufficient", "live": None, "score": None,
-                    "face_px": face_px, "message": f"face must be at least {MIN_PAD_FACE_PX}px",
-                }
+                return self._insufficient(face_px)
             session = self._runtime()
             input_name = session.get_inputs()[0].name
             logits = session.run(None, {input_name: self._preprocess(crop)})[0][0]

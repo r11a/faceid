@@ -990,8 +990,13 @@ def camera_readiness(camera: str, info: dict | None, profile: dict, view: str, b
         day = profile.get("min_face_px")
         facts = {"width": detect.get("width"), "height": detect.get("height"),
                  "min_face_px": day, "night_min_face_px": profile.get("night_min_face_px", day)}
-        if all(type(v) is int and v > 0 for v in facts.values()) and facts["width"] < LOW_RESOLUTION_WIDTH:
-            item["snapshot_input"] = facts
+        if all(type(v) is int and v > 0 for v in facts.values()):
+            low_resolution = facts["width"] < LOW_RESOLUTION_WIDTH
+            if profile.get("liveness_mode") == "required":
+                from .liveness import MIN_PAD_FACE_PX
+                facts.update(minimum_pad_face_px=MIN_PAD_FACE_PX, low_resolution=low_resolution)
+            if low_resolution or "minimum_pad_face_px" in facts:
+                item["snapshot_input"] = facts
     return item
 
 

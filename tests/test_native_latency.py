@@ -714,6 +714,85 @@ class NativeLatencyTests(unittest.TestCase):
         self.assertTrue(self.integration._queue.empty())
         self.p._publish_recognition.assert_not_called()
 
+    def test_reacquired_distant_vote_gets_one_quick_check_without_gpu_priority(self):
+        w = self._gpu_watcher()
+        self.m._quality = lambda *args: replace(self.good, face_px=29)
+        # The original candidate spent the priority turn. A failed follow-up
+        # consumed the normal retry, then another track split on approach.
+        for n, other in enumerate((False, True, False, True, True), 1):
+            self._send(w, n, self.face(n, bbox=[n+20, 12, n+49, 46], other=other))
+            p = w.people[0]
+            state = self.m.sessions[w.active]['st']
+            if n < 5:
+                self.assertFalse(state['done'])
+                self.assertEqual(len(state['decision'].observations), 1)
+            if n <= 2:
+                self.assertEqual(w._priority_candidates(), [p])
+                p.checks, p.priority_used = 5, True
+            elif n == 3:
+                self.assertFalse(w._priority_candidates())
+                self.assertEqual(w.rate(), CONFIRM_FPS)
+                self.assertEqual(w.rate(), CONFIRM_FPS)  # polling must not spend it
+            elif n == 4:
+                self.assertFalse(w._priority_candidates())
+                self.assertEqual(w.rate(), w.fps)
+        self.assertTrue(state['done'])
+        self.assertEqual(state['final_decision'].confirmations, 2)
+        self.assertEqual(w.wakes, 1)
+        self.assertTrue(self.integration._queue.empty())
+        self.p._publish_recognition.assert_not_called()
+
+    def test_replacement_at_same_box_has_a_fresh_sampling_budget(self):
+        w = self._gpu_watcher()
+        self._deliver_local(w, 1, 12)
+        p = w.people[0]
+        p.checks, p.priority_used = 6, True
+        self._deliver_local(w, 2, 12)
+        old = w.active
+        self.assertTrue(self.m.sessions[old]['st']['done'])
+        p.compared = time.monotonic() - 2
+        self.m.compare = Mock(return_value='other')
+        self.gallery.match_candidates.return_value = [('bob','Bob',.92),('other','Other',.1)]
+        self._deliver_local(w, 3, 12)
+        self.assertNotEqual(w.active, old)
+        st = self.m.sessions[w.active]['st']
+        self.assertFalse(st['done'])
+        self.assertEqual(len(st['decision'].observations), 1)
+        self.assertEqual(w._priority_candidates(), [p])
+        self.assertEqual(p.checks, 0)
+        self._deliver_local(w, 4, 12)
+        self.assertEqual(st['best_person'], 'Bob')
+        self.assertTrue(self.integration._queue.empty())
+
+    def test_two_reacquired_walkers_share_one_scan_and_need_independent_confirmations(self):
+        w = self._gpu_watcher()
+        self.gallery.match_candidates.side_effect = lambda emb,limit: (
+            [('a','Alice',.9),('b','Bob',.1)] if emb[0]>emb[1] else [('b','Bob',.9),('a','Alice',.1)])
+        for n in (1, 2, 3):
+            # Same two occupied boxes, incompatible faces after the first frame.
+            # Each new track must start with a single fresh vote.
+            self._send(w, n, self.face(n, bbox=[20,15,80,95], other=n>1),
+                       self.face(n, bbox=[270,15,330,95], other=n==1))
+            if n == 1:
+                self.assertEqual(len(w._priority_candidates()), 2)
+                for p in w.people:
+                    p.checks, p.priority_used = 5, True
+            if n == 2:
+                self.assertFalse(w._priority_candidates())
+                self.assertTrue(w._retry_due())
+                self.assertEqual(w.rate(), CONFIRM_FPS)
+                for p in w.people:
+                    st = self.m.sessions[p.event]['st']
+                    self.assertFalse(st['done'])
+                    self.assertEqual(len(st['decision'].observations), 1)
+                w.source.clock = lambda: w.last_frame_at + .51
+                self.assertFalse(w._retry_due())
+                w.source.clock = time.monotonic
+        self.assertEqual([self.m.sessions[p.event]['st']['best_person'] for p in w.people], ['Bob','Alice'])
+        self.assertFalse(w._retry_due())
+        self.assertTrue(self.integration._queue.empty())
+        self.p._publish_recognition.assert_not_called()
+
     def test_confirmation_without_mqtt_preserves_access_submission(self):
         self.use_native()
         self.m.online = False

@@ -1,3 +1,11 @@
+## 7.9.4 - Tracking continuity and camera input checks
+
+- Restore the local sampling budget when a new walker occupies the same position. Give a fresh candidate after a tracking interruption one bounded follow-up check. Identity evidence, liveness and admission checks remain independent.
+- Show time from the start of the last uninterrupted series of usable faces alongside the full approach and confirmation times.
+- Show the existing minimum live face size on cameras using required liveness. Reject undersized secure snapshots before scheduling model work and record the visible face size. Avoid an extra copy when hashing full-resolution frames.
+- Link adjacent Frigate recording slots during review when the confirmation is next to an unmatched slot. Check each recording before labeling a passage. No automatic transfer of identity or review labels.
+- Camera input resolution is managed in Frigate. This update does not change external camera configuration, liveness requirements, thresholds, or door permissions.
+
 ## 7.9.3 - Frigate recording review and passage accuracy
 
 - Administrators can review Frigate person events or the retained recordings in short time slots from the recognition monitor. Compare same-camera recognition times, mark several people in one clip, count correct entries, misses and wrong identities, or exclude exits and duplicate passages. A missing match is a review candidate only. Counts are scoped to the selected source and period.

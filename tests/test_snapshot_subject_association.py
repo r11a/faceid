@@ -129,6 +129,51 @@ class SnapshotAttributionTests(unittest.TestCase):
         self.assertEqual(self.st['liveness_history'], [])  # anchor is not evidence
         self.assertEqual(self.p.engine.embed_face.call_count, 3)
 
+    def test_required_snapshot_below_pad_floor_still_binds_subject_and_retains_feedback(self):
+        del self.p._process_face
+        self.p.liveness = LivenessDetector()
+        self.p.liveness._runtime = Mock(side_effect=AssertionError("no PAD inference"))
+        self.p.engine.liveness_work = Mock(side_effect=AssertionError("no model reservation"))
+        self.p.audit = Mock()
+        self.p._audit_later = lambda fn, *args, _key=None, **kwargs: fn(*args, **kwargs)
+        self.p.gallery = Mock()
+        self.p.access1.enqueue = Mock()
+        # Integer endpoint subtraction yields 64, but fewer than 64 real
+        # pixels are visible. A clipped face must be rejected identically.
+        for box in ((.9, 0, 64.1, 80), (-20, 0, 63.75, 80)):
+            self.run_frame(faces=[face(box=box)])
+        self.assertEqual(self.st["snapshot_association_reason"], "association_established")
+        self.assertTrue(self.st["liveness_blocked"])
+        self.assertFalse(self.st["liveness"]["confirmed"])
+        self.assertEqual(self.st["liveness"]["live_frames"], 0)
+        self.assertEqual(self.st["liveness_history"][-1]["state"], "insufficient")
+        self.p.frigate.association_frame.assert_called_once()
+        self.p.engine.liveness_work.assert_not_called()
+        self.p.liveness._runtime.assert_not_called()
+        self.p.gallery.match_candidates.assert_not_called()
+        self.p.access1.enqueue.assert_not_called()
+        self.assertTrue(self.p.audit.save_evidence.called)
+        observation = self.p.audit.observation.call_args
+        self.assertEqual(observation.args[2], "liveness_insufficient")
+        self.assertEqual(observation.kwargs["face_px"], 63)
+
+    def test_exact_pad_floor_uses_scheduled_inference_and_collects_only_one_live_frame(self):
+        from contextlib import nullcontext
+        del self.p._process_face
+        self.p.liveness = LivenessDetector()
+        self.p.liveness.analyze = Mock(return_value={"state":"live", "live":True, "score":.91, "face_px":64})
+        self.p.engine.liveness_work = Mock(return_value=nullcontext())
+        self.p.access1.enqueue = Mock()
+        self.p.gallery = Mock()
+        self.p.gallery.match_candidates.return_value = [("subject", "Subject", .8)]
+        self.p.gallery.match_ignored_detail.return_value = (0, None, None)
+        self.run_frame(faces=[face(box=(0, 0, 64, 80))])
+        self.p.engine.liveness_work.assert_called_once_with(self.p.liveness)
+        self.p.liveness.analyze.assert_called_once()
+        self.assertEqual(self.st["liveness"]["live_frames"], 1)
+        self.assertFalse(self.st["liveness"]["confirmed"])
+        self.p.access1.enqueue.assert_not_called()
+
     def test_cached_anchor_and_detector_order_are_stable(self):
         subject = face()
         bystander = face((0, 1, 0), (200, 0, 280, 80))

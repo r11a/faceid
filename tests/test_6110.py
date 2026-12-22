@@ -52,6 +52,15 @@ class ReadinessTest(unittest.TestCase):
         self.assertEqual(item["blockers"], ["trust_off"])
         self.assertFalse(item["proposal"]["approve_view"])
 
+    def test_required_liveness_size_remains_visible_on_hd_detect_input(self):
+        from app.liveness import MIN_PAD_FACE_PX
+        info = {**FRIGATE_INFO, "detect": {"width": 1920, "height": 1080}}
+        item = ready({"liveness_mode": "required", "min_face_px": 28, "night_min_face_px": 48}, info)
+        self.assertEqual(item["snapshot_input"]["minimum_pad_face_px"], MIN_PAD_FACE_PX)
+        self.assertFalse(item["snapshot_input"]["low_resolution"])
+        self.assertEqual(item["snapshot_input"]["min_face_px"], 28)
+        self.assertNotIn("snapshot_input", ready({"liveness_mode":"local_only", "min_face_px":28}, info))
+
     def test_stream_without_box_needs_frigate_snapshots(self):
         stream = {"observation_source": "frigate_restream", "trust_local_video_network": True}
         self.assertEqual(ready(stream)["notes"], ["anchor_only"])
@@ -201,12 +210,16 @@ class ReadinessApiTest(unittest.TestCase):
         profile = self.profiles.get("front")
         config = self.frigate.config.return_value["cameras"]["front"]
         before = self.front()
+        self.assertEqual(before.pop("snapshot_input"), {
+            "width": 1280, "height": 720, "min_face_px": 24, "night_min_face_px": 48,
+            "minimum_pad_face_px": 64, "low_resolution": False})
         config["detect"] = {"width": 320, "height": 240}
         with patch.object(setup, "probe_stream") as probe:
             item = self.front()
         probe.assert_not_called()
         self.assertEqual(item.pop("snapshot_input"), {
-            "width": 320, "height": 240, "min_face_px": 24, "night_min_face_px": 48})
+            "width": 320, "height": 240, "min_face_px": 24, "night_min_face_px": 48,
+            "minimum_pad_face_px": 64, "low_resolution": True})
         self.assertEqual(item, before)
         self.assertEqual(self.profiles.get("front"), profile)
 
