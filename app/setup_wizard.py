@@ -979,10 +979,20 @@ def camera_readiness(camera: str, info: dict | None, profile: dict, view: str, b
     if (not direct and restream and source in ("snapshots", "frigate_restream")
             and (source == "snapshots" or not trust or approve)):
         proposal = {"source": "frigate_restream", "restream": restream, "trust": True, "approve_view": approve}
-    return {"camera": camera, "path": path, "source": source, "restream": restream, "trust": trust,
+    item = {"camera": camera, "path": path, "source": source, "restream": restream, "trust": trust,
             "view": view, "liveness_mode": profile.get("liveness_mode"), "door": is_door(profile),
             "blockers": blockers, "notes": notes, "proposal": proposal, "proven": bool(proven),
             "ready": not blockers}
+    # The live event snapshot uses Frigate's detect pixels, even when a
+    # higher-resolution recording exists. Reuse discovery without probing.
+    if path == "snapshots" and not native and not blockers and profile.get("recognition_mode", "event") == "event":
+        detect = (info or {}).get("detect") or {}
+        day = profile.get("min_face_px")
+        facts = {"width": detect.get("width"), "height": detect.get("height"),
+                 "min_face_px": day, "night_min_face_px": profile.get("night_min_face_px", day)}
+        if all(type(v) is int and v > 0 for v in facts.values()) and facts["width"] < LOW_RESOLUTION_WIDTH:
+            item["snapshot_input"] = facts
+    return item
 
 
 def finish_check(cameras: list, persons: dict) -> dict:

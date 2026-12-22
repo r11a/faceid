@@ -64,6 +64,20 @@ it("opens one camera journey from the camera list", async () => {
   expect(navigate).toHaveBeenCalledWith("setup?camera=Enterance");
   expect(text(renderer.root)).toContain("מה התפקיד של המצלמה?");
 });
+it("shows the configured snapshot size and day/night limits without applying a stream", async () => {
+  resources["setup/readiness"].data.cameras = [{
+    camera: "Enterance", path: "snapshots", restream: "Enterance", ready: true, notes: ["snapshot_path"], blockers: [],
+    snapshot_input: { width: 320, height: 240, min_face_px: 24, night_min_face_px: 48 },
+  }];
+  await mount(); await click("הגדרה ובדיקה");
+  const content = text(renderer.root);
+  expect(content).toContain("320×240");
+  expect(content).toContain("24 פיקסלים ביום ו־48 בלילה");
+  expect(content).toContain("מקור גילוי חד יותר");
+  expect(content).toContain("יחס התמונה של הזרם הראשי");
+  expect(content).not.toContain("המסלול הישן");
+  expect(api.mock.calls.some(([path]) => path.endsWith("/use-frigate"))).toBe(false);
+});
 it("resolves a camera deep link without restarting whole-site setup", async () => {
   location.hash = "#/setup?camera=nvr_ch1"; await mount();
   expect(text(renderer.root)).toContain("nvr_ch1"); expect(text(renderer.root)).toContain("המשך לתמונה");

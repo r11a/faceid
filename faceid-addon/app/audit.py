@@ -30,7 +30,8 @@ def _visit_visible(date_to: bool = False, *, passages: bool = False) -> str:
     newer = ("COALESCE(n.start_ts,n.updated_ts)>COALESCE(events.start_ts,events.updated_ts) OR "
              "(COALESCE(n.start_ts,n.updated_ts)=COALESCE(events.start_ts,events.updated_ts) "
              "AND n.event_id>events.event_id)")
-    bound = " AND COALESCE(n.start_ts,n.updated_ts)<=?" if date_to else ""
+    cutoff = " AND COALESCE(n.start_ts,n.updated_ts)<=?" if date_to else ""
+    bound, overlap = cutoff, ""
     if passages:
         # A long track may contain several shorter ones. Look at the
         # furthest end reached so far within this person's camera visit.
@@ -43,9 +44,23 @@ def _visit_visible(date_to: bool = False, *, passages: bool = False) -> str:
                   " AND p.camera=events.camera AND p.person=events.person"
                   f" AND {_visit_member('p')}"
                   " AND COALESCE(p.start_ts,p.updated_ts)<=COALESCE(events.start_ts,events.updated_ts)),0))")
+        # A native track can resume under a new visit ID while the old track
+        # is closing. Collapse only actual overlap in personal history. No
+        # grace period across visits, no changes to evidence or access. Keep
+        # expression bounds on both sides for an events_wall_time range scan.
+        overlap = (
+            " AND NOT (events.event_id GLOB 'native-*' AND events.start_ts IS NOT NULL"
+            " AND events.end_ts IS NOT NULL AND events.camera!=''"
+            " AND events.ground_truth IS NULL AND EXISTS (SELECT 1 FROM events n"
+            " WHERE COALESCE(n.start_ts,n.updated_ts)>=COALESCE(events.start_ts,events.updated_ts)"
+            " AND COALESCE(n.start_ts,n.updated_ts)<COALESCE(events.end_ts,0)"
+            " AND n.start_ts IS NOT NULL"
+            f" AND ({newer}){cutoff} AND n.camera=events.camera AND n.person=events.person"
+            " AND n.event_id GLOB 'native-*' AND n.ground_truth IS NULL"
+            f" AND n.visit_event_id!=events.visit_event_id AND {_visit_member('n')}))")
     return (f"(CASE WHEN {_visit_member('events')} THEN NOT EXISTS (SELECT 1 FROM events n "
             f"WHERE n.visit_event_id=events.visit_event_id AND {_visit_member('n')} "
-            f"AND ({newer}){bound}) "
+            f"AND ({newer}){bound}){overlap} "
             "ELSE (COALESCE(events.occurrence,'')!='presence_update' "
             "OR events.visit_event_id IS NOT NULL) END)")
 
@@ -288,6 +303,10 @@ class AuditStore:
                 );
                 CREATE INDEX IF NOT EXISTS observations_event_idx
                     ON observations(event_id, id);
+                CREATE TABLE IF NOT EXISTS entry_reviews (
+                    camera TEXT NOT NULL, clip_id TEXT NOT NULL, start_ts REAL NOT NULL,
+                    labels TEXT NOT NULL, PRIMARY KEY(camera, clip_id)
+                );
                 CREATE TABLE IF NOT EXISTS scenarios (
                     scenario_id TEXT PRIMARY KEY,
                     start_ts REAL NOT NULL,
@@ -560,6 +579,37 @@ class AuditStore:
         with self._lock, self._connection() as con:
             con.execute("UPDATE events SET sighting_last_us=? WHERE event_id=?", (last_us, event_id))
 
+    def entry_review_data(self, camera, after, before, keys):
+        """One read-only snapshot, independent of the history writer and gallery."""
+        with self._connection() as con:
+            con.row_factory = sqlite3.Row
+            labels = {row["clip_id"]: row["labels"].split(",") for row in con.execute(
+                f"SELECT clip_id, labels FROM entry_reviews WHERE camera=? AND clip_id IN "
+                f"({','.join('?' for _ in keys)})", (camera, *keys))}
+            # Match the first confirmation, not the start of a long-lived track.
+            # No proposed identities and no later manual corrections as predictions.
+            rows = con.execute("""
+                SELECT event_id, status, CASE WHEN status='recognized' THEN person END person,
+                       CASE WHEN status='recognized' THEN COALESCE(recognition_ts,
+                          (SELECT ts FROM observations WHERE event_id=events.event_id
+                           AND status='recognized' ORDER BY id LIMIT 1), start_ts)
+                       ELSE start_ts END ts
+                FROM events WHERE camera=? AND COALESCE(start_ts,updated_ts) < ?
+                  AND (COALESCE(start_ts,updated_ts) >= ? OR end_ts >= ? OR end_ts IS NULL)
+                  AND status NOT IN ('ignored','processing')
+                """, (camera, before, after, after))
+            return labels, sorted((dict(row) for row in rows if row["ts"] is not None
+                                   and after <= row["ts"] < before), key=lambda r: r["ts"])
+
+    def save_entry_review(self, camera, clip_id, start_ts, labels):
+        """Only outcome labels. Never feed the access, learning or recognition paths."""
+        with self._lock, self._connection() as con:
+            if labels:
+                con.execute("INSERT OR REPLACE INTO entry_reviews(camera,clip_id,start_ts,labels) "
+                            "VALUES(?,?,?,?)", (camera, clip_id, start_ts, ",".join(labels)))
+            else:
+                con.execute("DELETE FROM entry_reviews WHERE camera=? AND clip_id=?", (camera, clip_id))
+
     def prune(self, retention_days: int):
         if retention_days <= 0:
             return
@@ -590,6 +640,7 @@ class AuditStore:
                 (cutoff,),
             )
             con.execute("DELETE FROM scenarios WHERE end_ts < ?", (cutoff,))
+            con.execute("DELETE FROM entry_reviews WHERE start_ts < ?", (cutoff,))
             if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recognition_alerts'").fetchone():
                 con.execute("DELETE FROM recognition_alerts WHERE ts < ?", (cutoff,))
             if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='face_samples'").fetchone():
@@ -658,6 +709,8 @@ class AuditStore:
             clauses.append(_visit_visible(date_to is not None, passages=passages))
             if date_to is not None:
                 params.append(float(date_to))
+                if passages:
+                    params.append(float(date_to))
         if confirmed_identity and status == "recognized":
             clauses.append(f"({identity}) IS NOT NULL")
         elif confirmed_identity and status == "unknown":
@@ -788,11 +841,29 @@ class AuditStore:
         with self._connection() as con:
             con.row_factory = sqlite3.Row
             event = con.execute(
-                "SELECT event_id, camera, start_ts, end_ts, status, recognition_ts "
+                "SELECT event_id, camera, start_ts, end_ts, status, recognition_ts, picture_ts "
                 "FROM events WHERE event_id=?",
                 (event_id,),
             ).fetchone()
-            return dict(event) if event is not None else None
+            if event is None:
+                return None
+            result = dict(event)
+            # Long native tracks can be confirmed well after the first minute.
+            # The indexed observation time is a playback hint only. Never write
+            # it back as a recognition, capture timestamp or access proof.
+            if (event_id.startswith("native-") and result["status"] == "recognized"
+                    and result["recognition_ts"] is None and result["picture_ts"] is None
+                    and isinstance(result["start_ts"], (int, float))):
+                start = result["start_ts"]
+                end = result["end_ts"] if result["end_ts"] is not None else time.time()
+                if isinstance(end, (int, float)) and end - start > 60:
+                    row = con.execute(
+                        "SELECT ts FROM observations WHERE event_id=? AND status='recognized' "
+                        "AND ts BETWEEN ? AND ? ORDER BY id LIMIT 1", (event_id, start, end)
+                    ).fetchone()
+                    if row is not None:
+                        result["playback_ts"] = row["ts"]
+            return result
 
     def event_detail(self, event_id: str):
         with self._lock, self._connection() as con:

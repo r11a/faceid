@@ -13,6 +13,7 @@ import threading
 import time
 from pathlib import Path
 
+from .event_sources import is_local_sighting
 from .frigate_api import sighting_recording_path
 
 log = logging.getLogger("faceid.media")
@@ -37,10 +38,14 @@ class EventMediaStore:
 
     def _path(self, event_id: str) -> Path:
         cache_key = event_id
-        if event_id.startswith("faceid-") and self.metadata_resolver:
+        if is_local_sighting(event_id) and self.metadata_resolver:
             metadata = self.metadata_resolver(event_id)
             if metadata and metadata.get("recognition_ts") is not None:
                 cache_key = f"{event_id}:recognition:{metadata['recognition_ts']}"
+            if metadata and event_id.startswith("native-"):
+                # A cached preview from an open track must not mask its final interval.
+                cache_key += f":{metadata.get('camera')}:{metadata.get('start_ts')}:{metadata.get('end_ts')}"
+                cache_key += f":{metadata.get('picture_ts')}:{metadata.get('playback_ts')}"
         digest = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()
         return self.cache_dir / f"{digest}.mp4"
 
@@ -97,7 +102,7 @@ class EventMediaStore:
                 temporary.unlink(missing_ok=True)
                 try:
                     kwargs = {}
-                    if event_id.startswith("faceid-"):
+                    if is_local_sighting(event_id):
                         metadata = self.metadata_resolver(event_id) if self.metadata_resolver else None
                         if sighting_recording_path(metadata) is None:
                             return None
@@ -120,7 +125,7 @@ class EventMediaStore:
     def status(self, event_id: str) -> dict:
         path = self._path(event_id)
         cached = self._valid_mp4(path)
-        if event_id.startswith("faceid-"):
+        if is_local_sighting(event_id):
             metadata = self.metadata_resolver(event_id) if self.metadata_resolver else None
             return {
                 "cached": cached, "has_clip": False,

@@ -1,3 +1,11 @@
+## 7.9.3 - Frigate recording review and passage accuracy
+
+- Administrators can review Frigate person events or the retained recordings in short time slots from the recognition monitor. Compare same-camera recognition times, mark several people in one clip, count correct entries, misses and wrong identities, or exclude exits and duplicate passages. A missing match is a review candidate only. Counts are scoped to the selected source and period.
+- Review labels follow audit retention. They do not train the gallery, trigger access requests or change recognition. Video is streamed on demand. No additional continuous reader or inference process is started.
+- Open recordings from native FaceID activity by camera and time, including older long tracks. Save selected picture and confirmation timestamps separately. Personal history groups overlapping native tracks across visit IDs and preserves the original audit events.
+- Record the real input source and measured face size on rejected frames. Setup flags low-resolution Frigate snapshot inputs. Camera trust, recognition thresholds, liveness requirements, GPU settings and door policies remain unchanged.
+- Validate the complete gzip trailer before restoring a backup. The standalone version identifier remains unchanged.
+
 ## 7.9.2 - Merge overlapping tracks in SMART history
 
 - Group overlapping confirmations for the same person, camera and visit before pagination, even when their start times differ by more than three seconds. An actual return after the overlap can still appear separately.

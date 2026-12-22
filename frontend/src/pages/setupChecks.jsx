@@ -50,10 +50,13 @@ const fix = (text, camera) => text.replaceAll("{camera}", camera);
 /** 6.11.0: whether the camera can recognize as configured, and how to fix it. */
 export function ReadinessLines({ item }) {
   if (!item) return null;
+  const snapshot = item.path === "snapshots" && item.snapshot_input;
   return <div className="evidence-list">
     <small><b>{item.ready ? "✓ הגדרות הזיהוי תקינות" : "✗ נדרשת השלמת הגדרה"}</b> · {PATHS[item.path] || item.path}{item.restream && item.path !== "snapshots" ? ` (${item.restream})` : ""}{item.liveness_mode ? ` · בדיקת אדם חי: ${LIVENESS[item.liveness_mode] || item.liveness_mode}` : ""}</small>
     {item.blockers.map(code => <small key={code}>⚠ <b>{(BLOCKERS[code] || [code])[0]}</b>{BLOCKERS[code] ? ` · תיקון: ${fix(BLOCKERS[code][1], item.camera)}` : ""}</small>)}
-    {item.notes.map(code => <small key={code}>ℹ {READY_NOTES[code] || code}</small>)}
+    {item.notes.map(code => code === "snapshot_path" && snapshot
+      ? <small key={code}>⚠ רזולוציית הגילוי ב־Frigate היא <bdi dir="ltr">{snapshot.width}×{snapshot.height}</bdi>. גודל הפנים המזערי הוא {snapshot.min_face_px} פיקסלים ביום ו־{snapshot.night_min_face_px} בלילה. אם הפנים קטנות מדי, בדקו מקור גילוי חד יותר{item.restream && " שתואם לזווית וליחס התמונה של הזרם הראשי"}.</small>
+      : <small key={code}>ℹ {READY_NOTES[code] || code}</small>)}
   </div>;
 }
 

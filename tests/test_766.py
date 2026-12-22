@@ -55,14 +55,27 @@ class VisitTests(unittest.TestCase):
         return items
 
     def test_a_walking_person_keeps_one_event_and_one_proof(self):
+        # Match the 100 ms PTS step in see(). CPU speed and the Windows
+        # clock resolution must not decide whether two samples are distinct.
+        clock = time.monotonic()
+        wall = time.time() - clock
+        for target, value in [('time.monotonic', lambda: clock), ('time.time', lambda: wall + clock)]:
+            patcher = patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.m.native.clock, self.m.native.wall = time.monotonic, time.time
         w = self.door()
         live = {'state': 'live', 'live': True, 'score': .9, 'face_px': 80}
         self.p.liveness.analyze.return_value = {**live, 'state': 'spoof', 'live': False}
         session = self.open_event(w, 20)
         for step in range(1, 9):                 # 90 px between two checks of a 40 px face
+            clock += .1
             if step == 6:
                 self.p.liveness.analyze.return_value = live
             self.see(w, 20 + 90 * step)
+            if step < 8:
+                self.assertFalse(session['st']['done'])
+                self.assertTrue(self.integration._queue.empty())
         self.assertEqual(w.wakes, 1)
         self.assertEqual(list(self.m.sessions), [session['eid']])
         self.assertTrue(session['st']['done'])

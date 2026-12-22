@@ -59,6 +59,27 @@ class ImageDeliveryTests(unittest.TestCase):
         corrected = self.client.get(separate.replace('Alex', 'Sam')).json()['events']
         self.assertEqual([(r['event_id'],r['score']) for r in corrected], [('d', None)])
 
+    def test_native_overlap_across_visit_ids_is_grouped_only_in_person_history(self):
+        for eid, camera, start, end in [
+            ('native-a', 'Axis', 10., 17.2), ('native-b', 'Axis', 17., 26.),
+            ('native-c', 'Axis', 26.1, 31.), ('native-d', 'Face', 29., 33.),
+            ('frigate-e', 'Face', 30., 34.),
+        ]:
+            self.audit.start_event(eid, camera, start)
+            self.audit.finalize(eid, 'recognized', person='Alex', end_ts=end,
+                                occurrence='arrival', visit_event_id=eid)
+        url = '/api/activity?wall=true&status=recognized&person=Alex'
+        def ids(suffix=''):
+            return [r['event_id'] for r in self.client.get(url + suffix).json()['events']]
+        self.assertEqual(len(ids()), 5)
+        separate = '&include_presence_updates=true'
+        self.assertEqual(ids(separate), ['frigate-e', 'native-d', 'native-c', 'native-b'])
+        self.assertEqual(ids(separate + '&date_to=16'), ['native-a'])
+        self.assertEqual(ids(separate + '&limit=2&offset=2'), ['native-c', 'native-b'])
+        self.assertEqual(len(self.client.get('/api/activity?include_presence_updates=true').json()['events']), 5)
+        self.audit.set_ground_truth('native-b', 'Sam')
+        self.assertEqual(ids(separate)[-1], 'native-a')
+
     def test_person_history_merges_overlaps_but_preserves_a_return_after_exit(self):
         for eid, start, end in [('first', 10, 15.2), ('split', 13.6, 17.4),
                                 ('return', 18, 40), ('inside', 24, 25), ('last', 34, 36)]:

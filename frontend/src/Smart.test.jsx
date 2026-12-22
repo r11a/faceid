@@ -4,15 +4,15 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LiveGallery, lastRoute, matchLabel } from "./pages/LiveGallery.jsx";
 import { MonitorPage } from "./pages/Monitor.jsx";
 
-const fixtures = vi.hoisted(()=>({ rows:[], test:{}, setup:vi.fn(), reload:vi.fn() }));
-vi.mock("./api.js",()=>({assetUrl:s=>s, query:vi.fn(args=>new URLSearchParams(args).toString())}));
+const fixtures = vi.hoisted(()=>({ rows:[], test:{}, setup:vi.fn(), reload:vi.fn(), api:vi.fn(), review:vi.fn() }));
+vi.mock("./api.js",()=>({api:fixtures.api,assetUrl:s=>s, query:vi.fn(args=>new URLSearchParams(args).toString())}));
 import { query } from "./api.js";
 vi.mock("./pages/Daily.jsx",()=>({EventModal:"event-modal"}));
 vi.mock("./pages/Setup.jsx",()=>({setupApi:fixtures.setup}));
 vi.mock("./hooks.js",()=>({
   eventImageUrl:(row,options)=>row.event_id+(options.tile?"-tile":""),
   useImageRetry:url=>({url}),
-  useResource:(path)=>({reload:fixtures.reload,data:path==="setup/walk-test"?fixtures.test:
+  useResource:(path)=>({reload:fixtures.reload,data:path.startsWith("entry-review?")?fixtures.review(path):path==="setup/walk-test"?fixtures.test:
     path.startsWith("acquisition-")?{cameras:["Door"],active:[],recent:[{event_id:"abc",camera:"Door",samples:2,timeline:[{stage:"qualifying_sample",elapsed_ms:85}]}]}:
     {events:fixtures.rows,cameras:["Door","Lobby"]}})
 }));
@@ -82,4 +82,68 @@ it("only stops the selected walk by its original start time", async()=>{
   await mount(<MonitorPage/>);
   await click("סיום בדיקה");
   expect(fixtures.setup).toHaveBeenCalledWith("walk-test/stop",{camera:"Door",started_at:55});
+});
+
+const admin = {data:{enforced:true, role:"admin"}};
+const change = async (label,value)=>act(()=>renderer.root.findByProps({"aria-label":label}).props.onChange({target:{value}}));
+const clip = {id:"test:1",start_ts:100,end_ts:130,has_clip:false,matches:[],label:null};
+const review = async events=>{
+  fixtures.review.mockReturnValue({events,summary:{entries:0,correct:0,missed:0,wrong:0,unknown:0,reviewed:0,unmatched:1}});
+  await mount(<MonitorPage session={admin}/>);
+  expect(fixtures.review).not.toHaveBeenCalled();
+  await click("כניסות מהקלטות");
+};
+
+it("keeps recording review private to admins and never loads clips in the background",async()=>{
+  await mount(<MonitorPage session={{data:{enforced:true,role:"viewer",tabs:["monitor"]}}}/>);
+  expect(button("כניסות מהקלטות")).toBeUndefined();
+  expect(fixtures.review).not.toHaveBeenCalled();
+  expect(renderer.root.findAllByType("video")).toHaveLength(0);
+});
+it("reviews a recording without a FaceID event and counts explicit entries only",async()=>{
+  await review([clip]);
+  await change("מקור הבדיקה","recordings");
+  const url=new URL(fixtures.review.mock.lastCall[0],"https://example.invalid");
+  expect(url.searchParams.get("recordings")).toBe("true");
+  expect(+url.searchParams.get("before")-url.searchParams.get("after")).toBe(1800);
+  expect(+url.searchParams.get("before")%30).toBe(0);
+  expect(renderer.root.findByType("video").props).toMatchObject({preload:"none",src:"api/entry-review/test%3A1/clip?camera=Door"});
+  expect(renderer.root.findByProps({value:"correct"}).props.disabled).toBe(true);
+  expect(fixtures.api).not.toHaveBeenCalled();
+  await change("סיווג 1","missed");
+  await click("אדם נוסף");
+  await change("סיווג 2","unknown");
+  await click("שמירת הסיווג");
+  expect(fixtures.api).toHaveBeenCalledWith("entry-review/test%3A1?camera=Door",expect.objectContaining({
+    method:"POST", headers:expect.objectContaining({"X-FaceID-Setup":"1"}),
+    body:JSON.stringify({label:"missed",extra_labels:["unknown"]})
+  }));
+  expect(fixtures.reload).toHaveBeenCalled();
+  expect(fixtures.setup).not.toHaveBeenCalled();
+});
+it("isolates recording classes from matched labels and allows clearing a previous review",async()=>{
+  await review([{...clip,label:"correct",matches:[{ts:102,event_id:"local",person:"Anna",status:"recognized"}]}]);
+  expect(words(renderer.root)).toContain("Anna");
+  expect(renderer.root.findByProps({value:"correct"}).props.disabled).toBe(false);
+  await click("ביטול הסיווג");
+  expect(fixtures.api).toHaveBeenCalledWith(expect.any(String),expect.objectContaining({
+    body:JSON.stringify({label:"clear",extra_labels:[]})
+  }));
+  await click("כניסות מהקלטות");
+  expect(renderer.root.findAllByType("video")).toHaveLength(0);
+});
+it("shows recording gaps, guards proposed names and leaves failures unclassified",async()=>{
+  await review([{...clip,coverage_seconds:12,matches_truncated:true,matches:[{ts:101,event_id:"uncertain",status:"ambiguous",person:"NotConfirmed"}]}]);
+  expect(words(renderer.root)).toContain("נשמרו 12 מתוך 30 שניות");
+  expect(words(renderer.root)).toContain("רק חלק מאירועי FaceID");
+  expect(words(renderer.root)).not.toContain("NotConfirmed");
+  expect(renderer.root.findByProps({value:"wrong"}).props.disabled).toBe(true);
+  await act(()=>renderer.root.findByType("video").props.onError());
+  expect(words(renderer.root)).toContain("ההקלטה אינה זמינה");
+  expect(fixtures.api).not.toHaveBeenCalled();
+  await change("סיווג 1","unclear");
+  fixtures.api.mockRejectedValueOnce(new Error("יש לרענן את רשימת ההקלטות"));
+  await click("שמירת הסיווג");
+  expect(words(renderer.root)).toContain("יש לרענן את רשימת ההקלטות");
+  expect(fixtures.reload).not.toHaveBeenCalled();
 });

@@ -132,7 +132,7 @@ class CpuEfficiencyTests(unittest.TestCase):
         face = SimpleNamespace(bbox=np.array([0, 0, 80, 80]), det_score=.99)
         p.engine.detect_faces = Mock(return_value=[face])
         p.engine.embed_face = Mock()
-        with patch('app.mqtt_listener.measure_face_quality', return_value=SimpleNamespace(usable=False, score=.1)):
+        with patch('app.mqtt_listener.measure_face_quality', return_value=SimpleNamespace(usable=False, score=.1, face_px=80)):
             p._process('e')
         p.engine.detect_faces.assert_called_once()
         p.engine.faces.assert_not_called()
