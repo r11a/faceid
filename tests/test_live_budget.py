@@ -70,6 +70,19 @@ class LiveBudgetTests(unittest.TestCase):
         self.assertEqual(d["cameras"]["Axis"]["confirmation"]["blocked_by_ms"], {"embed@Face":34})
         self.assertEqual(d["overlap"], {"enabled":True,"pairs":9})
 
+    def test_last_continuous_evidence_keeps_the_full_approach_clock(self):
+        st = dict(native_event=True, direct_local=True, camera="Axis", mqtt_received_monotonic=10.,
+                  confirmed_monotonic=22., detection_lead=1., first_usable_offset=.1,
+                  continuous_usable_offset=11.25)
+        self.p._record_recognition_timing("first", st, STREAM_SOURCE, True)
+        report = self.p.performance()
+        self.assertEqual(report["native_detection_to_recognition"]["Axis"]["p50_ms"], 13000)
+        self.assertEqual(report["native_usable_to_recognition"]["Axis"]["p50_ms"], 11900)
+        self.assertEqual(report["native_continuous_to_recognition"]["Axis"]["p50_ms"], 750)
+        self.p._record_recognition_timing("future", dict(st, continuous_usable_offset=14.), STREAM_SOURCE, True)
+        self.p._record_recognition_timing("other", dict(st, direct_local=False), STREAM_SOURCE, True)
+        self.assertEqual(self.p.performance()["native_continuous_to_recognition"]["Axis"]["samples"], 1)
+
     @staticmethod
     def fake_inputs():
         img = np.full((100, 100, 3), 140, np.uint8)

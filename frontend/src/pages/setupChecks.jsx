@@ -55,7 +55,9 @@ export function ReadinessLines({ item }) {
     <small><b>{item.ready ? "✓ הגדרות הזיהוי תקינות" : "✗ נדרשת השלמת הגדרה"}</b> · {PATHS[item.path] || item.path}{item.restream && item.path !== "snapshots" ? ` (${item.restream})` : ""}{item.liveness_mode ? ` · בדיקת אדם חי: ${LIVENESS[item.liveness_mode] || item.liveness_mode}` : ""}</small>
     {item.blockers.map(code => <small key={code}>⚠ <b>{(BLOCKERS[code] || [code])[0]}</b>{BLOCKERS[code] ? ` · תיקון: ${fix(BLOCKERS[code][1], item.camera)}` : ""}</small>)}
     {item.notes.map(code => code === "snapshot_path" && snapshot
-      ? <small key={code}>⚠ רזולוציית הגילוי ב־Frigate היא <bdi dir="ltr">{snapshot.width}×{snapshot.height}</bdi>. גודל הפנים המזערי הוא {snapshot.min_face_px} פיקסלים ביום ו־{snapshot.night_min_face_px} בלילה. אם הפנים קטנות מדי, בדקו מקור גילוי חד יותר{item.restream && " שתואם לזווית וליחס התמונה של הזרם הראשי"}.</small>
+      ? <small key={code}>{snapshot.low_resolution === false ? "ℹ" : "⚠"} רזולוציית הגילוי ב־Frigate היא <bdi dir="ltr">{snapshot.width}×{snapshot.height}</bdi>. גודל הפנים המזערי לזיהוי הוא {snapshot.min_face_px} פיקסלים ביום ו־{snapshot.night_min_face_px} בלילה.
+        {snapshot.minimum_pad_face_px && <> אימות חיות דורש לפחות {snapshot.minimum_pad_face_px} פיקסלים בצד הקצר של הפנים בתמונה המקורית.</>}
+        {snapshot.low_resolution !== false && <> אם הפנים קטנות מדי, בדקו מקור גילוי חד יותר{item.restream && " שתואם לזווית וליחס התמונה של הזרם הראשי"}.</>}</small>
       : <small key={code}>ℹ {READY_NOTES[code] || code}</small>)}
   </div>;
 }

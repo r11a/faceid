@@ -577,7 +577,7 @@ class StreamObservations:
             st.pop('rebound_frame_offset', None)
         # The two first_*_offset diagnostics survive a reset. They never enter
         # a vote, a timing decision, a tracking association or a liveness check.
-        for field in ('quality_frame_offset', 'quality_burst_at', 'distant_streak', 'last_face_px',
+        for field in ('quality_frame_offset', 'continuous_usable_offset', 'quality_burst_at', 'distant_streak', 'last_face_px',
                       'local_sample_at', 'last_grade', 'pose_ready', 'night_probe_at', 'night_probe_px'):
             st.pop(field, None)
         if session['reason']!=reason:self.note(session,'evidence_reset',reason)
@@ -1206,6 +1206,9 @@ class StreamObservations:
         arrived = record['arrived']
         offset = arrived - session['started']
         st.setdefault('first_usable_offset', offset)
+        # Diagnostic only. Begin a new interval after *every* evidence
+        # reset, not on each face box update. Keep the full clock above.
+        st.setdefault('continuous_usable_offset', offset)
         if grade == 'ready':
             st.setdefault('first_seen_quality_offset', offset)
             st.setdefault('quality_frame_offset', offset)

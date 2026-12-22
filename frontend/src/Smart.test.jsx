@@ -121,6 +121,31 @@ it("reviews a recording without a FaceID event and counts explicit entries only"
   expect(fixtures.reload).toHaveBeenCalled();
   expect(fixtures.setup).not.toHaveBeenCalled();
 });
+it("lets an unmatched recording open the adjacent confirmation without assigning it to both slots",async()=>{
+  const later={...clip,id:"later",start_ts:130,end_ts:160,coverage_seconds:30,
+    matches:[{ts:130.2,event_id:"edge",person:"Anna",status:"recognized"}]};
+  await review([later,{...clip,coverage_seconds:30}]);
+  await change("מקור הבדיקה","recordings");
+  await click("ללא שם מאושר");
+  expect(words(renderer.root)).not.toContain("Anna");
+  expect(renderer.root.findByProps({value:"correct"}).props.disabled).toBe(true);
+  expect(renderer.root.findAllByType("video")).toHaveLength(1);
+  await click("לקטע שאחרי");
+  expect(renderer.root.findByType("video").props.src).toContain("/later/clip");
+  expect(words(renderer.root)).toContain("Anna");
+  expect(renderer.root.findByProps({value:"correct"}).props.disabled).toBe(false);
+  expect(fixtures.api).not.toHaveBeenCalled();
+});
+it("does not suggest adjacent names across a missing recording or in person event mode",async()=>{
+  const next={...clip,id:"next",start_ts:160,end_ts:190,coverage_seconds:30,
+    matches:[{ts:160,event_id:"outside",person:"Anna",status:"recognized"}]};
+  await review([{...clip,coverage_seconds:30},next]);
+  await change("מקור הבדיקה","recordings");
+  expect(button("לקטע שאחרי")).toBeUndefined();
+  fixtures.review.mockReturnValue({events:[clip,{...next,start_ts:130}],summary:{}});
+  await change("מקור הבדיקה","events");
+  expect(button("לקטע שאחרי")).toBeUndefined();
+});
 it("isolates recording classes from matched labels and allows clearing a previous review",async()=>{
   await review([{...clip,label:"correct",matches:[{ts:102,event_id:"local",person:"Anna",status:"recognized"}]}]);
   expect(words(renderer.root)).toContain("Anna");
