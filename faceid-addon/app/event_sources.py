@@ -17,6 +17,11 @@ DEFAULT_SOURCE = FRIGATE
 BOX_SPACES = ("detect", "stream")   # detect: Frigate detect pixels; stream: the decoded frame
 
 
+def is_local_sighting(event_id: str) -> bool:
+    """Continuous and native IDs belong to FaceID, never to Frigate's event API."""
+    return event_id.startswith(("faceid-", "native-"))
+
+
 def camera_source(profile) -> str:
     """The event source a camera is woken by (stored per camera; Frigate unless set)."""
     value = (profile or {}).get("event_source", DEFAULT_SOURCE)

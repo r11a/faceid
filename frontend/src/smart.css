@@ -121,6 +121,24 @@
 .fi-trace svg.lucide-circle-alert { color:var(--amber); }
 .fi-trace small { display:block; margin-top:4px; }
 .fi-trace time { color:var(--muted); }
+.fi-record-open,.fi-record-range,.fi-record-choice,.fi-record-counts,.fi-record-matches { display:flex; align-items:center; gap:10px; min-width:0; }
+.fi-record-open { text-align:start; background:transparent; border:0; padding:0; color:var(--text); font-size:15px; font-weight:600; }
+.fi-record-open>svg:first-child { color:var(--accent-ink); }
+.fi-record-open>svg:last-child { margin-inline-start:auto; color:var(--muted); }
+.fi-record-open[aria-expanded="true"]>svg:last-child { transform:rotate(180deg); }
+.fi-record-range,.fi-record-counts,.fi-record-matches { flex-wrap:wrap; }
+.fi-record-range { align-items:end; }
+.fi-record-range label { color:var(--muted); font-size:13px; display:grid; min-width:0; gap:5px; }
+.fi-record-range small { align-self:end; padding-bottom:8px; }
+.fi-record-review :is(input,select) { min-width:0; width:100%; }
+.fi-record-counts { gap:8px 20px; padding:12px; background:var(--surface-2); border-radius:9px; font-size:14px; color:var(--muted); }
+.fi-record-counts b { margin-inline-start:4px; color:var(--text); font-variant-numeric:tabular-nums; }
+.fi-record-matches { max-height:140px; overflow:auto; }
+.fi-record-matches button { overflow-wrap:anywhere; }
+.fi-record-choice select { flex:1; }
+.fi-record-form { display:grid; gap:12px; grid-template-columns:minmax(0,1fr); }
+.fi-record-form>.text-button { justify-self:start; }
+.fi-record-clip video { width:100%; display:block; max-height:42vh; aspect-ratio:16/9; background:#080809; border-radius:9px; }
 .fi-calibration { margin-block:0 16px; }
 .fi-goals { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
 .fi-goals label { display:flex; flex-wrap:wrap; justify-content:space-between; gap:7px; font-size:14px; color:var(--text); }
@@ -158,6 +176,8 @@
   .fi-heading label { padding-inline:6px 3px; }
   .fi-heading select { max-width:32vw; padding:0 3px; font-size:12px; }
   .fi-goals { grid-template-columns:1fr; }
+  .fi-record-range label { flex:1 1 180px; }
+  .fi-record-choice { gap:5px; }
   .fi-pane,.fi-route { padding:11px; }
   .fi-history button { gap:7px; padding:7px 4px; }
 }

@@ -272,9 +272,10 @@ class InterruptedTests(GalleryCase):
                 self.slug = self.gallery.create_person("Dana")
                 self.names = self.add("door", 5) + self.add("yard", 2)
                 self.before = dict(zip(self.entry["files"], self.entry["emb"].copy()))
-                real.update(link=os.link, replace=os.replace, unlink=Path.unlink)
+                real.update(link=os.link, replace=os.replace, unlink=Path.unlink,
+                            copyfile=gallery_module.shutil.copyfile)
                 with patch.object(os, "link", step("link")), patch.object(os, "replace", step("replace")), \
-                        patch.object(Path, "unlink", step("unlink")), patch.object(gallery_module.shutil, "copyfile", step("link")):
+                        patch.object(Path, "unlink", step("unlink")), patch.object(gallery_module.shutil, "copyfile", step("copyfile")):
                     try:
                         self.drop()
                         done = True

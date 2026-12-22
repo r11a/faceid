@@ -48,6 +48,58 @@ class FakeGallery:
 
 
 class WebUIClipTests(unittest.TestCase):
+    def test_native_trigger_uses_audit_window_for_stream_probe_and_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            audit = AuditStore(Path(tmp) / "audit.db")
+            eid = "native-WrongCamera-9999999999-2"
+            audit.start_event(eid, "Front door", 100.)
+            audit.finalize(eid, "ambiguous", end_ts=108.)
+            api = FrigateAPI("http://frigate.invalid")
+            paths = []
+            def recorded(method, path, **kwargs):
+                paths.append(path)
+                self.assertEqual(path, "/api/Front%20door/start/98.000/end/110.000/clip.mp4")
+                return RecordingResponse()
+            api.request = recorded
+            store = EventMediaStore(Path(tmp), api, metadata_resolver=audit.event_metadata)
+            processor = SimpleNamespace(audit=audit, media_store=store, frigate=api)
+            client = TestClient(build_app({"faceid": {}}, SimpleNamespace(), FakeGallery(),
+                                processor, Path(tmp), Path(__file__).parents[1] / "static"))
+            url = f"/api/activity/{eid}/clip"
+            self.assertTrue(store.status(eid)["has_recording_window"])
+            self.assertTrue(client.get(url + "/status?probe=true").json()["ready"])
+            self.assertEqual(client.get(url).content, RecordingResponse.content)
+            self.assertEqual(client.get(url+"?seekable=true", headers={"Range":"bytes=4-7"}).content, b"ftyp")
+            self.assertTrue(client.get(url + "/status?prepare=true").json()["ready"])
+            self.assertEqual(client.get("/api/activity/native-absent-1/clip").status_code, 404)
+            self.assertEqual(len(paths), 3)
+
+    def test_long_native_track_clip_includes_late_confirmation_and_updates_cache_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            audit = AuditStore(Path(tmp) / "audit.db")
+            eid = "native-Axis-100000"
+            audit.start_event(eid, "Axis", 100.)
+            api = FrigateAPI("http://frigate.invalid")
+            calls = []
+            def request(method, path, **kwargs):
+                calls.append(path)
+                return RecordingResponse()
+            api.request = request
+            store = EventMediaStore(Path(tmp), api, metadata_resolver=audit.event_metadata)
+            first = store.clip_path(eid)
+            audit.observation(eid, 1, "recognized", person="Alex", ts=278.)
+            audit.finalize(eid, "recognized", end_ts=300., person="Alex")
+            self.assertIsNone(store.cached_clip_path(eid))
+            self.assertNotEqual(first, store.clip_path(eid))
+            self.assertEqual(calls, ["/api/Axis/start/98.000/end/162.000/clip.mp4",
+                                     "/api/Axis/start/276.000/end/300.000/clip.mp4"])
+            self.assertIsNone(audit.event_metadata(eid)["recognition_ts"])
+            audit.finalize(eid, "recognized", end_ts=300., person="Alex",
+                           picture_ts=270., recognition_ts=278.)
+            self.assertIsNone(store.cached_clip_path(eid))
+            self.assertIsNotNone(store.clip_path(eid))
+            self.assertEqual(calls[-1], "/api/Axis/start/268.000/end/300.000/clip.mp4")
+
     def test_native_sighting_stream_probe_prepare_and_range_keep_local_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             audit = AuditStore(Path(tmp) / "audit.db")

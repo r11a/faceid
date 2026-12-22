@@ -3,6 +3,7 @@ import { ArrowLeft, Camera, Check, CircleAlert, Play, RefreshCw, ScanFace, Squar
 import { assetUrl, query } from "../api.js";
 import { useResource } from "../hooks.js";
 import { ErrorState, Loading } from "../ui.jsx";
+import { EntryReview } from "./EntryReview.jsx";
 import { setupApi } from "./Setup.jsx";
 import { WalkResults } from "./setupChecks.jsx";
 
@@ -44,7 +45,7 @@ function Preview({ id, kind, active, title }) {
   </figure>;
 }
 
-export function MonitorPage({navigate}) {
+export function MonitorPage({navigate, session}) {
   const [requested, selectCamera]=useState("");
   const [pick,select]=useState("");
   const [busy,setBusy]=useState(false);
@@ -88,6 +89,7 @@ export function MonitorPage({navigate}) {
     {error && <p role="alert">{error}</p>}
     {walk.error && <ErrorState error={walk.error} retry={walk.reload}/>}
     {same && test.results?.length>0 && <div className="fi-pane"><h2>תוצאות בדיקת ההליכה {running?"הנוכחית":"האחרונה"}</h2><WalkResults results={test.results}/></div>}
+    {camera && session?.data?.role==="admin" && !session.loading && !session.error && <EntryReview key={camera} camera={camera}/>}
     <div className="fi-profile fi-monitor">
       <div className="fi-pane">
         <div className="fi-line"><h2>מעקבים מהזרם</h2><button className="text-button" onClick={()=>{select("");monitor.reload()}}><RefreshCw/>למעקב האחרון</button></div>

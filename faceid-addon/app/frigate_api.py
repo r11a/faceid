@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 import requests
 from .camera_profiles import DoorStream
+from .event_sources import is_local_sighting
 from .live_frames import LiveFramePool
 
 log = logging.getLogger("faceid.frigate")
@@ -43,8 +44,19 @@ def sighting_recording_path(metadata: dict | None) -> str | None:
             return None
         # Recognition can happen long after a track first appears. Keep that
         # evidence in the bounded clip, even for a track lasting hours.
-        if metadata.get("recognition_ts") is not None:
-            recognized = float(metadata["recognition_ts"])
+        anchor = metadata.get("recognition_ts")
+        if str(metadata.get("event_id", "")).startswith("native-"):
+            # Keep context on short tracks. On long ones prefer the actual
+            # selected picture, then the decision, then a legacy audit hint.
+            picture = metadata.get("picture_ts")
+            if isinstance(picture, (int, float)) and start <= picture <= min(end, now):
+                anchor = picture
+            elif anchor is None:
+                anchor = metadata.get("playback_ts")
+            if end - start <= 60:
+                anchor = None
+        if anchor is not None:
+            recognized = float(anchor)
             if not math.isfinite(recognized) or not start <= recognized <= min(end, now):
                 return None
             start = max(start, recognized - 2.0)
@@ -532,7 +544,7 @@ class FrigateAPI:
         Zeitpunkte zu raten. ``max_bytes`` bricht überlange Clips ab.
         """
         encoded_id = quote(event_id, safe="")
-        native = event_id.startswith("faceid-")
+        native = is_local_sighting(event_id)
         if native:
             path = sighting_recording_path(metadata)
             if path is None:

@@ -1436,12 +1436,12 @@ class EventProcessor:
             # gar keins eher auf Blickwinkel oder Licht.
             h, w = img.shape[:2]
             if found:
-                big = max(int(f.bbox[2] - f.bbox[0]) for f in found)
+                big = max(quality.face_px for quality, _ in measured)
                 best_quality = max((quality.score for quality, _ in measured), default=0.0)
                 if self.audit:
                     self.audit.observation(
                         eid, st["attempts"], "low_quality", face_px=big,
-                        quality=best_quality,
+                        quality=best_quality, source=source,
                     )
                 log.info(
                     "event %s (%s): attempt %d, no usable face (largest %dpx, "
@@ -1450,7 +1450,7 @@ class EventProcessor:
                 )
             else:
                 if self.audit:
-                    self.audit.observation(eid, st["attempts"], "no_face")
+                    self.audit.observation(eid, st["attempts"], "no_face", source=source)
                 log.info("event %s (%s): attempt %d, no face detected in snapshot %dx%d",
                          eid, st["camera"], st["attempts"], w, h)
             return
@@ -2129,10 +2129,12 @@ class EventProcessor:
                 # Snapshot immutable values for the ordered writer. The event
                 # finalizer drains it before applying end times or discarding rows.
                 audit = self.audit
-                evidence = st["best_recognized"][decision.slug]["crop"]
+                selected = st["best_recognized"][decision.slug]
+                evidence = selected["crop"]
                 attempt, ended = st["attempts"], st.get("end_time")
                 visit_info = dict(occurrence=st["recognition_occurrence"],
-                                  visit_event_id=st["visit_event_id"]) if direct_local else {}
+                                  visit_event_id=st["visit_event_id"], picture_ts=selected.get("taken"),
+                                  recognition_ts=time.time()) if direct_local else {}
                 # 7.6.13: the picture is a job of its own; over the limit only the picture is lost.
                 self._audit_later(audit.save_evidence, eid, evidence, _final=True)
 

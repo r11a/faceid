@@ -26,7 +26,9 @@ from .backup_util import build_backup_gz, write_backup_file, prune_backups, vali
 from .calibration import UNKNOWN_LABEL, build_calibration_report
 from .gallery_coach import add_door_coverage, gallery_coach_report
 from .quality import measure_face_quality
-from .frigate_api import camera_frame_bytes
+from .event_sources import is_local_sighting
+from .entry_review import register_entry_review
+from .frigate_api import camera_frame_bytes, sighting_recording_path
 from .enrollment import choose_enrollment_face
 from .face_search import register_face_routes
 from .access1 import register_access1_routes
@@ -925,7 +927,7 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         better = processor.audit.better_picture_path(event_id)
         if not original and await run_in_threadpool(better.is_file):
             cached = better
-        headers = {"Cache-Control": "private, no-cache" if event_id.startswith(("faceid-", "native-")) else "private, max-age=86400"}
+        headers = {"Cache-Control": "private, no-cache" if is_local_sighting(event_id) else "private, max-age=86400"}
         if thumbnail:
             try:
                 content = await run_in_threadpool(image_delivery.thumbnail, cached, tile=tile)
@@ -934,12 +936,11 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
             return Response(content, media_type="image/jpeg", headers=headers)
         return FileResponse(cached, media_type="image/jpeg", headers=headers)
 
-    def frigate_clip_response(event_id, headers):
+    def frigate_clip_response(event_id, headers, *, recording_path=None):
         from urllib.parse import quote
-        from .frigate_api import sighting_recording_path
-        native = event_id.startswith("faceid-")
-        path = f"/api/events/{quote(event_id, safe='')}/clip.mp4"
-        if native:
+        native = is_local_sighting(event_id) or recording_path is not None
+        path = recording_path or f"/api/events/{quote(event_id, safe='')}/clip.mp4"
+        if native and not recording_path:
             resolver = getattr(processor.audit, "event_metadata", None)
             metadata = (resolver(event_id) if callable(resolver) else
                         (processor.audit.event_detail(event_id) or {}).get("event"))
@@ -1023,13 +1024,12 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
     @app.get("/api/activity/{event_id}/clip")
     def activity_clip(event_id: str, request: Request, download: bool = False, seekable: bool = False):
         """Serve cached bytes immediately, otherwise proxy Frigate's byte stream."""
-        from starlette.background import BackgroundTask
         exists = getattr(processor.audit, "event_exists", None)
         known = (exists(event_id) if callable(exists) else
                  processor.audit is not None and processor.audit.event_detail(event_id) is not None)
         if not known:
             raise HTTPException(404, "Unknown event")
-        response_headers = {"Cache-Control": "private, max-age=300"}
+        response_headers = {"Cache-Control": "private, no-cache" if is_local_sighting(event_id) else "private, max-age=300"}
         disposition = "attachment" if download else "inline"
         safe_event_id = "".join(char for char in event_id if char.isalnum() or char in "-_")[:80] or "event"
         response_headers["Content-Disposition"] = f'{disposition}; filename="faceid-{safe_event_id}.mp4"'
@@ -1044,11 +1044,15 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
             if path is not None:
                 return FileResponse(path, media_type="video/mp4", headers=response_headers)
 
+        return stream_clip(request, event_id, response_headers)
+
+    def stream_clip(request, event_id, response_headers, *, recording_path=None):
+        from starlette.background import BackgroundTask
         headers = {"Accept-Encoding": "identity"}
         for name in ("Range", "If-Range"):
             if request.headers.get(name):
                 headers[name] = request.headers[name]
-        upstream = frigate_clip_response(event_id, headers)
+        upstream = frigate_clip_response(event_id, headers, recording_path=recording_path)
         if upstream.status_code == 416:
             content_range = upstream.headers.get("content-range")
             upstream.close()
@@ -1081,6 +1085,8 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
             headers=response_headers,
             background=BackgroundTask(upstream.close),
         )
+
+    register_entry_review(app, processor, stream_clip)
 
     @app.get("/api/activity/{event_id}/references")
     def activity_references(event_id: str):

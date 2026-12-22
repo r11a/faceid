@@ -528,6 +528,10 @@ class NativePipelineTest(unittest.TestCase):
         self.assertEqual([s['best_person'] for s in states], ['Alice','Alice'])
         self.assertEqual(states[1]['recognition_occurrence'], 'presence_update')
         self.assertEqual(states[1]['visit_event_id'], w.people[0].event)
+        for person, state in zip(w.people, states):
+            event = self.p.audit.event_detail(person.event)['event']
+            self.assertEqual(event['picture_ts'], state['best_recognized'][state['final_decision'].slug]['taken'])
+            self.assertGreaterEqual(event['recognition_ts'], event['picture_ts'])
         self.assertEqual(self.p.performance()['native_live_to_recognition']['front']['samples'], 1)
         self.assertEqual(len(self.p.audit.recent()), 1)
         self.assertEqual(len(self.p.audit.recent(include_presence_updates=True)), 2)

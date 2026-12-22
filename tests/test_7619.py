@@ -133,6 +133,7 @@ class RestoreTests(unittest.TestCase):
         before, newer = self.live.state(), json.dumps({'format': 99}).encode()
         middle = len(self.backup) // 2
         bad = {'no archive': b'text', 'cut short': self.backup[:middle],
+               'damaged gzip footer': self.backup[:-8] + bytes([self.backup[-8] ^ 1]) + self.backup[-7:],
                'flipped': self.backup[:middle] + bytes([self.backup[middle] ^ 255]) + self.backup[middle + 1:],
                'no gallery': archive({'manifest.json': b'{}'}), 'newer': archive({'manifest.json': newer, 'persons': None}),
                'settings': archive({'persons': None, 'system/settings.json': b'{"a":'}),

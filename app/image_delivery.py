@@ -9,6 +9,8 @@ import numpy as np
 from fastapi import HTTPException
 from starlette.concurrency import run_in_threadpool
 
+from .event_sources import is_local_sighting
+
 
 class ImageDelivery:
     def __init__(self, *, max_fetches=4, max_pending=64, max_thumbnails=128,
@@ -30,7 +32,7 @@ class ImageDelivery:
         path = audit.evidence_path(event_id)
         if await run_in_threadpool(path.is_file):
             return path
-        if event_id.startswith(('faceid-', 'native-')):
+        if is_local_sighting(event_id):
             return None
         task = self._pending.get(event_id)
         if task is None:

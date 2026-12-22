@@ -109,6 +109,17 @@ class SnapshotAttributionTests(unittest.TestCase):
         self.p.events[eid] = st
         return st
 
+    def test_rejected_live_frames_keep_source_and_actual_short_side_in_audit(self):
+        self.p.audit = Mock()
+        with patch('app.mqtt_listener.measure_face_quality',
+                   return_value=SimpleNamespace(score=.4, usable=False, face_px=8)):
+            self.run_frame(faces=[face(box=(1, 2, 28, 10))])
+            self.run_frame(faces=[])
+        self.p.audit.observation.assert_any_call('e', 1, 'low_quality', face_px=8,
+                                                 quality=.4, source='secure_live_snapshot')
+        self.p.audit.observation.assert_any_call('e', 2, 'no_face', source='secure_live_snapshot')
+        self.p._process_face.assert_not_called()
+
     def test_anchor_subject_wins_over_higher_quality_known_bystander(self):
         subject = face(score=.6)
         bystander = face((0, 1, 0), (200, 0, 280, 80), .99)

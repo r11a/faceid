@@ -58,6 +58,10 @@ def _unpack(source, target: Path) -> None:
     try:
         with tarfile.open(fileobj=source, mode="r:gz") as tar:
             members = tar.getmembers()
+            # Tar can stop at its first zero block. Read through the gzip
+            # trailer as well, so a damaged backup fails before any restore.
+            while tar.fileobj.read(1 << 20):
+                pass
             for member in members:
                 path = PurePosixPath(member.name)
                 if (".." in path.parts or "\\" in member.name or ":" in member.name

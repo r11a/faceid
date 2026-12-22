@@ -32,6 +32,21 @@ class ReadinessTest(unittest.TestCase):
         item = ready(info={**FRIGATE_INFO, "warnings": ["snapshots_disabled"]})
         self.assertEqual(item["blockers"], ["snapshots_disabled"])
 
+    def test_low_resolution_snapshot_hint_ignores_unrelated_or_invalid_sources(self):
+        camera = {"min_face_px": 28, "night_min_face_px": 48}
+        detect = {"width": 320, "height": 240}
+        for override, size in [
+            ({"observation_source": "frigate_restream", "event_source": "native"}, detect),
+            ({"observation_source": "frigate_restream"}, detect),
+            ({"recognition_mode": "continuous", "high_resolution": True}, detect),
+            ({}, {"width": 1920, "height": 1080}),
+            ({}, {"width": "320", "height": 240}),
+            ({}, {"width": 320, "height": None}),
+        ]:
+            with self.subTest(profile=override, size=size):
+                item = ready({**camera, **override}, info={**FRIGATE_INFO, "detect": size})
+                self.assertNotIn("snapshot_input", item)
+
     def test_stream_without_trust_is_blocked(self):
         item = ready({"observation_source": "frigate_restream"}, view="validated")
         self.assertEqual(item["blockers"], ["trust_off"])
@@ -179,6 +194,21 @@ class ReadinessApiTest(unittest.TestCase):
     def test_use_frigate_needs_the_trust_tick(self):
         self.assertEqual(self.post("/api/setup/cameras/front/use-frigate", {}).status_code, 400)
         self.assertEqual(self.profiles.get("front")["observation_source"], "snapshots")
+
+    def test_low_resolution_snapshot_hint_uses_detection_size_without_probe_or_changes(self):
+        self.profiles.update("front", min_face_px=24, night_min_face_px=48, role="entry",
+                             fast_recognition=True, high_resolution=True, liveness_mode="required")
+        profile = self.profiles.get("front")
+        config = self.frigate.config.return_value["cameras"]["front"]
+        before = self.front()
+        config["detect"] = {"width": 320, "height": 240}
+        with patch.object(setup, "probe_stream") as probe:
+            item = self.front()
+        probe.assert_not_called()
+        self.assertEqual(item.pop("snapshot_input"), {
+            "width": 320, "height": 240, "min_face_px": 24, "night_min_face_px": 48})
+        self.assertEqual(item, before)
+        self.assertEqual(self.profiles.get("front"), profile)
 
     def test_picture_is_not_approved_without_confirmation_or_with_a_different_shape(self):
         with patch.object(setup, "probe_stream", return_value={"ok": True, "width": 2592, "height": 1944}):
