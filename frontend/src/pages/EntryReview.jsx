@@ -18,7 +18,7 @@ const localMinute = () => {
   return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0,16);
 };
 
-function ClipReview({ row, camera, reload }) {
+function ClipReview({ row, camera, reload, adjacent, openAdjacent }) {
   const [labels, setLabels] = useState([row.label || "", ...(row.extra_labels || [])]);
   const [unavailable, setUnavailable] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -60,6 +60,13 @@ function ClipReview({ row, camera, reload }) {
         </button>) : <small>אין אירוע FaceID מקביל</small>}
       </div>
       {row.matches_truncated && <small>רק חלק מאירועי FaceID מוצגים בקטע הזה.</small>}
+      {adjacent.length > 0 && <div>
+        <small>בקטע סמוך יש שם מאושר. אם המעבר חוצה את הגבול, בדקו את שני הקטעים וספרו אותו פעם אחת בקטע של האישור.</small>
+        <div className="fi-line">{adjacent.map(item=>
+          <button type="button" className="text-button" key={item.id} disabled={saving} onClick={()=>openAdjacent(item.id)}>
+            {item.start_ts === row.end_ts ? "לקטע שאחרי" : "לקטע שלפני"} · <time dir="ltr">{time(item.start_ts)}</time>
+          </button>)}</div>
+      </div>}
       {detail && <EventModal eventId={detail} readOnly onClose={()=>setDetail("")}/>}
       {labels.map((value,i)=><div key={i} className="fi-record-choice">
         <select aria-label={"סיווג " + (i+1)} disabled={saving} value={value} onChange={e=>change(i,e.target.value)}>
@@ -89,6 +96,12 @@ function Sample({ resource, camera }) {
   const rows = missing ? events.filter(row=>!row.matches?.some(positive)) : events;
   const index = Math.max(0,rows.findIndex(row=>row.id === picked));
   const row = rows[index];
+  // Keep strict per-slot evidence. A crossing may start before its
+  // confirmation, including when the reviewer has hidden matched slots.
+  const adjacent = row?.coverage_seconds != null && !row.matches?.some(positive)
+    ? events.filter(item=>item.coverage_seconds != null &&
+      (item.start_ts === row.end_ts || item.end_ts === row.start_ts) && item.matches?.some(positive))
+    : [];
   return <>
     <div className="fi-record-counts" aria-live="polite">
       <span>כניסות שנמדדו <b>{summary.entries}</b></span>
@@ -114,7 +127,8 @@ function Sample({ resource, camera }) {
           </select>
           <button className="icon-button" aria-label="קטע הבא" disabled={index+1===rows.length} onClick={()=>select(rows[index+1].id)}><ChevronLeft/></button>
         </div>
-        <ClipReview key={JSON.stringify([row.id,row.label,row.extra_labels])} row={row} camera={camera} reload={reload}/>
+        <ClipReview key={JSON.stringify([row.id,row.label,row.extra_labels])} row={row} camera={camera} reload={reload}
+          adjacent={adjacent} openAdjacent={id=>{filter(false);select(id)}}/>
       </> : <p>בכל הקטעים נמצא שם מאושר.</p>}
     </>}
   </>;
