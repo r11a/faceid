@@ -742,6 +742,10 @@ class Watcher:
         state = self._event_state(self.people[0])
         return not state.get('done') and state.get('retry_at') == self.last_frame_at
 
+    @staticmethod
+    def _opening_burst(person, now):
+        return person.checks < CONFIRM_CHECKS and 0 <= now - person.opened <= CONFIRM_WINDOW
+
     def _confirming(self, candidates=None):
         now = self.source.clock()
         if not self.local_only:
@@ -777,7 +781,7 @@ class Watcher:
                     return True
                 if state.get('distant_streak', 0) >= 2 and not self._pending(person):
                     continue
-            if person.checks < CONFIRM_CHECKS and 0 <= now - person.opened <= CONFIRM_WINDOW:
+            if self._opening_burst(person, now):
                 return True
         return False
 
@@ -965,6 +969,10 @@ class Watcher:
             if self._gpu_trial() and record.get('whole_picture', True):
                 for person in self.people:
                     if person.priority_used and person.reacquired is None and self._pending(person):
+                        # The opening burst already schedules a full scan. Save
+                        # the single recovery turn for a later interruption.
+                        if self._opening_burst(person, self.source.clock()):
+                            continue
                         state = self._event_state(person)
                         # Priority was already spent on a previous candidate.
                         # If this is the first vote since a reset, shorten one

@@ -764,6 +764,25 @@ class NativeLatencyTests(unittest.TestCase):
         self.assertEqual(st['best_person'], 'Bob')
         self.assertTrue(self.integration._queue.empty())
 
+    def test_early_split_does_not_spend_the_recovery_scan_during_the_opening_burst(self):
+        w = self._gpu_watcher()
+        for n in (1, 2, 3, 4, 5):
+            self._send(w, n, self.face(n, bbox=[20,15,80,95], other=n in (2,4,5)),
+                       self.face(n, bbox=[270,15,330,95], other=n in (1,3)))
+            if n == 1:
+                for p in w.people:
+                    p.priority_used = True
+            if n in (2, 3):
+                self.assertEqual(w.rate(), CONFIRM_FPS)
+                self.assertFalse(w._retry_due())
+                self.assertTrue(all(p.reacquired is None for p in w.people))
+            if n == 4:
+                self.assertTrue(w._retry_due())
+                for p in w.people:
+                    self.assertEqual(len(self.m.sessions[p.event]['st']['decision'].observations), 1)
+        self.assertFalse(w._retry_due())
+        self.assertTrue(self.integration._queue.empty())
+
     def test_two_reacquired_walkers_share_one_scan_and_need_independent_confirmations(self):
         w = self._gpu_watcher()
         self.gallery.match_candidates.side_effect = lambda emb,limit: (
