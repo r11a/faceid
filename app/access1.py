@@ -17,7 +17,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
-from . import edition, restore
+from . import edition, restore, access1_receipts
 from .access1_journal import FILE_NAME as JOURNAL_FILE, RequestJournal
 from .access1_sightings import door_event_id
 from .access1_transport import DoorListError, POOL_VERSION, Transport
@@ -49,6 +49,7 @@ class Access1Integration:
     def __init__(self,data_dir,audit,*,gallery=None,processor=None,options=None):
         self.path=Path(data_dir)/'access1.json'
         self.security_path=Path(data_dir)/'access1-security.json'
+        self.ha_receipts=access1_receipts.configured()
         self.secure=True
         self.last_submission=None
         self._result_queue=queue.Queue(maxsize=50)
@@ -316,6 +317,7 @@ class Access1Integration:
                 atomic(self.path,{key:value for key,value in self.config.items() if key!='door_conflict'})
                 del self.config['door_conflict'];self._conflict_unsaved=False
         self._resume_waiting()
+        if self.ha_receipts:self.ha_receipts.ready(self)
         return True
 
     def _may_ask(self):
@@ -1081,7 +1083,9 @@ class Access1Integration:
             result=dict(result, faceid_timing_ms={
                 name:round(max(0,job[name]-job['sent'])*1000)
                 for name in ('first_response','dispatch','execution','last_response') if name in job})
-        self.journal.update(request_id,state,result)
+        recorded=self.journal.update(request_id,state,result)
+        if recorded and self.ha_receipts and state=='relay_activated':
+            self.ha_receipts.publish(self,job)
         if result and result.get('reason') in OUTDATED_REASONS:self.sync_now()
         if failure_reason=='access1_http_401':
             self._reject(job['transport']);self.sync_now()

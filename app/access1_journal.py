@@ -267,6 +267,27 @@ class RequestJournal:
                 log.warning("Access1 request journal busy; outcome of %s not recorded", request_id)
                 return False
 
+    def reserve_receipt(self, request_id, camera, slug):
+        """Consume before reporting. Suppress a split track even across a restart."""
+        with self._session(0.15) as con:
+            if con is None:
+                return False
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute("SELECT ts FROM access1_attempts WHERE request_id=? AND camera=? "
+                              "AND slug=? AND state='relay_activated'", (request_id, camera, slug)).fetchone()
+            now = time.time()
+            if not row or not 0 <= now - row[0] < 10:
+                return False
+            key = 'ha_receipt:' + camera
+            last = _meta(con, key) or {}
+            if now - last.get('at', 0) < 8 or now - last.get('people', {}).get(slug, 0) < 30:
+                return False
+            people = {name: at for name, at in last.get('people', {}).items() if now - at < 30}
+            people[slug] = now
+            _set_meta(con, key, {'at': now, 'people': people})
+            con.execute("COMMIT")
+            return True
+
     def state(self, request_id, *, seconds=2.0):
         with self._session(seconds) as con:
             if con is None:

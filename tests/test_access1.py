@@ -55,6 +55,129 @@ class Access1Tests(unittest.TestCase):
         self.integration.transport.call.return_value={'status':'accepted'}
         use_doors(self.integration,self.integration.config['cameras']['front'])
 
+    def _receipt_setup(self):
+        from app.access1_receipts import Receipts
+        self.ready()
+        c = self.integration
+        c.options = PAIRED.copy()
+        c.ha_receipts = Receipts('front', ('alice',))
+        c.ha_receipts.ready(c)
+        self.assertIsNotNone(c.ha_receipts.pins)
+        self.processor.stream_observations.evidence.return_value = (9, 'ok')
+        e = self.event(native=True, stream_proof={'session': 'local'}, assignment=c.assignment('front'))
+        e['evidence_source'] = 'bounded_local_stream'
+        def reply(method, rid, payload=None):
+            return dict(event_id=rid, status='relay_activated', reason='output_on', execution_confirmed=True)
+        c.transport.call.side_effect = reply
+        return c, e
+
+    @patch('app.access1_receipts._post')
+    def test_ha_receipt_after_poll_and_no_duplicate(self, post):
+        c,e = self._receipt_setup()
+        self.assertEqual(post.call_args.args[0], 'faceid_access1_receipts_ready')
+        post.reset_mock()
+        good = c.transport.call.side_effect
+        c.transport.call.side_effect = lambda method,rid,payload=None: ({'status':'pending'}
+            if method=='POST' else good(method,rid))
+        self.assertEqual(c.present(e,defer=True)['state'],'pending')
+        post.assert_not_called()
+        with patch('app.access1.time.sleep'):
+            c._result_once()
+        self.assertEqual(post.call_count,1)
+        kind,body = post.call_args.args
+        self.assertEqual(kind,'faceid_access1_relay_confirmed')
+        self.assertEqual(body['member'],1)
+        self.assertNotIn('alice',json.dumps(body))
+        self.assertEqual(body['event_id'],c.journal.recent()[0]['request_id'])
+        self.assertFalse(c.journal.reserve_receipt(body['event_id'],'front','alice'))
+        self.assertEqual(c.present(e)['state'],'duplicate')
+        c.journal.release_later('front','alice')
+        c.transport.call.side_effect = good
+        self.assertEqual(c.present(dict(e,event_id='split'))['state'],'relay_activated')
+        self.assertEqual(post.call_count,1)
+
+    @patch('app.access1_receipts._post')
+    def test_ha_receipt_requires_bound_fresh_live_execution(self, post):
+        c,e = self._receipt_setup()
+        post.reset_mock()
+        result=dict(status='relay_activated',reason='output_on',execution_confirmed=True)
+        now=time.time()
+        job=dict(event=e,request_id='test',result=result,transport=c.transport,deadline=now+5,
+                 monotonic_deadline=time.monotonic()+5,last_response=time.perf_counter())
+        from app.access1_sightings import door_event_id
+        rid=door_event_id(c.config['instance_id'],e['event_id'],e['person_id'],e['camera_id'])
+        job['request_id']=result['event_id']=rid
+        emit=lambda **changes:c.ha_receipts.publish(c,dict(job,**changes))
+        with patch.object(c.journal,'reserve_receipt',return_value=True) as reserve:
+            for change in [dict(status=s) for s in ('pending','dispatched','accepted','completed','denied','unconfirmed')]+[
+                    dict(execution_confirmed=False),dict(execution_confirmed=1),dict(reason='other'),dict(event_id='different')]:
+                emit(result=dict(result,**change))
+            for change in [dict(camera='other'),dict(slug='bob'),dict(liveness_confirmed=False),
+                           dict(assignment=None),dict(native=False),dict(evidence_ts=now+60),
+                           dict(evidence_ts=now-15),dict(person_id='other'),dict(liveness_frames=2),
+                           dict(stream_proof=None),dict(evidence_source='secure_live_snapshot')]:
+                emit(event=dict(e,**change))
+            emit(deadline=now-1)
+            emit(monotonic_deadline=time.monotonic()-1)
+            emit(last_response=time.perf_counter()-2)
+            emit(transport=Mock())
+            c.requests_enabled=False
+            emit()
+            c.requests_enabled=True
+            reserve.assert_not_called()
+            post.assert_not_called()
+            emit()
+            post.assert_called_once()
+            post.reset_mock()
+            c._bindings[e['camera_id']]='another-door'
+            emit(event=dict(e,assignment=c.assignment('front')))
+            post.assert_not_called()
+
+    @patch('app.access1_receipts._post')
+    def test_ha_receipt_timeout_is_not_retried(self, post):
+        c,e=self._receipt_setup()
+        post.reset_mock()
+        post.side_effect=TimeoutError()
+        result=c.present(e)
+        self.assertEqual(result['state'],'relay_activated')
+        self.assertFalse(c.journal.reserve_receipt(result['request_id'],'front','alice'))
+        self.assertEqual(post.call_count,1)
+
+    def test_receipt_camera_window_survives_restart(self):
+        from app.access1_journal import RequestJournal
+        j=self.integration.journal
+        start=time.time()
+        def reserve(journal, idx, slug, delta):
+            with patch('app.access1_journal.time.time',return_value=start+delta):
+                self.assertEqual(journal.reserve(idx,idx,{},camera='front',slug=slug,seconds=1,claim=False),'reserved')
+                self.assertTrue(journal.update(idx,'relay_activated',{}))
+                return journal.reserve_receipt(idx,'front',slug)
+        self.assertTrue(reserve(j,'one','alice',0))
+        other=RequestJournal(j.path)
+        try:
+            self.assertFalse(reserve(other,'two','bob',6))
+            self.assertTrue(reserve(other,'three','bob',9))
+            self.assertFalse(reserve(other,'four','alice',20))
+            self.assertTrue(reserve(other,'five','alice',31))
+        finally:
+            other._con.close()
+
+    def test_ha_receipts_are_opt_in_and_use_fixed_supervisor_route(self):
+        from app.access1_receipts import configured, _post, READY
+        with patch.dict('os.environ',{'FACEID_ADDON':'1','SUPERVISOR_TOKEN':'test-only'},clear=True) as env:
+            self.assertIsNone(configured())
+            for value in ('front:', 'front:*', 'front:alice,alice', 'front:alice,', 'front:alice, bob'):
+                env['FACEID_HA_RECEIPTS']=value
+                self.assertIsNone(configured())
+            env['FACEID_HA_RECEIPTS']='front:alice,bob'
+            self.assertEqual(configured().slugs,('alice','bob'))
+            with patch('app.access1_receipts.http.client.HTTPConnection') as http:
+                http.return_value.getresponse.return_value.status=200
+                _post(READY,{})
+                http.assert_called_once_with('supervisor',timeout=0.8)
+                self.assertEqual(http.return_value.request.call_args.args[:2],('POST','/core/api/events/'+READY))
+                http.return_value.close.assert_called_once()
+
     def test_direct_membership_does_not_load_directory_or_accept_removed_person(self):
         self.gallery.has_person=Mock(return_value=True)
         self.gallery.persons=Mock(side_effect=AssertionError("directory read"))
