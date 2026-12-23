@@ -143,6 +143,7 @@ class LiveFrameReader:
         self.max_age = max_age
         self.stopped = threading.Event()
         self.lock = threading.Lock()
+        self._decoded_changed = threading.Condition(self.lock)
         self.thread = None
         self.latest = None
         self.received = 0.0
@@ -307,6 +308,14 @@ class LiveFrameReader:
             if self.decoded is None or not self._record_is_current(self.decoded):
                 return None
             return self.decoded['generation'], self.decoded['sequence']
+
+    def wait_for_change(self, key, timeout):
+        """Wake the scheduler on a new decode. No image or evidence is returned."""
+        with self._decoded_changed:
+            self._decoded_changed.wait_for(
+                lambda: self.decoded is None or self.stopped.is_set() or
+                (self.decoded['generation'], self.decoded['sequence']) != key,
+                timeout=timeout)
 
     def frame_record(self):
         """Internal bounded BGR evidence, never a capture-time claim."""
@@ -474,6 +483,7 @@ class LiveFrameReader:
                         self.sequence += 1
                         self.decoded = {'sequence':self.sequence,'generation':self.generation,
                                         'arrived':now,'pts_ms':position-self.timestamp_origin+1,'image':frame}
+                        self._decoded_changed.notify_all()
                     if not self.encode_jpeg:
                         with self.lock:
                             self.state="streaming"

@@ -83,7 +83,8 @@ class DoorTests(loop.DoorCamera, unittest.TestCase):
             for name, x, live in people:
                 vector = np.zeros(4, np.float32)
                 vector[self.WHO[name]], vector[3] = 1, self.sequence % 90 / 400
-                faces.append(SimpleNamespace(bbox=np.array([x, 20, x + 40, 70], np.float32), det_score=.99, live=live,
+                # Match the 80 px PAD sample returned by the simulated camera above.
+                faces.append(SimpleNamespace(bbox=np.array([x, 10, x + 80, 90], np.float32), det_score=.99, live=live,
                                              normed_embedding=vector / np.linalg.norm(vector)))
             self.reader.record = {'sequence': self.sequence, 'generation': 1, 'arrived': self.clock,
                                   'pts_ms': self.clock * 1000,

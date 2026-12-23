@@ -66,6 +66,48 @@ class VisitListTests(unittest.TestCase):
         self.assertEqual(len(self.audit.search_events(include_presence_updates=True)["events"]), 5)
         self.assertEqual([r["event_id"] for r in self.audit.recent()], ["p5"])
 
+    def test_door_visit_lookup_never_joins_by_time_or_corrected_name(self):
+        self.visit(["arrival", "later"])
+        tile = self.audit.search_events(wall=True)["events"][0]
+        self.assertEqual((tile["event_id"], tile["visit_count"]), ("later", 2))
+        self.add("next", "2", 18, visit="next")
+        self.add("elsewhere", "3", 19, visit="arrival")
+        self.add("other", "2", 20, person="Other", visit="arrival")
+        self.add("pending", "2", 21, status="unknown", visit="arrival")
+        counts = {r["event_id"]: r["visit_count"] for r in self.audit.search_events(wall=True)["events"]}
+        self.assertEqual((counts["later"], counts["other"], counts["elsewhere"]), (2, 1, 1))
+        self.assertEqual(self.audit.visit_events("later"), ["arrival", "later"])
+        self.assertEqual(self.audit.visit_events("pending"), ["pending"])
+        self.audit.set_ground_truth("arrival", "Other")
+        self.assertEqual(self.audit.visit_events("later"), ["later"])
+        self.assertEqual(self.audit.visit_events("arrival"), ["arrival"])
+
+    def test_access_route_reports_the_earlier_relay_only_for_that_visit(self):
+        from fastapi import FastAPI
+        from app.access1 import register_access1_routes
+        from app.access1_journal import RequestJournal
+
+        self.visit(["entry", "later"])
+        self.add("next", "2", 60, visit="next")
+        root = Path(self.temp.name)
+        journal = RequestJournal(root / "door.db")
+        self.addCleanup(journal._con.close)
+        journal._con.executemany(
+            "INSERT INTO access1_attempts(request_id,face_event_id,ts,state) VALUES (?,?,?,?)",
+            [("a", "entry", self.base, "relay_activated"), ("b", "next", self.base+60, "denied")])
+        api = FastAPI()
+        integration = SimpleNamespace(journal=journal, recent=journal.recent,
+                                      status=lambda: {"door_cameras": ["2"]})
+        register_access1_routes(api, SimpleNamespace(access1=integration, audit=self.audit), None, root)
+        status = next(route.endpoint for route in api.routes if route.path == "/api/access1")
+        self.assertEqual(len(status()["attempts"]), 2)
+        reply = status(event_id="later")
+        self.assertEqual((reply["door_cameras"], reply["visit_count"]), (["2"], 2))
+        self.assertEqual([(r["face_event_id"], r["state"]) for r in reply["attempts"]],
+                         [("entry", "relay_activated")])
+        self.audit.set_ground_truth("entry", "__unknown__")
+        self.assertEqual(status(event_id="later")["attempts"], [])
+
     def test_camera_moves_give_separate_cards(self):
         self.visit(["a1", "a2", "a3"], "2", 0)
         self.add("b1", "Enterance", 60, occurrence="camera_transition", visit="b1")

@@ -72,6 +72,7 @@ NEAR_WIDTHS = 1.0
 CONFIRM_FPS = 6.0
 CONFIRM_WINDOW = 1.25
 CONFIRM_CHECKS = 3
+DOOR_BURST_FPS = 8.0
 
 
 def native_capture(url, decode):
@@ -313,6 +314,7 @@ class Watcher:
         self.stop_event = threading.Event()
         self.thread = None
         self._idle_view = None
+        self._early_probe_after = 0.0
         self._motion_wake = False
         self._single_frame = False
         self._vote_sizes = deque(maxlen=16)
@@ -1076,7 +1078,7 @@ class Watcher:
                         schedule = getattr(engine, 'local_gpu_work', None)
                         if schedule:
                             candidates = self._pad_followup() if confirming else []
-                            pad_turn = schedule(pending=bool(candidates))
+                            pad_turn = schedule(pending=bool(candidates), motion=self._motion_wake)
                 with work, pad_turn:
                     if key is not None and key != self.last_frame:
                         try:
@@ -1121,6 +1123,22 @@ class Watcher:
         return (current.shape != previous.shape or
                 np.count_nonzero(np.abs(current - previous) >= 20) >= 12)
 
+    def _door_burst(self, now):
+        """Sample the next distinct image promptly during a single live approach.
+
+        A scheduling hint only. No retained image, additional queue priority or
+        credit for the most recent sample. Stop after the short opening burst.
+        """
+        if (not self.pad_required or self.shadow or self.missing_frame or not self._single_frame
+                or len(self.people) != 1 or not self._on_gpu()):
+            return False
+        person = self.people[0]
+        # Early, distant detections can use up the local-only three checks
+        # before the first live sample. Bound this burst by elapsed time.
+        return bool(person.event and person.streak and not self._settled(person)
+                    and 0 <= now - person.opened <= CONFIRM_WINDOW
+                    and self.last_frame_at is not None and 0 <= now - self.last_frame_at <= STALE_SECONDS)
+
     def _wait_next(self, began, clock):
         # Motion can only request an earlier normal inference. No sampled
         # pixels are used for identity, presence, absence or liveness.
@@ -1150,21 +1168,39 @@ class Watcher:
                 and rate < ceiling and not self.people and self.reader is not None):
             probe_at = began + max(0.25, 1.0 / ceiling)
             preview = getattr(type(self.reader), 'motion_image', None) if self._on_gpu() else None
+            probes = 4 if preview else 1
+            if preview and self.pad_required and not self.shadow and began >= self._early_probe_after:
+                # A hallway light can briefly wash out the full picture. Detect
+                # its recovery on a tiny preview instead of waiting an idle tick.
+                # Never discard a frame or adjust pixels used for recognition.
+                probe_at = began + 0.125
+                probes = 7
             # At 2 Hz a person can enter just after the 500 ms probe. Check
             # the latest decoded image until the ordinary idle tick, never
             # borrowing GPU time or postponing that tick for another preview.
-            for _ in range(4 if preview else 1):
+            for _ in range(probes):
                 if probe_at >= deadline:
                     break
                 if self.stop_event.wait(max(0.0, probe_at - clock())) or clock() >= deadline:
                     return
                 try:
                     if preview:
+                        if (self.pad_required and hasattr(type(self.reader), 'frame_key')
+                                and self.reader.frame_key() in (None, self.last_frame)):
+                            probe_at = max(clock(), probe_at) + 0.125
+                            continue
                         image = preview(self.reader)
                     else:
                         record = self.reader.frame_record()
                         image = record.get('image') if record else None
+                    if self.pad_required and preview and image is None:
+                        probe_at = max(clock(), probe_at) + 0.125
+                        continue
                     if self._motion_hint(image):
+                        if self.pad_required and preview:
+                            # Continuous background motion must not run the
+                            # empty entrance at the confirmation rate.
+                            self._early_probe_after = clock() + 1.0
                         self._motion_wake = bool(preview and image is not None)
                         return
                 except Exception:
@@ -1173,6 +1209,13 @@ class Watcher:
                 probe_at = max(clock(), probe_at) + 0.125
         self.stop_event.wait(max(0.0, deadline - clock()))
         if self.local_only or self.last_frame is None or not hasattr(type(self.reader), 'frame_key'):
+            return
+        if (self.pad_required and not self.stop_event.is_set() and self._door_burst(clock())
+                and hasattr(type(self.reader), 'wait_for_change')
+                and self.reader.frame_key() == self.last_frame):
+            # Avoid polling an unchanged frame. Admission and subject checks
+            # run as usual after wakeup, even if the reader reconnected.
+            self.reader.wait_for_change(self.last_frame, 1.0 / rate)
             return
         # 7.6.7: a camera can send fewer pictures than there are checks. While somebody is being
         # recognized its next picture is used when it arrives, not one whole check later.
@@ -1188,6 +1231,8 @@ class Watcher:
         """The trigger rate, faster while somebody is being recognized and slower in an empty door area."""
         fps = self._ceiling()
         if self._confirming():
+            if self.pad_required and self._door_burst(self.source.clock()):
+                return max(fps, DOOR_BURST_FPS)
             return max(fps, CONFIRM_FPS)
         empty_since, arrived = self.empty_since, self.last_frame_at
         if empty_since is not None and arrived is not None and arrived - empty_since >= HOLD_SECONDS:

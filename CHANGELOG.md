@@ -1,3 +1,10 @@
+## 7.9.5 - Intercom sampling and gallery visit history
+
+- Wake a required-liveness GPU camera sooner on motion and wait for distinct decoded pictures during a short, single-person approach. Limit accelerated wakeups during continuous background movement. Skip model scheduling for faces that already fail the liveness size check.
+- Prefer well-exposed, frontal gallery pictures. Recognition scores, thresholds, liveness, frame freshness and Access1 authorization are unchanged.
+- Show the number of recognitions per visit. Administrators can review each Access1 response for that camera, identity and visit even after later detections. Relay activation and confirmed door opening remain separate.
+- Update through Home Assistant with a backup. Check the camera feeds and door integration after restart. Recognition time depends on lighting, frame delivery and hardware.
+
 ## 7.9.4 - Tracking continuity and camera input checks
 
 - Restore the local sampling budget when a new walker occupies the same position. Give a fresh candidate after a tracking interruption one bounded follow-up check. Identity evidence, liveness and admission checks remain independent.
