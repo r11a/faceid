@@ -1751,7 +1751,7 @@ class EventProcessor:
         if self.client:
             self.client.publish(f'{self.prefix}/v1/guest_access', json.dumps(result, ensure_ascii=False), retain=False)
 
-    def _process_face(self, eid: str, st: dict, img, face, quality=None, source="snapshot"):
+    def _process_face(self, eid: str, st: dict, img, face, quality=None, source="snapshot", *, frame_pad=None):
         if st["done"]:
             return
         backend_generation = getattr(getattr(self, "engine", None), "backend_generation", 0)
@@ -1809,6 +1809,12 @@ class EventProcessor:
             if (source in ("secure_live_snapshot", STREAM_SOURCE) and liveness_mode == "required"
                     and isinstance(liveness_service, LivenessDetector)):
                 liveness_frame = liveness_service.reject_undersized(img, face)
+                if (not liveness_frame and stream and frame_pad is not None
+                        and profile.get('fast_recognition') and st.get('direct_local')):
+                    with timing_stage(self, eid, "entry_pad_join"):
+                        liveness_frame = frame_pad.take(st, img, face, liveness_service)
+                    if (not guard() or backend_generation != getattr(self.engine, 'backend_generation', 0)):
+                        return
             if not liveness_frame:
                 scheduled = (self.engine.liveness_work(liveness_service) if hasattr(self.engine, "liveness_work")
                              else self.engine.model_work() if hasattr(self.engine, "model_work") else nullcontext())

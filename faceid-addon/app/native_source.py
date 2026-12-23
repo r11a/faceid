@@ -308,6 +308,7 @@ class Watcher:
         self.pad_required = profile.get("liveness_mode") == "required"
         self.fast_recognition = bool(profile.get('fast_recognition'))
         self._pad_finish_event = None
+        self._approach_turn_event = None
         self.fps = float(profile.get('trigger_fps') or TRIGGER_FPS)
         self.rewake_seconds = float(profile.get('rewake_seconds') or 0)
         self.roi = profile.get('roi') or [0.0, 0.0, 1.0, 1.0]
@@ -1010,7 +1011,7 @@ class Watcher:
         target = round(.90 * median(samples)) if len(samples) >= 3 else 2 * self.min_face_px
         return min(ANCHOR_STRONG_MIN_FACE_PX, max(32, self.min_face_px, target))
 
-    def _pad_followup(self):
+    def _pad_followup(self, *, approaching=False):
         """Prioritize fresh, subject-bound live samples for bounded follow-ups.
 
         Scheduling hint only. Never retain an image, change the required
@@ -1027,6 +1028,21 @@ class Watcher:
             return []
         state = self._event_state(person)
         pad = state.get('liveness') or {}
+        if (not state.get('direct_local') or state.get('done') or state.get('local_only')
+                or state.get('local_sample_at') != self.last_frame_at
+                or pad.get('mode') != 'required' or state.get('access_submitted')):
+            return []
+        if approaching:
+            # One scheduling hint for a distant face. Never treat an
+            # insufficient image as live or consume a real proof turn.
+            history = state.get('liveness_history') or ()
+            if (self.fast_recognition and self._approach_turn_event != person.event
+                    and not person.priority_used and not state.get('stream_samples')
+                    and 0 <= self.source.clock() - person.opened <= CONFIRM_WINDOW
+                    and history and history[-1].get('state') == 'insufficient'
+                    and all(sample.get('live') is None for sample in history)):
+                return [person]
+            return []
         # At most one extra turn for the last independent sample. A generic
         # two-frame PAD verdict is not the entry camera's proof.
         proof = state.get('stream_liveness') or {}
@@ -1037,10 +1053,7 @@ class Watcher:
                 return []
         elif pad.get('state') != 'pending':
             return []
-        if (state.get('direct_local') and not state.get('done') and not state.get('local_only')
-                and state.get('local_sample_at') == self.last_frame_at
-                and pad.get('mode') == 'required' and not state.get('access_submitted')
-                and state.get('liveness_subject') and state.get('stream_samples')):
+        if state.get('liveness_subject') and state.get('stream_samples'):
             return [person]
         return []
 
@@ -1080,6 +1093,7 @@ class Watcher:
                         continuity_in = max(0.0, ABSENCE_MAX_GAP - age - 0.55)
                 live_work = getattr(engine, 'live_work', None)
                 pad_turn = nullcontext()
+                approach = []
                 if trial:
                     work = trial(continuity_in=continuity_in, pending=bool(candidates), motion=self._motion_wake)
                 else:
@@ -1093,12 +1107,18 @@ class Watcher:
                         schedule = getattr(engine, 'local_gpu_work', None)
                         if schedule:
                             candidates = self._pad_followup() if confirming else []
-                            pad_turn = schedule(pending=bool(candidates), motion=self._motion_wake)
+                            if confirming and self.fast_recognition and not candidates:
+                                approach = self._pad_followup(approaching=True)
+                            options = {'continuity_in':continuity_in} if self.fast_recognition else {}
+                            pad_turn = schedule(pending=bool(candidates or approach), motion=self._motion_wake,
+                                                **options)
                 with work, pad_turn:
                     if key is not None and key != self.last_frame:
                         try:
                             record, faces, backend_generation = self._detect(engine, confirming=confirming)
                             if record is not None:
+                                if approach:
+                                    self._approach_turn_event = approach[0].event
                                 for person in candidates:
                                     if self.pad_required and person.priority_used:
                                         self._pad_finish_event = person.event

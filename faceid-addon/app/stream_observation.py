@@ -24,6 +24,8 @@ from . import access1_sightings, event_sources
 from .decision import DecisionAccumulator
 from .engine import crop_face
 from .face_tracks import FaceTracker
+from .liveness import LivenessDetector
+from .timing import stage as timing_stage
 from .quality import measure_face_quality, picture_rank
 from .subject_association import (ANCHOR_PITCH_LIMITS, ANCHOR_MIN_FRONTAL, anchor_grade,
                                   local_frame_grade, single_anchor, usable_faces, mutual_assignments,
@@ -73,6 +75,36 @@ def _face_fields(face, qualities):
         return {}
 
 
+class _FramePad:
+    """One CPU computation, scoped to a single call of _associate, never evidence by itself."""
+
+    def __init__(self, session, record, face, service):
+        self.image, self.face, self.service = record['image'], face, service
+        self.bbox = tuple(face.bbox)
+        self.threshold = service.threshold
+        self.key = (record['generation'], record['sequence'])
+        self.decision = session['st']['decision']
+        self.track = session['track']
+        self.token = session['token']
+        self.future = None
+
+    def take(self, st, image, face, service):
+        future, self.future = self.future, None
+        proof = st.get('stream_proof') or {}
+        if (future is None or service is not self.service or image is not self.image
+                or face is not self.face or tuple(face.bbox) != self.bbox
+                or st.get('frame_key') != self.key or proof.get('generation') != self.key[0]
+                or proof.get('session') != self.token or proof.get('track') != self.track
+                or st.get('decision') is not self.decision or not service.enabled
+                or service.threshold != self.threshold):
+            return None
+        try:
+            return future.result()
+        except Exception:
+            _LOGGER.warning('Entry liveness calculation unavailable', exc_info=True)
+            return {'state':'unavailable','live':None,'score':None}
+
+
 class StreamObservations:
     def __init__(self, processor):
         self.processor = processor
@@ -90,6 +122,8 @@ class StreamObservations:
         self._camera_locks = {}
         self._camera_locks_lock = threading.Lock()
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='faceid-observe')
+        self._pad_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='faceid-entry-pad')
+        self._pad_slot = threading.BoundedSemaphore(1)
         self.sessions = {}
         self.online = True
         self.completed = deque(maxlen=64)
@@ -1248,6 +1282,43 @@ class StreamObservations:
                          getattr(quality, 'frontal', None), getattr(quality, 'pitch', None),
                          growing, (arrived-session['started'])*1000, focus, record.get('focus_px'))
 
+    def _start_frame_pad(self, session, reader, record, face):
+        # Only overlap independent CPU and GPU calls on a continuing native
+        # track. No backlog, no cached frames and no submission from a worker.
+        profile, st = session['profile'], session['st']
+        engine, service = self.processor.engine, getattr(self.processor, 'liveness', None)
+        if (not profile.get('fast_recognition') or profile.get('liveness_mode') != 'required'
+                or session.get('track') is None or st.get('done') or st.get('local_only')
+                or st.get('access_submitted') or not getattr(reader,'gpu_decoding',False)
+                or reader.generation != record['generation']
+                or not str(getattr(engine,'native_device','')).startswith('GPU')
+                or not isinstance(service, LivenessDetector) or not service.enabled
+                or not hasattr(engine, 'liveness_work') or service.reject_undersized(record['image'],face)):
+            return None
+        try:
+            if service.providers() != ['CPUExecutionProvider']:
+                return None
+        except Exception:
+            return None
+        job = _FramePad(session, record, face, service)
+        eid, camera = session['eid'], session['camera']
+
+        def compute():
+            with resource_camera_tag(camera), timing_stage(self.processor, eid, 'liveness_with_queue'):
+                with engine.liveness_work(service):
+                    with timing_stage(self.processor, eid, 'liveness_inference'):
+                        return service.analyze(job.image, face)
+
+        if not self._pad_slot.acquire(blocking=False):
+            return None
+        try:
+            job.future = self._pad_worker.submit(compute)
+        except RuntimeError:
+            self._pad_slot.release()
+            return None
+        job.future.add_done_callback(lambda _: self._pad_slot.release())
+        return job
+
     def _associate(self, camera, sessions, fresh, reader, record, usable, *, early=False, found_count=None, covered=()):
         image = record['image']
         timed = getattr(self.processor.engine, 'supports_embedding_timing', False) is True
@@ -1265,6 +1336,9 @@ class StreamObservations:
                 prefer()
                 fresh[0]['st']['quality_priority_used'] = True
         embed_wait = embed_compute = 0.0
+        frame_pad = None
+        if local and not early and not covered and len(fresh) == len(sessions) == len(usable) == found_count == 1:
+            frame_pad = self._start_frame_pad(fresh[0], reader, record, usable[0][0])
         pair = getattr(self.processor.engine, 'embed_local_pair', None)
         paired = None
         if (measure and len(usable) == 2 and pair and getattr(reader, 'gpu_decoding', False)
@@ -1493,7 +1567,9 @@ class StreamObservations:
                 with self.lock:s['in_sample']=True
                 try:
                     st['sighting_frame_ts'] = time.time() - (time.monotonic() - record['arrived'])
-                    self.processor._process_face(s['eid'],st,image,face,quality=qualities[id(face)],source=SOURCE)
+                    options = {'frame_pad':frame_pad} if frame_pad is not None else {}
+                    self.processor._process_face(s['eid'],st,image,face,quality=qualities[id(face)],source=SOURCE,
+                                                 **options)
                     if self.valid(s) is not None:
                         continue
                     if st.get('local_only'):

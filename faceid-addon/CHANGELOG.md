@@ -1,3 +1,9 @@
+## 7.9.9 - Early entry frames and concurrent liveness
+
+- A fast GPU entry stream with one approaching face can request one earlier check after an undersized frame. The early frame earns no liveness credit. Existing admission checks and GPU fairness limits remain in force.
+- On a continuing single-face track with CPU-only liveness and GPU recognition, calculate raw liveness while embedding the same image. A single worker has no backlog. Consume only after association and guards on the same image, face, generation, sequence, session, track, decision and detector. Busy or unsupported systems use normal processing.
+- Access1 event details distinguish first response and final report latency. Capture records first dispatch and execution reports when the controller supplies them. These are observation times, not physical door or pulse times. No new door requests, retries or polling changes.
+- Recognition thresholds, minimum face size, required samples, permissions and models remain unchanged.
 ## 7.9.8 - Entry recognition and door diagnostics
 
 - Fast required-liveness GPU streams can prioritize the last independent sample of a three-frame check. The short high-rate window continues for a single subject with pending evidence, for at most three seconds from the start of the track. A reset wakes on the next decoded frame and never restores old proof.

@@ -336,6 +336,22 @@ class Access1Tests(unittest.TestCase):
         for key in ('access1_post_http','access1_pending_wait','access1_poll_response'):
             self.assertIn(key,stages)
 
+    def test_observed_execution_is_timed_without_inferring_physical_opening(self):
+        self.ready()
+        self.integration.transport.call.side_effect=[
+            {'status':'pending'}, {'status':'dispatched'},
+            {'status':'relay_activated','execution_confirmed':True,'door_open_confirmed':False}]
+        with patch('app.access1.time.sleep'), patch.object(self.integration,'_capture') as capture:
+            result=self.integration.present(self.event())
+        self.assertFalse(result['door_open_confirmed'])
+        self.assertEqual([c.args[0] for c in self.integration.transport.call.call_args_list],['POST','GET','GET'])
+        self.assertNotIn('faceid_timing_ms',self.integration.transport.call.call_args_list[0].args[2])
+        times=json.loads(self.integration.journal.recent()[0]['result'])['faceid_timing_ms']
+        self.assertLessEqual(times['first_response'],times['dispatch'])
+        self.assertLessEqual(times['dispatch'],times['execution'])
+        self.assertEqual(times['execution'],times['last_response'])
+        self.assertEqual([c.args[1] for c in capture.call_args_list].count('access1_first_execution_report'),1)
+
     def test_lost_response_only_queries_result(self):
         self.ready();self.integration.transport.call.side_effect=[TimeoutError(),{'status':'accepted'}]
         self.assertEqual(self.integration.present(self.event())['state'],'accepted')

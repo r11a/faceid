@@ -47,7 +47,14 @@ function accessLabel(attempt) {
     };
     const outcome = states[attempt.state] || "תוצאת הבקשה אינה ידועה";
     const physical = result?.door_open_confirmed === true ? "פתיחת הדלת אומתה" : "פתיחת הדלת לא אומתה";
-    return `${outcome} · ${physical}`;
+    const timing = result?.faceid_timing_ms;
+    const measured = ["relay_activated","completed"].includes(attempt.state) &&
+      Number.isSafeInteger(timing?.first_response) && timing.first_response >= 0 &&
+      Number.isSafeInteger(timing.last_response) && timing.last_response >= timing.first_response;
+    const detail = measured
+      ? ` · מהשליחה לתגובה ראשונה ${timing.first_response} מ״ש · עד דיווח סופי ${(timing.last_response/1000).toFixed(2)} שנ׳`
+      : "";
+    return `${outcome} · ${physical}${detail}`;
 }
 
 export function VisitAccess({ eventId, camera, observations, access }) {
