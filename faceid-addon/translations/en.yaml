@@ -98,6 +98,9 @@ configuration:
   access1_enabled:
     name: Access1 · Access1 connector
     description: Door control through Access1. Pairing is done in FaceID > Access1.
+  access1_ha_receipts:
+    name: Access1 · Confirmed HA receipts
+    description: "Optional. Enter camera:slug1,slug2 for local live Access1 notifications. Leave empty to disable. This does not operate a lock."
   access1_url:
     name: Access1 · Access1 URL
     description: Door control through Access1. Pairing is done in FaceID > Access1.

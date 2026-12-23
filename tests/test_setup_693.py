@@ -175,7 +175,10 @@ def addon_config():
 def test_short_options_page_preserves_defaults_except_connection_and_automatic_cpu_tuning():
     old = json.loads((ROOT / "tests/fixtures/addon-options-6.9.2.json").read_text())
     config = addon_config()
-    assert set(config["schema"]) == set(old) | {"openvino_gpu_precision"}
+    assert set(config["schema"]) == set(old) | {"openvino_gpu_precision", "access1_ha_receipts"}
+    assert config["schema"]["access1_ha_receipts"] == "str?"
+    assert "access1_ha_receipts" not in config["options"]
+    assert '.access1_ha_receipts // ""' in (ADDON / "run.sh").read_text(encoding="utf-8")
     assert len(config["options"]) == 10
     assert all(key in old for key in config["options"])
     previous, current = run_sh_config(old), run_sh_config(config["options"])
