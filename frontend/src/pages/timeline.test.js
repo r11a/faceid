@@ -1,6 +1,15 @@
 import {expect,it,vi} from "vitest";
 import {api} from "../api.js";
-import {activityWindow,bands,fetchDay,nearest,sequences,timeWindow,tone,dateKey,midnight} from "./timeline.js";
+import {activityWindow,bands,entryText,fetchDay,nearest,sequences,timeWindow,tone,dateKey,midnight,statusText} from "./timeline.js";
+it("keeps identity, entry proof, relay and sensor separate",()=>{
+  const row={person:"Alex",liveness_status:"entry_incomplete"};
+  expect(tone(row)).toBe("unknown");
+  expect(statusText(row)).not.toContain("מאושר");
+  expect(entryText(row)).toContain("לא נשלחה");
+  const relay={...row,liveness_status:"live",access_state:"relay_activated"};
+  expect(entryText(relay)).toContain("פתיחת הדלת לא אומתה");
+  expect(entryText({...relay,door_open_confirmed:true})).toContain("פתיחת הדלת אומתה");
+});
 vi.mock("../api.js",()=>({api:vi.fn(),query:args=>new URLSearchParams(args).toString()}));
 
 it("uses local calendar days and clamps zoom at midnight",()=>{

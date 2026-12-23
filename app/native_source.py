@@ -306,6 +306,8 @@ class Watcher:
         self.shadow = event_sources.camera_source(profile) != event_sources.NATIVE
         self.local_only = profile.get("liveness_mode") == "local_only"
         self.pad_required = profile.get("liveness_mode") == "required"
+        self.fast_recognition = bool(profile.get('fast_recognition'))
+        self._pad_finish_event = None
         self.fps = float(profile.get('trigger_fps') or TRIGGER_FPS)
         self.rewake_seconds = float(profile.get('rewake_seconds') or 0)
         self.roi = profile.get('roi') or [0.0, 0.0, 1.0, 1.0]
@@ -925,6 +927,9 @@ class Watcher:
                 # 7.6.6: a short video restart is not a new visit. The observer starts its
                 # evidence over; a gap the next frame cannot bridge still ends the event.
                 self.empty_since = None
+                self._single_frame = False
+                for person in self.people:
+                    person.priority_used = False
             else:
                 self.end(reason, now)
                 self.last_frame_at, self.started_at = None, now
@@ -1006,7 +1011,7 @@ class Watcher:
         return min(ANCHOR_STRONG_MIN_FACE_PX, max(32, self.min_face_px, target))
 
     def _pad_followup(self):
-        """Give one fresh, subject-bound live sample a bounded follow-up.
+        """Prioritize fresh, subject-bound live samples for bounded follow-ups.
 
         Scheduling hint only. Never retain an image, change the required
         number of frames or reuse evidence after an observation reset.
@@ -1018,13 +1023,23 @@ class Watcher:
                 or not 0 <= self.source.clock() - self.last_frame_at <= STALE_SECONDS):
             return []
         person = self.people[0]
-        if not person.event or not person.streak or person.settled or person.priority_used:
+        if not person.event or not person.streak or person.settled:
             return []
         state = self._event_state(person)
         pad = state.get('liveness') or {}
+        # At most one extra turn for the last independent sample. A generic
+        # two-frame PAD verdict is not the entry camera's proof.
+        proof = state.get('stream_liveness') or {}
+        if person.priority_used:
+            if not (self.fast_recognition and self._pad_finish_event != person.event
+                    and state.get('stream_samples') == proof.get('live_frames') == 2
+                    and proof.get('required_frames') == 3 and proof.get('state') == 'pending'):
+                return []
+        elif pad.get('state') != 'pending':
+            return []
         if (state.get('direct_local') and not state.get('done') and not state.get('local_only')
                 and state.get('local_sample_at') == self.last_frame_at
-                and pad.get('mode') == 'required' and pad.get('state') == 'pending'
+                and pad.get('mode') == 'required' and not state.get('access_submitted')
                 and state.get('liveness_subject') and state.get('stream_samples')):
             return [person]
         return []
@@ -1085,6 +1100,8 @@ class Watcher:
                             record, faces, backend_generation = self._detect(engine, confirming=confirming)
                             if record is not None:
                                 for person in candidates:
+                                    if self.pad_required and person.priority_used:
+                                        self._pad_finish_event = person.event
                                     person.priority_used = True
                             if candidates and record is not None and getattr(self.source.processor, 'timing_diagnostics', False) is True:
                                 log.info('Local followup camera=%s sequence=%s pending=%d wait_ms=%.1f',
@@ -1135,8 +1152,14 @@ class Watcher:
         person = self.people[0]
         # Early, distant detections can use up the local-only three checks
         # before the first live sample. Bound this burst by elapsed time.
+        if now - person.opened > CONFIRM_WINDOW:
+            state = self._event_state(person)
+            if not (self.fast_recognition and state.get('liveness_subject')
+                    and state.get('stream_samples') and not state.get('access_submitted')
+                    and (state.get('stream_liveness') or {}).get('state') == 'pending'):
+                return False
         return bool(person.event and person.streak and not self._settled(person)
-                    and 0 <= now - person.opened <= CONFIRM_WINDOW
+                    and 0 <= now - person.opened <= (3.0 if self.fast_recognition else CONFIRM_WINDOW)
                     and self.last_frame_at is not None and 0 <= now - self.last_frame_at <= STALE_SECONDS)
 
     def _wait_next(self, began, clock):
@@ -1146,6 +1169,12 @@ class Watcher:
         rate = self.rate()
         ceiling = self._ceiling()
         deadline = began + 1.0 / rate
+        if (self.fast_recognition and self.pad_required and not self.shadow and self.people
+                and self.last_frame is None and hasattr(type(self.reader), 'wait_for_change')):
+            # After an invalidated decoder clock wake on the first new decode.
+            # The observer still starts over and validates the new generation.
+            self.reader.wait_for_change(None, max(0.0, deadline - clock()))
+            return
         if self._full_due is not None:
             deadline = min(deadline, self._full_due)
             self._full_due = None
@@ -1343,6 +1372,7 @@ class NativeSource:
                 # Scheduling only. Changing between advisory and required
                 # must not restart the reader or interrupt a held visit.
                 watcher.pad_required = profile.get('liveness_mode') == 'required'
+                watcher.fast_recognition = bool(profile.get('fast_recognition'))
             if self.running.is_set() and watcher.thread is None:
                 watcher.thread = threading.Thread(target=watcher.run, daemon=True,
                                                   name=f'faceid-native-{_slug(camera)}')

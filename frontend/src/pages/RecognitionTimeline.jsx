@@ -5,7 +5,7 @@ import { useResource } from "../hooks.js";
 import { eventTime } from "../home.js";
 import { EventVideo } from "../EventVideo.jsx";
 import { Empty, ErrorState, Loading, Modal } from "../ui.jsx";
-import { activityWindow, sequences, bands, dateKey, fetchDay, midnight, nearest, statusText, timeWindow, tone } from "./timeline.js";
+import { activityWindow, sequences, bands, dateKey, entryText, fetchDay, midnight, nearest, statusText, timeWindow, tone } from "./timeline.js";
 import "./timeline.css";
 
 const format = new Intl.DateTimeFormat("he-IL",{
@@ -177,6 +177,7 @@ function Browser({rows,day,Shot,Flag,initial,onView,personal,onSelect}) {
     <section className="ft-panel ft-view">
       <div className="fi-line ft-viewhead" aria-live="polite"><h2><Camera/><bdi>{row.camera}</bdi><time dir="ltr">{clock(t)}</time></h2>
         <div className="ft-state"><i className={"ft-dot "+tone(row)}/>{statusText(row)}{row.verified?" · אימות ידני":""}</div>
+        {entryText(row) && <small className="ft-entry">{entryText(row)}</small>}
       </div>
       {video && selection===row.event_id?<EventVideo eventId={row.event_id}/>:<div className="ft-stage">
         <button className="fi-shot" aria-label="נגן סרטון מהאירוע" onClick={()=>setVideo(true)}><Shot key={row.event_id} row={row} full/><Play/></button>

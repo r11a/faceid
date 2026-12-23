@@ -55,6 +55,15 @@ class Access1Tests(unittest.TestCase):
         self.integration.transport.call.return_value={'status':'accepted'}
         use_doors(self.integration,self.integration.config['cameras']['front'])
 
+    def test_direct_membership_does_not_load_directory_or_accept_removed_person(self):
+        self.gallery.has_person=Mock(return_value=True)
+        self.gallery.persons=Mock(side_effect=AssertionError("directory read"))
+        with patch.object(Gallery,'has_person',self.gallery.has_person,create=True):
+            self.assertTrue(self.integration.person_id('alice'))
+            self.gallery.has_person.return_value=False
+            with self.assertRaises(ValueError):
+                self.integration.person_id('alice')
+
     def test_walk_test_started_after_enqueue_blocks_pending_post(self):
         from app.setup_wizard import WalkTest
         self.ready()
@@ -317,6 +326,16 @@ class Access1Tests(unittest.TestCase):
         payload=self.integration.transport.call.call_args.args[2]
         self.assertEqual(payload['liveness']['confirmed_frames'],3)
         self.assertFalse({'user_id','reader_id','duration','relay','allow'} & payload.keys())
+    def test_pending_time_is_distinct_from_post_and_never_replays(self):
+        self.ready()
+        self.integration.transport.call.side_effect=[{'status':'pending'},{'status':'relay_activated'}]
+        with patch.object(self.integration,'_capture') as capture:
+            self.assertEqual(self.integration.present(self.event())['state'],'relay_activated')
+        self.assertEqual([c.args[0] for c in self.integration.transport.call.call_args_list],['POST','GET'])
+        stages=[c.args[1] for c in capture.call_args_list]
+        for key in ('access1_post_http','access1_pending_wait','access1_poll_response'):
+            self.assertIn(key,stages)
+
     def test_lost_response_only_queries_result(self):
         self.ready();self.integration.transport.call.side_effect=[TimeoutError(),{'status':'accepted'}]
         self.assertEqual(self.integration.present(self.event())['state'],'accepted')

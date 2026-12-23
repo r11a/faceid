@@ -770,7 +770,7 @@ class AuditStore:
         if wall:
             # Never send a proposed identity or the score of a corrected match.
             size = max(1, min(int(limit), 500 if timeline else 60))
-            extra = ("CASE WHEN status IN ('spoof_suspected','liveness_unconfirmed') THEN status END AS blocked"
+            extra = ("liveness_status, CASE WHEN status IN ('spoof_suspected','liveness_unconfirmed') THEN status END AS blocked"
                      if timeline else f"liveness_status, confirmations, occurrence, visit_event_id, {_VISIT_COUNT}")
             # A single WAL snapshot needs no application write lock. Even a
             # rarely seen person's history must not queue a recognition.

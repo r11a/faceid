@@ -13,11 +13,26 @@ export function timeWindow(key, seconds, anchor) {
   const left = Math.min(end-seconds,Math.max(start,anchor-seconds/2));
   return {start:left,end:left+seconds};
 }
-export const tone = row => row.blocked ? "blocked" : row.person ? "known" : "unknown";
+export const tone = row => row.blocked ? "blocked" :
+  ["entry_incomplete","pending"].includes(row.liveness_status) ? "unknown" : row.person ? "known" : "unknown";
 export const statusText = row => ({
   spoof_suspected:"חסום · חשד להתחזות", liveness_unconfirmed:"חסום · חיות לא אומתה",
   access_denied:"חסום · בקשת כניסה נדחתה",
-})[row.blocked] || (row.person ? "זיהוי מאושר" : "לא מזוהה");
+})[row.blocked] || (row.person ? "זהות זוהתה" : "לא מזוהה");
+
+export function entryText(row) {
+  if (row.liveness_status==="entry_incomplete") return "חיות לא אומתה · לא נשלחה בקשת כניסה";
+  if (row.liveness_status==="pending" && !row.access_state) return "חיות טרם אומתה";
+  const access = {
+    pending:"ממתין לבקר", dispatched:"נשלחה פקודה", accepted:"הבקשה התקבלה",
+    cancelled:"הבקשה בוטלה", expired:"פג תוקף הבקשה", failed:"הבקשה נכשלה",
+    unconfirmed:"אין אישור מהבקר", expired_unconfirmed:"פג התוקף ללא אישור",
+    relay_activated:"הבקר אישר הפעלת ממסר", completed:"הבקר דיווח על סיום"
+  }[row.access_state];
+  const physical = ["relay_activated","completed"].includes(row.access_state)
+    ? row.door_open_confirmed===true ? "פתיחת הדלת אומתה" : "פתיחת הדלת לא אומתה" : "";
+  return [row.access_state && row.liveness_status==="live" && "חיות אומתה", access, physical].filter(Boolean).join(" · ");
+}
 
 // Newest first from the server. The exact cursor preserves simultaneous events.
 export async function fetchDay(path, options) {
@@ -62,6 +77,8 @@ export function sequences(rows) {
   rows.forEach((row,i)=>{
     const group=result.at(-1),prev=rows[i-1];
     if (prev && row.camera===prev.camera && row.person===prev.person && row.blocked===prev.blocked
+        && row.liveness_status===prev.liveness_status && row.access_state===prev.access_state
+        && row.door_open_confirmed===prev.door_open_confirmed
         && eventTime(row)-eventTime(prev)<=45 && eventTime(row)-eventTime(rows[group.first])<=120) {
       group.size++;
     } else result.push({first:i,size:1});

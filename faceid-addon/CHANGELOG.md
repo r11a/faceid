@@ -1,3 +1,10 @@
+## 7.9.8 - Entry recognition and door diagnostics
+
+- Fast required-liveness GPU streams can prioritize the last independent sample of a three-frame check. The short high-rate window continues for a single subject with pending evidence, for at most three seconds from the start of the track. A reset wakes on the next decoded frame and never restores old proof.
+- Access1 identity checks avoid rebuilding the full person directory. Keep membership, identity file, mapping and fresh-stream checks at submission. Measure POST, subsequent wait and GET states separately without sending extra requests.
+- Timeline details distinguish incomplete entry evidence, controller results and confirmed physical opening. Access1 details are admin-only and specific to the selected event. Improved narrow Home Assistant layouts.
+- No changes to thresholds, required sample counts, door permissions, or replay policy. Physical opening requires separate confirmation. Existing records are not reclassified.
+
 ## 7.9.7 - A cleaner timeline on desktop and mobile
 
 - The timeline fits the active hours by default. A single time cursor moves over a neutral activity strip. The event list and viewer share the available height on desktop.
