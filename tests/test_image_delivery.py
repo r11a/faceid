@@ -18,6 +18,56 @@ from app.access_control import AccessControl
 from app.image_delivery import ImageDelivery
 
 class ImageDeliveryTests(unittest.TestCase):
+    def test_timeline_keeps_ties_repeats_and_privacy_across_cursor_and_day(self):
+        for eid, ts, status in [('prev',9,'recognized'),('a',10,'recognized'),('b',11,'recognized'),
+                                ('c',11,'ambiguous'),('d',11,'spoof_suspected'),
+                                ('e',12,'liveness_unconfirmed'),('next',20,'recognized')]:
+            self.audit.start_event(eid,'door',ts)
+            self.audit.finalize(eid,status,person='Alex',score=.78,visit_event_id='a',
+                                occurrence='arrival' if eid=='a' else 'presence_update')
+        url='/api/activity?timeline=true&date_from=10&date_to=20'
+        first=self.client.get(url+'&limit=3').json()
+        self.assertTrue(first['more'])
+        self.assertEqual([e['event_id'] for e in first['events']],['e','d','c'])
+        self.assertEqual([e['blocked'] for e in first['events']],['liveness_unconfirmed','spoof_suspected',None])
+        for row in first['events']:
+            self.assertIsNone(row['person'])
+            self.assertIsNone(row['score'])
+        older=self.client.get(url+'&before_ts=11&before_id=c').json()
+        self.assertEqual([e['event_id'] for e in older['events']],['b','a'])
+        self.assertFalse(older['more'])
+        self.assertEqual(self.client.get(url+'&person=Alex').json()['events'],older['events'])
+        self.assertFalse(self.client.get(url+'&camera=office').json()['events'])
+        self.audit.set_ground_truth('d','Bea','tester')
+        fixed=self.client.get(url+'&person=Bea').json()['events'][0]
+        self.assertIsNone(fixed['score'])
+        self.assertEqual(fixed['blocked'],'spoof_suspected')
+        for args in ('','&date_from=0&date_to=90001','&date_from=1&date_to=1',
+                     '&date_from=1&date_to=3&before_ts=2','&date_from=1&date_to=3&offset=2'):
+            self.assertEqual(self.client.get('/api/activity?timeline=true'+args).status_code,400)
+
+    def test_timeline_denial_is_exact_and_admin_only(self):
+        for eid in ('a','b'):
+            self.audit.start_event(eid,'door',10)
+            self.audit.finalize(eid,'recognized',person='Alex',score=.8,visit_event_id='a')
+        read=Mock(return_value=[dict(face_event_id='a',state='denied',result='private')])
+        self.processor.access1=SimpleNamespace(journal=SimpleNamespace(visit_attempts=read))
+        role='viewer'
+        @self.client.app.middleware('http')
+        async def session(request,call_next):
+            request.state.faceid_session={'role':role,'enforced':True}
+            return await call_next(request)
+        url='/api/activity?timeline=true&date_from=10&date_to=11'
+        for role in ('viewer','operator'):
+            self.assertNotIn('access_denied',self.client.get(url).text)
+        read.assert_not_called()
+        role='admin'
+        response=self.client.get(url)
+        self.assertNotIn('private',response.text)
+        self.assertEqual({r['event_id']:r['blocked'] for r in response.json()['events']},
+                         {'a':'access_denied','b':None})
+        read.assert_called_once()
+
     def test_passage_profile_lookup_skips_all_person_statistics_and_coaching(self):
         self.gallery.persons = Mock(return_value={'alex': {'name':'Alex','count':2,'files':['private.jpg']}})
         with patch('app.webui.gallery_coach_report') as coach, patch.object(self.audit, 'person_statistics') as stats:

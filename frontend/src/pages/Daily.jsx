@@ -326,7 +326,7 @@ function PersonProfile({ profile, navigate, onClose, onChanged, onEdit, session 
   const stats = person.statistics || {};
   return <Modal title={person.name} subtitle="אירועים מכל המצלמות" onClose={onClose} wide>
     <div className="profile-overview"><div className="profile-hero profile-hero-compact"><PersonAvatar person={person} /><div><b><MapPin />{stats.last_camera || "לא נראה עדיין"}</b><p>{relativeTime(stats.last_seen)}</p></div><ActionsMenu label={`אפשרויות עבור ${person.name}`}><button onClick={onEdit}>עריכת אדם</button></ActionsMenu></div>
-    {navigate && hasPermission(session, "activity") && <button className="text-button" onClick={()=>navigate("gallery?"+query({person:person.name}))}><MapPin/>היסטוריית מעברים</button>}
+    {navigate && hasPermission(session, "activity") && <button className="text-button" onClick={()=>navigate("gallery?"+query({person:person.name}))}><MapPin/>ציר זמן אישי והיסטוריית מעברים</button>}
     <div className="segmented profile-tabs" role="tablist" aria-label="פרטי אדם">
       <button id="person-events-tab" role="tab" aria-selected={tab === "events"} aria-controls="person-events-panel" className={tab === "events" ? "active" : ""} onClick={() => setTab("events")}><Film />אירועים</button>
       <button id="person-references-tab" role="tab" aria-selected={tab === "references"} aria-controls="person-references-panel" className={tab === "references" ? "active" : ""} onClick={() => setTab("references")}><Images />תמונות ייחוס</button>

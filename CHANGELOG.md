@@ -1,3 +1,10 @@
+## 7.9.6 - Recognition timelines and direct event playback
+
+- Browse a local calendar day or an individual person's confirmed sightings. Zoom from a day down to five minutes, drag to a time, and open grouped markers to inspect every event, including simultaneous detections.
+- Green indicates an approved identity, yellow an unknown face and red a liveness block or, for administrators, an explicit denial on that exact Access1 event. Recognition does not establish that a door opened.
+- Open the Frigate recording from the picture. Operators can assign a known or unknown event from its badge without enrolling a reference image or sending a door request.
+- Day queries use the indexed event time, bounded pages and cancellable requests. Dragging does not load images or video. Recognition thresholds, model scheduling and access policy are unchanged.
+
 ## 7.9.5 - Intercom sampling and gallery visit history
 
 - Wake a required-liveness GPU camera sooner on motion and wait for distinct decoded pictures during a short, single-person approach. Limit accelerated wakeups during continuous background movement. Skip model scheduling for faces that already fail the liveness size check.

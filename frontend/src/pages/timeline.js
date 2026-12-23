@@ -1,0 +1,64 @@
+import { api, query } from "../api.js";
+import { eventTime } from "../home.js";
+
+const pad = n => String(n).padStart(2,"0");
+export const dateKey = d => [d.getFullYear(),pad(d.getMonth()+1),pad(d.getDate())].join("-");
+export function midnight(key, delta=0) {
+  const [y,m,d] = key.split("-").map(Number);
+  return new Date(y,m-1,d+delta);
+}
+export function timeWindow(key, seconds, anchor) {
+  const start = midnight(key)/1000, end = midnight(key,1)/1000;
+  if (!seconds) return {start,end};
+  const left = Math.min(end-seconds,Math.max(start,anchor-seconds/2));
+  return {start:left,end:left+seconds};
+}
+export const tone = row => row.blocked ? "blocked" : row.person ? "known" : "unknown";
+export const statusText = row => ({
+  spoof_suspected:"חסום · חשד להתחזות", liveness_unconfirmed:"חסום · חיות לא אומתה",
+  access_denied:"חסום · בקשת כניסה נדחתה",
+})[row.blocked] || (row.person ? "זיהוי מאושר" : "לא מזוהה");
+
+// Newest first from the server. The exact cursor preserves simultaneous events.
+export async function fetchDay(path, options) {
+  const rows=[], cameras=new Set();
+  let cursor="", unavailable=false;
+  while (true) {
+    const page=await api(path+cursor,options);
+    rows.push(...page.events);
+    for (const camera of page.cameras || []) cameras.add(camera);
+    unavailable ||= !!page.access_unavailable;
+    if (!page.more) break;
+    const last=page.events.at(-1);
+    const next=last && "&"+query({before_ts:eventTime(last),before_id:last.event_id});
+    if (!next || next===cursor) throw new Error("טעינת ציר הזמן נקטעה");
+    cursor=next;
+  }
+  return {events:rows.reverse(),cameras:[...cameras].sort(),unavailable};
+}
+
+export function nearest(rows,t) {
+  let a=0,b=rows.length;
+  while (a<b) {
+    const mid=(a+b)>>1;
+    if (eventTime(rows[mid])<t) a=mid+1;
+    else b=mid;
+  }
+  if (!a) return 0;
+  return a===rows.length || t-eventTime(rows[a-1])<=eventTime(rows[a])-t ? a-1 : a;
+}
+
+// Reserve one hit target per band. The group retains every original event.
+export function bands(rows,{start,end},count) {
+  const bins=new Map();
+  rows.forEach((r,i)=>{
+    const time=eventTime(r);
+    if (time<start || time>=end) return;
+    const n=Math.floor((time-start)*count/(end-start));
+    if (!bins.has(n)) bins.set(n,{first:i,colors:new Set(),n,size:0});
+    const group=bins.get(n);
+    group.colors.add(tone(r));
+    group.size++;
+  });
+  return [...bins.values()];
+}

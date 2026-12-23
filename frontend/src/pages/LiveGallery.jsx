@@ -1,11 +1,13 @@
-import React, { memo, useEffect, useState } from "react";
-import { ArrowRight, Camera, ChevronLeft, ChevronRight, CircleHelp, Grid2X2, Grid3X3, ImageOff, Pause, Play, Route, ScanFace, UserRound, UserRoundX } from "lucide-react";
-import { assetUrl, query } from "../api.js";
+import React, { memo, useCallback, useEffect, useState } from "react";
+import { ArrowRight, Camera, ChevronLeft, ChevronRight, CircleHelp, Grid2X2, Grid3X3, History, ImageOff, Pause, Play, Route, ScanFace, UserRound, UserRoundX } from "lucide-react";
+import { api, assetUrl, query } from "../api.js";
 import { eventImageUrl, useImageRetry, useResource } from "../hooks.js";
 import { eventTime } from "../home.js";
-import { Empty, ErrorState, Loading } from "../ui.jsx";
+import { Empty, ErrorState, Loading, Modal, useToast } from "../ui.jsx";
 import { hasPermission } from "../permissions.js";
 import { EventModal } from "./Daily.jsx";
+import { RecognitionTimeline } from "./RecognitionTimeline.jsx";
+import { tone } from "./timeline.js";
 
 const time = new Intl.DateTimeFormat("he-IL", { timeStyle: "medium", hourCycle: "h23" });
 const day = new Intl.DateTimeFormat("he-IL", { dateStyle: "medium" });
@@ -32,18 +34,57 @@ export function Shot({ row, full = false, first = false, tile = false }) {
   return image.failed ? <span className="fi-missing"><ImageOff />תמונה לא זמינה</span>
     : <img src={assetUrl(image.url)} decoding="async" alt="" loading={first || full ? "eager" : "lazy"} fetchPriority={first ? "high" : "auto"} onError={image.onError} />;
 }
+function Flag({row,onAssign,onPerson}) {
+  return <div className={"ft-flags "+tone(row)}>
+    <button className={"fi-tag"+(row.person?"":" unknown")} onClick={()=>onAssign(row,true)} title="שיוך האירוע לאדם">
+      {row.person?<><bdi>{row.person}</bdi><span dir="ltr">{matchLabel(row)}</span></>:<><UserRoundX/>לא מזוהה</>}
+    </button>
+    {row.person && onPerson && <button className="ft-person" title="ציר זמן אישי" aria-label={"ציר זמן אישי של "+row.person} onClick={()=>onPerson(row)}><History/></button>}
+  </div>;
+}
+
+function Assignment({row,directory,onClose,onChanged,onVideo,onPerson}) {
+  const [label,setLabel]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  const toast=useToast();
+  const people=directory.data?.users||[];
+  const names=new Map();
+  for (const p of people) names.set(p.name,(names.get(p.name)||0)+1);
+  async function save() {
+    if (busy || !label) return;
+    setBusy(true);setError("");
+    try {
+      await api("audit/"+encodeURIComponent(row.event_id)+"/ground-truth",{method:"POST",body:JSON.stringify({label})});
+      toast("שיוך האירוע נשמר");onChanged();
+    } catch(e) {setError(e.message);setBusy(false)}
+  }
+  return <Modal title="שיוך האירוע לאדם" subtitle={row.camera+" · "+day.format(dateOf(row))+" · "+time.format(dateOf(row))} onClose={busy?()=>{}:onClose}>
+    <div className="ft-assign">
+      <button className="fi-full" aria-label="נגן סרטון מהאירוע" disabled={busy} onClick={onVideo}><Shot row={row} full/><Play/></button>
+      {row.person && <button className="text-button" disabled={busy} onClick={onPerson}><History/>ציר הזמן של <bdi>{row.person}</bdi></button>}
+      {directory.error?<ErrorState error={directory.error} retry={directory.reload}/>:directory.loading?<Loading/>:
+        <select aria-label="בחירת אדם" value={label} disabled={busy} onChange={e=>setLabel(e.target.value)}>
+          <option value="">בחירת אדם…</option>
+          {[...names].map(([name,n])=><option key={name} value={name} disabled={n>1 || name==="__unknown__"}>{name}{n>1?" · שם כפול":""}</option>)}
+          <option value="__unknown__">אדם לא מוכר</option>
+        </select>}
+      <small>השיוך מתקן את האירוע בלבד. תמונות הייחוס והרשאות הכניסה נשארות כפי שהן.</small>
+      {error && <span role="alert">{error}</span>}
+      <button className="button primary" onClick={save} disabled={!label||busy}>{busy?"שומר…":"שמירת שיוך"}</button>
+    </div>
+  </Modal>;
+}
+
 const Tile = memo(function Tile({ row, first, onView, onPerson }) {
   const when = dateOf(row);
-  const known = Boolean(row.person);
   return <article className="fi-tile">
-    <button className="fi-shot" onClick={() => onView(row)} aria-label={`פרטי אירוע · ${row.camera} · ${day.format(when)} ${time.format(when)}`}>
+    <button className="fi-shot" onClick={() => onView(row)} aria-label={`סרטון ופרטי אירוע · ${row.camera} · ${day.format(when)} ${time.format(when)}`}>
       <Shot row={row} first={first} tile />
       {row.visit_count > 1 && <span className="fi-visit-count">{row.visit_count} זיהויים</span>}
       <span className="fi-caption"><bdi>{row.camera}</bdi><time dir="ltr">{when.toDateString() === new Date().toDateString() ? "" : when.toLocaleDateString("he-IL", { day: "2-digit", month: "2-digit" })+" · "}{time.format(when)}</time></span>
     </button>
-    {known ? <button className="fi-tag" onClick={() => onPerson(row)} title={`כל המעברים של ${row.person}`}>
-      <bdi>{row.person}</bdi><span aria-label="ציון התאמה" dir="ltr">{matchLabel(row)}</span>
-    </button> : <button className="fi-tag unknown" onClick={() => onView(row)}><UserRoundX />לא מזוהה</button>}
+    <Flag row={row} onAssign={onView} onPerson={onPerson}/>
   </article>;
 }, (a,b) => a.first === b.first && a.onView === b.onView && a.onPerson === b.onPerson &&
   ["event_id","camera","person","score","verified","start_ts","updated_ts","visit_count"].every(k=>a.row[k]===b.row[k]));
@@ -92,18 +133,23 @@ export function LiveGallery({ session, navigate }) {
   const [dense, setDense] = useState(false);
   const [paused, setPaused] = useState(null);
   const linked = new URLSearchParams(location.hash.split("?")[1]).get("person");
-  const [person, setPerson] = useState(() => linked ? {person: linked} : null);
+  const [timeline,setTimeline]=useState(()=>linked?{person:linked}:null);
+  const [person, setPerson] = useState(null);
+  const [revision,setRevision]=useState(0);
   const [event, setEvent] = useState(null);
   const [focused, setFocused] = useState(null);
-  const feed = useResource("activity?" + query({wall:true, limit:dense?24:18, camera, status}), {realtime:true, poll:15000});
+  const feed = useResource("activity?" + query({wall:true, limit:dense?24:18, camera, status}), {enabled:!timeline,realtime:true, poll:15000});
   const canEdit = hasPermission(session,"users");
-  const directory = useResource("users", {enabled:!!event && canEdit && !person});
+  const directory = useResource(event?.assign?"users?compact=true":"users", {enabled:!!event && canEdit && !person});
+  const view=useCallback((row,assign=false)=>setEvent({row,assign:assign && canEdit}),[canEdit]);
+  const openPerson=useCallback((row,parent)=>setTimeline({person:row.person,event_id:row.event_id,start_ts:eventTime(row),parent}),[]);
   const fresh = feed.data?.events || [];
   const rows = paused || focused || fresh;
   const waiting = paused && !person ? fresh.filter(x=>!paused.some(e=>e.event_id===x.event_id)).length : 0;
   const cameras = [...new Set([...(feed.data?.cameras || []), ...rows.map(r=>r.camera), camera].filter(Boolean))].sort();
   const resume = () => {setPaused(null);setPerson(null);setFocused(null)};
-  const closeHistory = () => linked ? navigate("gallery") : resume();
+  const closeHistory = () => {setPerson(null);setTimeline(null);resume();if(linked)navigate("gallery")};
+  function changed(){setEvent(null);resume();setRevision(n=>n+1);feed.reload()}
   useEffect(()=>{
     const escape=e=>{ if(e.key==="Escape" && !event && person) closeHistory(); };
     window.addEventListener("keydown",escape);
@@ -111,11 +157,15 @@ export function LiveGallery({ session, navigate }) {
   },[person,event]);
   if (feed.error?.status===403 || feed.error?.status===401) return <ErrorState error={feed.error} retry={feed.reload}/>;
   return <>
-    {person ? <PassageHistory initial={person} navigate={navigate} session={session} onBack={closeHistory} waiting={waiting} onView={setEvent}/> :
+    {person ? <PassageHistory initial={person} navigate={navigate} session={session} onBack={closeHistory} waiting={waiting} onView={view}/> :
+    timeline ? <RecognitionTimeline key={timeline.person || ""} initial={timeline} Shot={Shot} Flag={Flag} revision={revision}
+      onView={view} onHistory={()=>setPerson(timeline)} onPerson={openPerson}
+      onExit={()=>timeline.parent?setTimeline(timeline.parent):closeHistory()}/> :
     <section className="fi-wall">
       <header className="fi-heading">
         <div><h1>זיהויים</h1><span className={feed.error || paused ? "fi-state held":"fi-state"} role="status">{feed.error?"אין עדכון":paused?"מושהה":feed.loading?"מתחבר":"חי"}</span></div>
-        <div><button className="icon-button fi-density" aria-label="תצוגה צפופה" aria-pressed={dense} onClick={()=>{resume();setDense(!dense)}}>{dense?<Grid2X2/>:<Grid3X3/>}</button>
+        <div className="ft-switch"><button className="button secondary" onClick={()=>setTimeline({filterCamera:camera})}><History/>ציר זמן</button>
+        <button className="icon-button fi-density" aria-label="תצוגה צפופה" aria-pressed={dense} onClick={()=>{resume();setDense(!dense)}}>{dense?<Grid2X2/>:<Grid3X3/>}</button>
         <button className={paused?"button primary":"button secondary"} onClick={()=>paused?resume():setPaused(rows)}>{paused?<><Play/>חזרה לחי{waiting?` · ${waiting}+`:""}</>:<><Pause/>השהיה</>}</button></div>
       </header>
       <div className="fi-heading fi-filters"><div className="fi-segment">{filters.map(([key,label])=><button key={key} aria-pressed={status===key} onClick={()=>{resume();setStatus(key)}}>{label}</button>)}</div>
@@ -123,10 +173,12 @@ export function LiveGallery({ session, navigate }) {
       {feed.error && <ErrorState error={feed.error} retry={feed.reload}/>}
       {feed.loading && !rows.length ? <Loading/> : !rows.length && !feed.error ? <Empty icon={ScanFace} title="אין עדיין זיהויים בתצוגה הזו" text="תמונות חדשות יופיעו כאן אוטומטית."/> :
         <div className={"fi-gallery"+(dense?" dense":"")} onFocus={e=>{if(e.target.matches(":focus-visible"))setFocused(rows)}} onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))setFocused(null)}}>
-          {rows.map((row,i)=><Tile key={row.event_id} row={row} first={!i} onView={setEvent} onPerson={setPerson}/>)}
+          {rows.map((row,i)=><Tile key={row.event_id} row={row} first={!i} onView={view} onPerson={openPerson}/>)}
         </div>}
-      <div className="fi-line fi-foot"><span><CircleHelp/>לחיצה על שם מציגה את כל המעברים. המספר הוא ציון התאמה.</span><button className="text-button" onClick={()=>navigate("events")}>לכל הפעילות<ChevronLeft/></button></div>
+      <div className="fi-line fi-foot"><span><CircleHelp/>תמונה לסרטון · {canEdit?"דגל לשיוך · ":""}שעון לציר האישי</span><button className="text-button" onClick={()=>navigate("events")}>לכל הפעילות<ChevronLeft/></button></div>
     </section>}
-    {event && <EventModal eventId={event.event_id} session={session} people={directory.data?.users || []} readOnly={!!person || !canEdit} onClose={()=>setEvent(null)} onChanged={()=>{setEvent(null);resume();feed.reload()}}/>}
+    {event && (event.assign && canEdit ? <Assignment row={event.row} directory={directory} onClose={()=>setEvent(null)}
+      onVideo={()=>view(event.row)} onChanged={changed} onPerson={()=>{setEvent(null);if(!timeline?.person)openPerson(event.row,timeline)}}/> :
+      <EventModal eventId={event.row.event_id} session={session} people={directory.data?.users || []} readOnly={!!person || !canEdit} onClose={()=>setEvent(null)} onChanged={changed}/>)}
   </>;
 }
