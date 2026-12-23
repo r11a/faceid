@@ -1023,6 +1023,27 @@ class Access1Integration:
                 self._capture(job['event'],'access1_first_'+name+'_report',
                               duration_ms=max(0,received-job['sent'])*1000)
 
+    def _result_delay(self,job,now):
+        polls=job.get('polls',0)
+        delay=RESULT_POLL_SECONDS[min(polls,len(RESULT_POLL_SECONDS)-1)]
+        event=job['event']
+        bridge=self.ha_receipts
+        if (bridge and bridge.pins and event.get('native') is True
+                and event.get('camera')==bridge.camera and event.get('slug') in bridge.slugs
+                and event.get('evidence_source')=='bounded_local_stream'
+                and event.get('liveness_confirmed') is True and not job.get('failure_reason')
+                and 'sent' in job and polls<18):
+            elapsed=now-job['sent']
+            # Most receipts follow an integer-second pulse. Check near those boundaries
+            # without raising the rate for the entire wait or adding extra workers.
+            if 0<=elapsed<.25:delay=.08
+            elif .25<=elapsed<3.4:
+                boundary=math.floor(elapsed+.16)
+                if boundary and elapsed-boundary<.28:delay=.08
+                else:delay=min(delay,max(.08,boundary+1-elapsed-.07))
+            return max(0,delay-max(0,now-job.get('last_response',now)))
+        return delay
+
     def _poll_result(self,job):
         if not self._pending(job['result']):return self._finish_result(job)
         # Reconciliation is GET-only and bound to the original connector.
@@ -1032,10 +1053,13 @@ class Access1Integration:
             return self._finish_result(job)
         remaining=min(job['deadline']-time.time(),job['monotonic_deadline']-time.monotonic())
         if remaining<=0:return self._finish_result(job)
-        # First check soon after the POST, then back off to the normal pace.
-        polls=job.get('polls',0)
-        job['polls']=polls+1
-        time.sleep(min(RESULT_POLL_SECONDS[min(polls,len(RESULT_POLL_SECONDS)-1)],remaining))
+        # Queue time counts towards the interval. Never replay an uncertain POST.
+        delay=self._result_delay(job,time.perf_counter())
+        job['polls']=job.get('polls',0)+1
+        if delay>0:time.sleep(min(delay,remaining))
+        if self.transport is not job['transport']:
+            job.update(result=None,failure_reason='access1_connector_changed')
+            return self._finish_result(job)
         if time.time()>=job['deadline'] or time.monotonic()>=job['monotonic_deadline']:
             return self._finish_result(job)
         started=time.perf_counter()

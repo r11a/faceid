@@ -1,3 +1,10 @@
+## 7.9.12 - Bounded Access1 result checks and visit deduplication
+
+- The optional HA receipt bridge checks pending results sooner near short controller pulses and counts time spent waiting in the results queue. Only GET requests are repeated. Other requests keep the normal polling schedule.
+- A verified terminal Access1 response is forwarded immediately after local checks and durable reservation. Pending, accepted, dispatched, unconfirmed and provisional authorization messages never operate a door. This version does not change the controller firmware, pulse duration or access policy.
+- Suppress a second HA receipt for a continuous native visit, even when a track splits after the existing cooldown. Recheck the pairing, assignment, camera and permission after waiting. Report separate controller, local and HA delivery times in the add-on log.
+- Existing installations retain their opt-in scope. No changes to recognition or liveness thresholds. Site-level automation and physical switch timing remain separate from this update.
+
 ## 7.9.11 - Optional Home Assistant receipts for Access1
 
 - Off by default. The add-on option `access1_ha_receipts` accepts one exact camera and an ordered list of existing FaceID slugs, for example `entry:alice,bob`. A paired, assigned door and existing Access1 identity IDs are required.

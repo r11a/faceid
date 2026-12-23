@@ -162,6 +162,73 @@ class Access1Tests(unittest.TestCase):
         finally:
             other._con.close()
 
+    @patch('app.access1_receipts._post')
+    def test_one_ha_event_per_continuous_visit_after_cooldown(self, post):
+        c,e = self._receipt_setup()
+        post.reset_mock()
+        e['path_visit']='same-visit'
+        self.assertEqual(c.present(e)['state'],'relay_activated')
+        self.assertEqual(post.call_count,1)
+        for i,visit in enumerate(('same-visit','new-visit'),1):
+            c.journal.release_later('front','alice')
+            now=time.time()+i*40
+            with patch('app.access1.time.time',return_value=now):
+                result=c.present(dict(e,event_id='split-'+str(i),path_visit=visit,evidence_ts=now))
+            self.assertEqual(result['state'],'relay_activated')
+            self.assertEqual(post.call_count,i)
+        self.assertFalse(any('path_visit' in args.args[2] for args in c.transport.call.call_args_list))
+
+    @patch('app.access1_receipts._post')
+    def test_pending_authorized_and_dispatch_never_trigger_a_receipt(self, post):
+        c,e=self._receipt_setup()
+        post.reset_mock()
+        replies=iter(['pending','dispatched','unconfirmed','blocked'])
+        def reply(method,rid,payload=None):
+            return dict(event_id=rid,status=next(replies),reason='authorized',execution_confirmed=False)
+        c.transport.call.side_effect=reply
+        with patch('app.access1.time.sleep'):
+            self.assertEqual(c.present(e)['state'],'blocked')
+        post.assert_not_called()
+        self.assertEqual([m.args[0] for m in c.transport.call.call_args_list],['POST','GET','GET','GET'])
+
+    @patch('app.access1_receipts._post')
+    def test_result_cadence_scoped_and_bounded(self, post):
+        c,e=self._receipt_setup()
+        job=dict(event=e,sent=10,last_response=11,polls=4)
+        self.assertAlmostEqual(c._result_delay(job,11),.08)
+        self.assertEqual(c._result_delay(job,11.1),0)
+        self.assertAlmostEqual(c._result_delay(dict(job,polls=18),11),.3)
+        self.assertAlmostEqual(c._result_delay(dict(job,last_response=12),12),.08)
+        self.assertAlmostEqual(c._result_delay(dict(job,last_response=13),13),.08)
+        self.assertAlmostEqual(c._result_delay(dict(job,last_response=14),14),.3)
+        for change in [dict(camera='other'),dict(slug='other'),dict(native=False),dict(liveness_confirmed=False)]:
+            self.assertAlmostEqual(c._result_delay(dict(job,event=dict(e,**change)),11),.3)
+        self.assertAlmostEqual(c._result_delay(dict(job,failure_reason='timeout'),11),.3)
+
+    @patch('app.access1_receipts._post')
+    def test_repair_during_get_delay_aborts_old_request(self, post):
+        c,e=self._receipt_setup()
+        post.reset_mock()
+        previous=c.transport
+        previous.call.side_effect=lambda *a:{'status':'pending'}
+        with patch('app.access1.time.sleep',side_effect=lambda _:setattr(c,'transport',Mock())):
+            result=c.present(e)
+        self.assertEqual(result['state'],'unconfirmed')
+        self.assertEqual(previous.call.call_count,1)
+        c.transport.call.assert_not_called()
+        post.assert_not_called()
+
+    @patch('app.access1_receipts._post')
+    def test_changed_door_permission_during_reservation_blocks_notification(self, post):
+        c,e=self._receipt_setup()
+        post.reset_mock()
+        def revoke(*args,**kwargs):
+            c.requests_enabled=False
+            return True
+        with patch.object(c.journal,'reserve_receipt',side_effect=revoke):
+            self.assertEqual(c.present(e)['state'],'relay_activated')
+        post.assert_not_called()
+
     def test_ha_receipts_are_opt_in_and_use_fixed_supervisor_route(self):
         from app.access1_receipts import configured, _post, READY
         with patch.dict('os.environ',{'FACEID_ADDON':'1','SUPERVISOR_TOKEN':'test-only'},clear=True) as env:

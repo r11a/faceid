@@ -267,7 +267,7 @@ class RequestJournal:
                 log.warning("Access1 request journal busy; outcome of %s not recorded", request_id)
                 return False
 
-    def reserve_receipt(self, request_id, camera, slug):
+    def reserve_receipt(self, request_id, camera, slug, *, visit=None):
         """Consume before reporting. Suppress a split track even across a restart."""
         with self._session(0.15) as con:
             if con is None:
@@ -284,6 +284,15 @@ class RequestJournal:
                 return False
             people = {name: at for name, at in last.get('people', {}).items() if now - at < 30}
             people[slug] = now
+            # A renewed door claim need not mean a new visit. Consume at most once
+            # per continuous visit even after the time windows expire or HA times out.
+            if visit is not None:
+                if not isinstance(visit, str) or not visit or len(visit) > 256:
+                    return False
+                visit_key = 'ha_last_visit:' + json.dumps([camera, slug])
+                if _meta(con, visit_key) == visit:
+                    return False
+                _set_meta(con, visit_key, visit)
             _set_meta(con, key, {'at': now, 'people': people})
             con.execute("COMMIT")
             return True
