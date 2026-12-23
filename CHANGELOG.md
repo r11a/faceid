@@ -1,3 +1,10 @@
+## 7.9.7 - A cleaner timeline on desktop and mobile
+
+- The timeline fits the active hours by default. A single time cursor moves over a neutral activity strip. The event list and viewer share the available height on desktop.
+- Short runs from the same camera with the same label and outcome use a neutral count. Open the count to inspect each event. Individual status indicators and direct Frigate playback remain available.
+- Only nearby rows mount thumbnails. Scrubbing previews the time without loading images or video until selection.
+- No changes to recognition, thresholds, access policy or stored events.
+
 ## 7.9.6 - Recognition timelines and direct event playback
 
 - Browse a local calendar day or an individual person's confirmed sightings. Zoom from a day down to five minutes, drag to a time, and open grouped markers to inspect every event, including simultaneous detections.

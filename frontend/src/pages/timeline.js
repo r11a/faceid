@@ -48,16 +48,35 @@ export function nearest(rows,t) {
   return a===rows.length || t-eventTime(rows[a-1])<=eventTime(rows[a])-t ? a-1 : a;
 }
 
-// Reserve one hit target per band. The group retains every original event.
+// The overview is independent of the list. Sparse hours never absorb a
+// neighbouring event just because the panel happens to be short.
+export function activityWindow(rows,day) {
+  const first=eventTime(rows[0]),last=eventTime(rows.at(-1));
+  const duration=Math.min(day.end-day.start,Math.max(300,(last-first)*1.08));
+  const start=Math.min(day.end-duration,Math.max(day.start,(last+first-duration)/2));
+  return {start,end:start+duration};
+}
+
+export function sequences(rows) {
+  const result=[];
+  rows.forEach((row,i)=>{
+    const group=result.at(-1),prev=rows[i-1];
+    if (prev && row.camera===prev.camera && row.person===prev.person && row.blocked===prev.blocked
+        && eventTime(row)-eventTime(prev)<=45 && eventTime(row)-eventTime(rows[group.first])<=120) {
+      group.size++;
+    } else result.push({first:i,size:1});
+  });
+  return result;
+}
+
 export function bands(rows,{start,end},count) {
   const bins=new Map();
-  rows.forEach((r,i)=>{
+  rows.forEach(r=>{
     const time=eventTime(r);
     if (time<start || time>=end) return;
     const n=Math.floor((time-start)*count/(end-start));
-    if (!bins.has(n)) bins.set(n,{first:i,colors:new Set(),n,size:0});
+    if (!bins.has(n)) bins.set(n,{n,size:0});
     const group=bins.get(n);
-    group.colors.add(tone(r));
     group.size++;
   });
   return [...bins.values()];
