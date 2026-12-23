@@ -1727,6 +1727,8 @@ class EventProcessor:
             "liveness_frames": liveness.get("live_frames", 0),
             # 7.6.13: a claim needs a camera that sees people leave; the door these pictures were for.
             "native": claimed,
+            # Local only. Never send the visit identifier to the controller.
+            "path_visit": st.get("path_visit") if claimed else None,
             **({"assignment": st["assignment"]} if "assignment" in st else {}),
         })
         if gate is None and claimed:

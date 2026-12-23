@@ -116,11 +116,22 @@ class Receipts:
                 return (time.time() < job["deadline"] and time.monotonic() < job["monotonic_deadline"]
                         and 0 <= time.time() - event["evidence_ts"] < 10
                         and 0 <= time.perf_counter() - job["last_response"] < 1)
-            if not fresh() or not service.journal.reserve_receipt(rid, self.camera, slug) or not fresh():
+            if not fresh():
                 return
-            if service.transport is not job["transport"] or service.assignment(self.camera) != event["assignment"]:
+            if not service.journal.reserve_receipt(rid, self.camera, slug, visit=event.get("path_visit")):
+                log.info("HA Access1 receipt suppressed by duplicate, cooldown or journal guard")
                 return
+            with service._lock:
+                if (service.transport is not job["transport"] or service.not_ready() is not None
+                        or not service.processor.camera_enabled(self.camera)
+                        or service.assignment(self.camera) != event["assignment"]
+                        or self._scope(service) != self.pins or not fresh()):
+                    return
+            issued = time.time()
+            started = time.perf_counter()
             _post(CONFIRMED, {"scope": self.pins[0], "camera": self.camera, "member": self.slugs.index(slug)+1,
-                              "event_id": str(UUID(rid)), "live_frames": frames, "issued_at": time.time(),
-                              "expires_at": min(job["deadline"], time.time()+1.5)})
-            log.info("HA Access1 receipt delivered for %s", self.camera)
+                              "event_id": str(UUID(rid)), "live_frames": frames, "issued_at": issued,
+                              "expires_at": min(job["deadline"], issued+1.5)})
+            log.info("HA Access1 receipt delivered for %s: controller_ms=%.1f local_ms=%.1f ha_ms=%.1f polls=%d",
+                     self.camera, (job["last_response"] - job.get("sent",job["last_response"]))*1000,
+                     (started-job["last_response"])*1000, (time.perf_counter()-started)*1000, job.get("polls",0))
