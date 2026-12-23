@@ -126,3 +126,71 @@ class PadSchedulingTests(doors.DoorCamera, unittest.TestCase):
         self.assertEqual([c[:3] for c in self.checks], [(WAKEUP, 0, False), (RECOGNITION, 1, False)])
         self.assertEqual(self.embeds, [(RECOGNITION, False)] * 2)
         self.assertFalse(self.queued())
+
+    def test_fast_door_poll_requires_one_current_gpu_track_and_expires(self):
+        self.step(True)
+        now = self.w.source.clock()
+        self.assertTrue(self.w._door_burst(now))
+        self.assertEqual(self.w.rate(), 8)
+        with patch.object(self.w.people[0], 'checks', 4):
+            self.assertTrue(self.w._door_burst(now))
+        self.assertFalse(self.w._door_burst(now + 2))
+        for obj, field, value in ((self.w, 'missing_frame', True), (self.w, '_single_frame', False),
+                                  (self.w, 'pad_required', False), (self.w, 'shadow', True),
+                                  (self.engine, 'native_device', 'CPU'), (self.w.people[0], 'streak', 0)):
+            with patch.object(obj, field, value):
+                self.assertFalse(self.w._door_burst(now))
+        self.assertFalse(self.queued())
+
+    def test_reader_wakeup_never_grants_a_second_sample(self):
+        from app.live_frames import LiveFrameReader
+        reader = LiveFrameReader("rtsp://example.invalid/door")
+        reader.decoded = dict(generation=1, sequence=4)
+        with patch.object(reader._decoded_changed, 'wait') as wait:
+            reader.wait_for_change((1, 3), .125)
+            reader.wait_for_change((0, 4), .125)
+            wait.assert_not_called()
+            wait.side_effect = lambda timeout: reader.decoded.update(sequence=5)
+            reader.wait_for_change((1, 4), .125)
+            wait.assert_called_once()
+        self.assertFalse(self.queued())
+
+    def test_unchanged_door_frame_waits_without_reusing_it(self):
+        from app.live_frames import LiveFrameReader
+        self.step(True)
+        self.w.stop_event.clear()
+        reader = LiveFrameReader("rtsp://example.invalid/door")
+        with patch.object(LiveFrameReader, 'gpu_decoding', True), \
+             patch.object(self.w, 'reader', reader), \
+             patch.object(reader, 'frame_key', return_value=self.w.last_frame), \
+             patch.object(reader, 'wait_for_change') as wait, \
+             patch.object(self.w.stop_event, 'wait', return_value=False):
+            self.w._wait_next(self.w.source.clock(), self.w.source.clock)
+            wait.assert_called_once_with(self.w.last_frame, .125)
+        self.assertEqual(self.m.sessions[self.w.active]['st']['stream_samples'], 1)
+        self.assertFalse(self.queued())
+
+    def test_small_stream_face_does_not_reserve_pad_or_earn_live_credit(self):
+        with patch.object(self.engine, 'liveness_work', create=True) as work:
+            self.step(None, 60)
+            work.assert_not_called()
+        st = self.m.sessions[self.w.active]['st']
+        self.assertEqual(st['liveness']['live_frames'], 0)
+        self.assertFalse(self.queued())
+
+    def test_clearer_door_picture_wins_without_counting_as_an_extra_live_sample(self):
+        from app.quality import FaceQuality
+
+        washed = FaceQuality(.85, 90, .95, 1, .15, .9, .85, True)
+        clear = FaceQuality(.80, 90, .95, .9, .92, .8, .90, True)
+        with patch.object(self.m, '_quality', return_value=washed):
+            self.step(True)
+        st = self.m.sessions[self.w.active]['st']
+        self.assertEqual(int(st['best_recognized']['alice']['crop'][0, 0, 0]), 1)
+        with patch.object(self.m, '_quality', return_value=clear):
+            self.step(True)
+        self.assertEqual(int(st['best_recognized']['alice']['crop'][0, 0, 0]), 2)
+        self.assertEqual(st['stream_samples'], 2)
+        self.assertFalse(self.queued())
+        self.step(True)
+        self.assertEqual([row['liveness_frames'] for row in self.queued()], [3])

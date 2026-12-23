@@ -38,6 +38,7 @@ const Tile = memo(function Tile({ row, first, onView, onPerson }) {
   return <article className="fi-tile">
     <button className="fi-shot" onClick={() => onView(row)} aria-label={`פרטי אירוע · ${row.camera} · ${day.format(when)} ${time.format(when)}`}>
       <Shot row={row} first={first} tile />
+      {row.visit_count > 1 && <span className="fi-visit-count">{row.visit_count} זיהויים</span>}
       <span className="fi-caption"><bdi>{row.camera}</bdi><time dir="ltr">{when.toDateString() === new Date().toDateString() ? "" : when.toLocaleDateString("he-IL", { day: "2-digit", month: "2-digit" })+" · "}{time.format(when)}</time></span>
     </button>
     {known ? <button className="fi-tag" onClick={() => onPerson(row)} title={`כל המעברים של ${row.person}`}>
@@ -45,7 +46,7 @@ const Tile = memo(function Tile({ row, first, onView, onPerson }) {
     </button> : <button className="fi-tag unknown" onClick={() => onView(row)}><UserRoundX />לא מזוהה</button>}
   </article>;
 }, (a,b) => a.first === b.first && a.onView === b.onView && a.onPerson === b.onPerson &&
-  ["event_id","camera","person","score","verified","start_ts","updated_ts"].every(k=>a.row[k]===b.row[k]));
+  ["event_id","camera","person","score","verified","start_ts","updated_ts","visit_count"].every(k=>a.row[k]===b.row[k]));
 
 function PassageHistory({ initial, navigate, session, onView, onBack, waiting }) {
   const [page, setPage] = useState(0);

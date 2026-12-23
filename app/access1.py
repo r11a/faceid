@@ -1141,4 +1141,10 @@ def register_access1_routes(app,processor,gallery,data_dir):
         return integration.connection_status()
 
     @app.get('/api/access1')
-    def access1_status():return {**integration.status(),'attempts':integration.recent()}
+    def access1_status(event_id: str | None = None):
+        if event_id is None:
+            return {**integration.status(),'attempts':integration.recent()}
+        audit = getattr(processor, 'audit', None)
+        events = audit.visit_events(event_id) if audit else [event_id]
+        return {'door_cameras': integration.status().get('door_cameras'),
+                'visit_count': len(events), 'attempts': integration.journal.visit_attempts(events)}

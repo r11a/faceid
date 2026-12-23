@@ -97,6 +97,20 @@ class HistoryWriterTests(unittest.TestCase):
 
 
 class RequestJournalTests(unittest.TestCase):
+    def test_visit_attempts_include_older_results_without_blocking_requests(self):
+        journal = RequestJournal(self.root / "door.db")
+        self.addCleanup(journal._con.close)
+        journal._con.executemany(
+            "INSERT INTO access1_attempts(request_id,face_event_id,ts,state,payload) VALUES (?,?,?,?,?)",
+            [(str(i), f"e{i}", i, "relay_activated" if i == 0 else "denied", "private") for i in range(105)])
+        self.assertNotIn("e0", [row["face_event_id"] for row in journal.recent()])
+        with journal._lock:
+            found = journal.visit_attempts(["e0", "e104", "missing"])
+        self.assertEqual([(r["face_event_id"], r["state"]) for r in found],
+                         [("e104", "denied"), ("e0", "relay_activated")])
+        self.assertNotIn("payload", found[0])
+        self.assertEqual(journal.visit_attempts([]), [])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

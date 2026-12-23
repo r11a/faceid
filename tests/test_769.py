@@ -175,6 +175,13 @@ class DeliveryTests(unittest.TestCase):
 
 
 class RankTests(unittest.TestCase):
+    def test_clipped_highlights_and_shadows_do_not_win_on_edges_alone(self):
+        values = np.random.default_rng(5).integers(0, 2, (120, 120, 3), np.uint8) * 50
+        values[:] = values[:, :, :1]
+        clear = picture_rank(values + 100, 1)
+        for offset in (0, 205):
+            self.assertLess(picture_rank(values + offset, 1), clear)
+
     def test_small_smeared_and_turned_faces_rank_lower(self):
         scene = cv2.GaussianBlur(np.random.default_rng(3).integers(0, 255, (240, 240, 3), np.uint8), (0, 0), 1.6)
 

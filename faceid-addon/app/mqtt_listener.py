@@ -1806,7 +1806,7 @@ class EventProcessor:
         if liveness_service is not None and (liveness_mode != "off" or stream_access or guest_proof_pending):
             # Only after subject association. Keep the failed frame in consensus
             # and the review evidence, without reserving a model for a size check.
-            if (source == "secure_live_snapshot" and liveness_mode == "required"
+            if (source in ("secure_live_snapshot", STREAM_SOURCE) and liveness_mode == "required"
                     and isinstance(liveness_service, LivenessDetector)):
                 liveness_frame = liveness_service.reject_undersized(img, face)
             if not liveness_frame:
@@ -2011,6 +2011,14 @@ class EventProcessor:
         if decision.status in ("recognized_candidate", "recognized"):
             evidence = st.setdefault("best_recognized", {})
             previous = evidence.get(slug)
+            if stream and liveness_mode == "required" and quality:
+                # Rank only the gallery crop. A silhouette or a face washed
+                # out by a hallway light can still have strong sharp edges.
+                # Leave quality gates, embeddings, PAD and all votes untouched.
+                light = quality_data.get("illumination", 1.0)
+                frontal = quality_data.get("frontal", 1.0)
+                evidence_rank = (evidence_rank[0] * (0.6 + 0.25 * light + 0.15 * frontal),
+                                 *evidence_rank[1:])
             if previous is None or evidence_rank > previous["rank"]:
                 evidence[slug] = {"rank": evidence_rank, "crop": crop_face(img, face.bbox).copy(),
                                   "frontal": quality_data.get("frontal", 0.0), "taken": st.get("sighting_frame_ts")}

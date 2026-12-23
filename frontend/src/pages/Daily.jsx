@@ -33,11 +33,8 @@ export function doorStatus(observations, camera, doorCameras) {
   return "אין תוצאת כניסה לאירוע ברשומות האחרונות";
 }
 
-function EventAccess({ eventId, camera, observations }) {
-  const access = useResource("access1", { poll: 5000 });
-  const attempt = access.data?.attempts?.find(row => row.face_event_id === eventId);
-  let label = access.loading ? "בודק תוצאה…" : access.error ? "נתוני הכניסה אינם זמינים" : doorStatus(observations, camera, access.data?.door_cameras);
-  if (attempt && !access.error) {
+const requestClock = new Intl.DateTimeFormat("he-IL", { timeStyle: "medium", hourCycle: "h23" });
+function accessLabel(attempt) {
     let result = attempt.result;
     if (typeof result === "string") {
       try { result = JSON.parse(result); } catch { result = null; }
@@ -50,9 +47,32 @@ function EventAccess({ eventId, camera, observations }) {
     };
     const outcome = states[attempt.state] || "תוצאת הבקשה אינה ידועה";
     const physical = result?.door_open_confirmed === true ? "פתיחת הדלת אומתה" : "פתיחת הדלת לא אומתה";
-    label = `${outcome} · ${physical}`;
-  }
-  return <div><DoorOpen /><span><b>בקרת כניסה · Access1</b><small>{label}</small></span></div>;
+    return `${outcome} · ${physical}`;
+}
+
+export function VisitAccess({ eventId, camera, observations, access }) {
+  const data = access.data;
+  // Servers without visit support return the global log. Never show unrelated requests.
+  const grouped = data?.visit_count > 1;
+  const attempts = (data?.attempts || []).filter(r => grouped || r.face_event_id === eventId);
+  const current = attempts.some(r => r.face_event_id === eventId);
+  const state = access.error ? "נתוני הכניסה אינם זמינים" : access.loading ? "בודק תוצאה…" : null;
+  return <div><DoorOpen /><span>
+    <b>{grouped ? "בקרת כניסה בביקור" : "בקרת כניסה"} · Access1</b>
+    {state ? <small>{state}</small> : <>
+      {attempts.map(row => <small key={row.request_id}>
+        {Number.isFinite(row.ts) && <><time dir="ltr">{requestClock.format(row.ts * 1000)}</time> · </>}
+        {grouped && (row.face_event_id === eventId ? "בזיהוי המוצג · " : "בזיהוי אחר בביקור · ")}
+        {accessLabel(row)}
+      </small>)}
+      {!current && <small>{grouped && "בזיהוי המוצג · "}{doorStatus(observations, camera, data?.door_cameras)}</small>}
+    </>}
+  </span></div>;
+}
+
+function EventAccess(props) {
+  const access = useResource("access1?" + query({event_id:props.eventId}), { poll: 5000 });
+  return <VisitAccess {...props} access={access}/>;
 }
 
 export function EventModal({ eventId, people = [], onClose, onChanged, session, readOnly = false }) {
@@ -110,8 +130,8 @@ export function EventModal({ eventId, people = [], onClose, onChanged, session, 
         {detail.loading ? <Loading /> : detail.error ? <ErrorState error={detail.error} retry={detail.reload} /> : <>
         <div className="review-decision"><Badge tone={info[1]}>{info[0]}</Badge><h3>{event.ground_truth === "__unknown__" ? "אדם לא מוכר" : event.ground_truth || (event.status === "recognized" ? event.person : predicted ? `ייתכן שזה ${predicted}` : null) || "אדם לא מוכר"}</h3><p>התאמה {percent(event.score)} · פער {percent(event.margin)} · {event.confirmations || 0} תמונות תומכות</p></div>
         <div className="evidence-list">
-          {canAdmin && <EventAccess eventId={eventId} camera={event.camera} observations={detail.data?.observations} />}
-          <div><ShieldAlert /><span><b>בדיקת חיוּת</b><small>{event.liveness_status === "live" ? `עברה · ${percent(event.liveness_score)}` : event.liveness_status === "spoof" ? "חשד לתמונה או מסך" : "לא הושלמה"}</small></span></div>
+          {(canAdmin || (readOnly && session?.data?.role === "admin" && hasPermission(session, "*"))) && <EventAccess eventId={eventId} camera={event.camera} observations={detail.data?.observations} />}
+          <div><ShieldAlert /><span><b>בדיקת חיוּת בזיהוי המוצג</b><small>{event.liveness_status === "live" ? `עברה · ${percent(event.liveness_score)}` : event.liveness_status === "spoof" ? "חשד לתמונה או מסך" : "לא הושלמה"}</small></span></div>
           <div><Camera /><span><b>מקור</b><small>{event.camera || "—"}</small></span></div>
           <div><Sparkles /><span><b>הקשר AI</b><small>{event.ai_description || "לא הופעל או שאין תיאור"}</small></span></div>
         </div>

@@ -67,6 +67,8 @@
 .fi-missing { display:grid; place-content:center; justify-items:center; color:var(--muted); gap:5px; font-size:12px; height:100%; }
 .fi-caption { position:absolute; z-index:1; top:7px; inset-inline:9px; display:flex; align-items:center; justify-content:space-between; gap:4px; color:white; font-size:13px; font-weight:500; text-shadow:0 1px 4px black; }
 .fi-caption bdi,.fi-tag bdi,.fi-history bdi { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.fi-visit-count { position:absolute; inset-inline-start:9px; top:30px; z-index:1; background:#101620c9; color:white; font-size:11px; line-height:1.5; border-radius:6px; padding:1px 6px; }
+.evidence-list small + small { display:block; margin-block-start:5px; }
 .fi-caption time,.fi-history time,.fi-line time,.fi-trace time { font-variant-numeric:tabular-nums; white-space:nowrap; font-size:12px; }
 .fi-tag {
   display:flex; align-items:center; gap:7px; position:absolute; bottom:10px; right:10px; max-width:calc(100% - 20px);

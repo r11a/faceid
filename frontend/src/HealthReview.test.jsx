@@ -11,7 +11,8 @@ import { useImageRetry, useResource } from "./hooks.js";
 import { api } from "./api.js";
 
 vi.mock("./hooks.js", async importOriginal => ({ ...await importOriginal(), useResource: vi.fn() }));
-vi.mock("./api.js", () => ({ api: vi.fn(), assetUrl: path => `/ingress/${path}`, query: () => "" }));
+vi.mock("./api.js", () => ({ api: vi.fn(), assetUrl: path => `/ingress/${path}`,
+  query: params => params?.event_id ? new URLSearchParams(params).toString() : "" }));
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 let renderer;
 beforeEach(() => {
@@ -189,7 +190,7 @@ describe("HTTP ingress reviews", () => {
     const content=JSON.stringify(renderer.toJSON());
     expect(content).toContain('Alice');expect(content).not.toContain('מי באמת הופיע');expect(content).not.toContain('בטל אימות');
     expect(content).not.toContain('לימוד גוף');expect(content).not.toContain('media/persons/');expect(content).not.toContain('בחר תמונות פנים');
-    expect(useResource.mock.calls.filter(([path])=>path==='access1')).toHaveLength(0);
+    expect(useResource.mock.calls.filter(([path])=>path.startsWith('access1'))).toHaveLength(0);
     expect(useResource).toHaveBeenCalledWith('activity/e1/references', expect.objectContaining({enabled:false}));
     expect(api).not.toHaveBeenCalled();
   });
@@ -200,7 +201,7 @@ describe("HTTP ingress reviews", () => {
   });
   it("keeps recognition independent of another event's door confirmation and this controller's acknowledgement", () => {
     const attempt = { face_event_id: "door-event", state: "accepted", result: JSON.stringify({ execution_confirmed: true, door_open_confirmed: false }) };
-    const data = { "audit/door-event": { event: { status: "recognized", person: "Alice", camera: "Door" } }, access1: { attempts: [
+    const data = { "audit/door-event": { event: { status: "recognized", person: "Alice", camera: "Door" } }, "access1?event_id=door-event": { attempts: [
       { face_event_id: "other", state: "completed", result: { door_open_confirmed: true } }, attempt,
     ] } };
     resources(data);
@@ -210,7 +211,7 @@ describe("HTTP ingress reviews", () => {
     expect(render()).not.toContain("פתיחת הדלת אומתה");
     attempt.result = JSON.stringify({ door_open_confirmed: true });
     expect(render()).toContain("פתיחת הדלת אומתה");
-    data.access1.attempts = data.access1.attempts.slice(0, 1);
+    data["access1?event_id=door-event"].attempts = data["access1?event_id=door-event"].attempts.slice(0, 1);
     expect(render()).toContain("אין תוצאת כניסה לאירוע ברשומות האחרונות");
   });
 

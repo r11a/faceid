@@ -107,4 +107,8 @@ def picture_rank(crop, frontal) -> float:
         return 0.0
     gray = cv2.resize(cv2.cvtColor(face, cv2.COLOR_BGR2GRAY), (PICTURE_PX, PICTURE_PX),
                       interpolation=cv2.INTER_AREA if min(face.shape[:2]) > PICTURE_PX else cv2.INTER_LINEAR)
-    return float(cv2.Laplacian(gray, cv2.CV_64F).std()) * frontal * face.shape[1] ** .5
+    # Hard edges around blown highlights and crushed shadows can look sharp
+    # even when the face has lost detail. Discount only for display selection.
+    detail = float(cv2.Laplacian(gray, cv2.CV_64F).std())
+    exposed = cv2.countNonZero(cv2.inRange(gray, 5, 250)) / gray.size
+    return detail * exposed * frontal * face.shape[1] ** .5

@@ -1,9 +1,32 @@
 import { expect, it, vi } from "vitest";
-import { doorStatus } from "./pages/Daily.jsx";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { doorStatus, VisitAccess } from "./pages/Daily.jsx";
 
 vi.mock("./api.js", () => ({ api: vi.fn(), assetUrl: path => path, query: () => "" }));
 
 const seen = (...statuses) => statuses.map(status => ({ status }));
+
+const earlier = {request_id:"one",face_event_id:"arrival",state:"relay_activated",ts:1700000000,result:'{"door_open_confirmed":false}'};
+const display = (data, error) => renderToStaticMarkup(<VisitAccess eventId="repeat" camera="Gate"
+  observations={seen("door_request_not_sent")} access={{data,error}}/>);
+
+it("keeps an earlier relay result separate from the displayed failed follow-up", () => {
+  const html = display({visit_count:2,attempts:[earlier]});
+  expect(html).toContain("בזיהוי אחר בביקור");
+  expect(html).toContain("הבקר דיווח על הפעלת הממסר");
+  expect(html).toContain("פתיחת הדלת לא אומתה");
+  expect(html).toContain("לא נאספו מספיק תמונות חיות");
+});
+
+it("never borrows a relay from a global log or stale response", () => {
+  expect(display({attempts:[earlier]})).not.toContain("ממסר");
+  expect(display({visit_count:2,attempts:[earlier]}, new Error())).not.toContain("ממסר");
+  const both = display({visit_count:2,attempts:[{request_id:"two",face_event_id:"repeat",state:"denied"}, earlier]});
+  expect(both).toContain("הגישה נדחתה");
+  expect(both).toContain("הפעלת הממסר");
+  expect(both).not.toContain("לא נאספו");
+});
 
 it("says why no door request was sent instead of calling it denied", () => {
   expect(doorStatus(seen("recognized", "door_request_not_sent"), "Door", ["Door"])).toBe("לא נשלחה בקשה לדלת: לא נאספו מספיק תמונות חיות");

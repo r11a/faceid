@@ -21,6 +21,10 @@ def _visit_member(alias: str) -> str:
             f"AND ({alias}.ground_truth IS NULL OR {alias}.ground_truth={alias}.person)")
 
 
+_SAME_VISIT = ("n.visit_event_id=events.visit_event_id AND n.camera=events.camera "
+               f"AND n.person=events.person AND {_visit_member('n')}")
+
+
 def _visit_visible(date_to: bool = False, *, passages: bool = False) -> str:
     """6.12.2: lists show each visit once, as its latest recognition (within the dates).
 
@@ -36,8 +40,7 @@ def _visit_visible(date_to: bool = False, *, passages: bool = False) -> str:
         # A long track may contain several shorter ones. Look at the
         # furthest end reached so far within this person's camera visit.
         # The short split allowance applies to starts only, never to exits.
-        bound += (" AND n.camera=events.camera AND n.person=events.person"
-                  " AND COALESCE(n.start_ts,n.updated_ts)<=MAX("
+        bound += (" AND COALESCE(n.start_ts,n.updated_ts)<=MAX("
                   f"COALESCE(events.start_ts,events.updated_ts)+{LOCAL_VISIT_GAP},"
                   "COALESCE((SELECT MAX(p.end_ts) FROM events p"
                   " WHERE p.visit_event_id=events.visit_event_id"
@@ -59,17 +62,20 @@ def _visit_visible(date_to: bool = False, *, passages: bool = False) -> str:
             " AND n.event_id GLOB 'native-*' AND n.ground_truth IS NULL"
             f" AND n.visit_event_id!=events.visit_event_id AND {_visit_member('n')}))")
     return (f"(CASE WHEN {_visit_member('events')} THEN NOT EXISTS (SELECT 1 FROM events n "
-            f"WHERE n.visit_event_id=events.visit_event_id AND {_visit_member('n')} "
+            f"WHERE {_SAME_VISIT} "
             f"AND ({newer}){bound}){overlap} "
             "ELSE (COALESCE(events.occurrence,'')!='presence_update' "
             "OR events.visit_event_id IS NOT NULL) END)")
 
 
-_VISIT_COLUMNS = (
+_VISIT_COUNT = (
     f"CASE WHEN {_visit_member('events')} THEN (SELECT COUNT(*) FROM events n "
-    f"WHERE n.visit_event_id=events.visit_event_id AND {_visit_member('n')}) ELSE 1 END AS visit_count, "
+    f"WHERE {_SAME_VISIT}) ELSE 1 END AS visit_count"
+)
+_VISIT_COLUMNS = (
+    f"{_VISIT_COUNT}, "
     f"CASE WHEN {_visit_member('events')} THEN (SELECT MIN(COALESCE(n.start_ts,n.updated_ts)) "
-    f"FROM events n WHERE n.visit_event_id=events.visit_event_id AND {_visit_member('n')}) "
+    f"FROM events n WHERE {_SAME_VISIT}) "
     "ELSE COALESCE(events.start_ts,events.updated_ts) END AS visit_first_ts"
 )
 
@@ -761,7 +767,7 @@ class AuditStore:
                           ({identity}) AS person,
                           CASE WHEN status='recognized' AND person=({identity}) THEN score END AS score,
                           CASE WHEN ground_truth IS NOT NULL THEN 1 ELSE 0 END AS verified,
-                          liveness_status, confirmations, occurrence, visit_event_id
+                          liveness_status, confirmations, occurrence, visit_event_id, {_VISIT_COUNT}
                           FROM events{where}
                           ORDER BY COALESCE(start_ts,updated_ts) DESC, event_id DESC
                           LIMIT ? OFFSET ?""", [*params, size + 1, max(0, int(offset))]).fetchall()
@@ -864,6 +870,15 @@ class AuditStore:
                     if row is not None:
                         result["playback_ts"] = row["ts"]
             return result
+
+    def visit_events(self, event_id: str):
+        """Exact siblings only. Never infer door results by name or by time."""
+        with self._connection() as con:
+            return [row[0] for row in con.execute(f"""
+                SELECT n.event_id FROM events JOIN events n ON {_SAME_VISIT}
+                WHERE events.event_id=? AND events.visit_event_id!='' AND {_visit_member('events')}
+                ORDER BY n.start_ts, n.event_id
+            """, (event_id,))] or [event_id]
 
     def event_detail(self, event_id: str):
         with self._lock, self._connection() as con:

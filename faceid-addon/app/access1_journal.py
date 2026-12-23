@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS access1_attempts (
     request_id TEXT PRIMARY KEY, face_event_id TEXT NOT NULL, ts REAL NOT NULL,
     state TEXT NOT NULL, payload TEXT, result TEXT, camera TEXT, slug TEXT);
 CREATE INDEX IF NOT EXISTS access1_attempts_ts ON access1_attempts(ts);
+CREATE INDEX IF NOT EXISTS access1_attempts_event ON access1_attempts(face_event_id);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS door_claims (
     camera TEXT NOT NULL, slug TEXT NOT NULL, ts REAL NOT NULL, request_id TEXT,
@@ -282,6 +283,20 @@ class RequestJournal:
                                  "ORDER BY ts DESC LIMIT ?", (int(limit),))
             names = [column[0] for column in cursor.description]
             return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+    def visit_attempts(self, events):
+        """Read a visit independently of the writer lock and the recent-100 window."""
+        attempts = []
+        with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=.25)) as con:
+            con.row_factory = sqlite3.Row
+            con.execute("BEGIN")
+            for start in range(0, len(events), 400):
+                batch = events[start:start+400]
+                marks = ','.join('?' for _ in batch)
+                rows = con.execute("SELECT request_id,face_event_id,ts,state,result FROM access1_attempts "
+                                   f"WHERE face_event_id IN ({marks})", batch)
+                attempts.extend(dict(row) for row in rows)
+        return sorted(attempts, key=lambda row: row['ts'], reverse=True)
 
     def claims(self, *, seconds=10.0):
         """(camera, person) of every door claim no verified departure has ended. Raises when the

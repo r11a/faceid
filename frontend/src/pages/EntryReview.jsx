@@ -18,7 +18,7 @@ const localMinute = () => {
   return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0,16);
 };
 
-function ClipReview({ row, camera, reload, adjacent, openAdjacent }) {
+function ClipReview({ row, camera, reload, adjacent, openAdjacent, session }) {
   const [labels, setLabels] = useState([row.label || "", ...(row.extra_labels || [])]);
   const [unavailable, setUnavailable] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -67,7 +67,7 @@ function ClipReview({ row, camera, reload, adjacent, openAdjacent }) {
             {item.start_ts === row.end_ts ? "לקטע שאחרי" : "לקטע שלפני"} · <time dir="ltr">{time(item.start_ts)}</time>
           </button>)}</div>
       </div>}
-      {detail && <EventModal eventId={detail} readOnly onClose={()=>setDetail("")}/>}
+      {detail && <EventModal eventId={detail} readOnly session={session} onClose={()=>setDetail("")}/>}
       {labels.map((value,i)=><div key={i} className="fi-record-choice">
         <select aria-label={"סיווג " + (i+1)} disabled={saving} value={value} onChange={e=>change(i,e.target.value)}>
           <option value="">בחירת תוצאה</option>
@@ -86,7 +86,7 @@ function ClipReview({ row, camera, reload, adjacent, openAdjacent }) {
   </div>;
 }
 
-function Sample({ resource, camera }) {
+function Sample({ resource, camera, session }) {
   const {data,error,loading,reload}=resource;
   const [picked, select] = useState("");
   const [missing, filter] = useState(false);
@@ -127,14 +127,14 @@ function Sample({ resource, camera }) {
           </select>
           <button className="icon-button" aria-label="קטע הבא" disabled={index+1===rows.length} onClick={()=>select(rows[index+1].id)}><ChevronLeft/></button>
         </div>
-        <ClipReview key={JSON.stringify([row.id,row.label,row.extra_labels])} row={row} camera={camera} reload={reload}
+        <ClipReview key={JSON.stringify([row.id,row.label,row.extra_labels])} row={row} camera={camera} reload={reload} session={session}
           adjacent={adjacent} openAdjacent={id=>{filter(false);select(id)}}/>
       </> : <p>בכל הקטעים נמצא שם מאושר.</p>}
     </>}
   </>;
 }
 
-function ReviewRange({ camera }) {
+function ReviewRange({ camera, session }) {
   const [source,setSource] = useState("events");
   const [until,setUntil] = useState(localMinute);
   const [before,apply] = useState(()=>Date.parse(until)/1000);
@@ -159,16 +159,16 @@ function ReviewRange({ camera }) {
       <small><bdi>{dateTime(after)}</bdi> – <bdi>{dateTime(before)}</bdi></small>
     </form>
     <p>{recordings ? "קטעים של 30 שניות, גם בלי אירוע ב־Frigate או ב־FaceID. יש לספור כל אדם פעם אחת בכל כניסה." : "מוצגים אירועי אדם מ־Frigate. כדי לחפש כניסות שלא יצרו אירוע, בחרו בהקלטות."}</p>
-    <Sample key={path} resource={resource} camera={camera}/>
+    <Sample key={path} resource={resource} camera={camera} session={session}/>
   </>;
 }
 
-export function EntryReview({ camera }) {
+export function EntryReview({ camera, session }) {
   const [open,setOpen] = useState(false);
   return <section className="fi-pane fi-record-review">
     <button className="fi-record-open" aria-expanded={open} onClick={()=>setOpen(!open)}>
       <Film/>בדיקת כניסות מהקלטות Frigate<ChevronDown/>
     </button>
-    {open && <ReviewRange camera={camera}/>}
+    {open && <ReviewRange camera={camera} session={session}/>}
   </section>;
 }
