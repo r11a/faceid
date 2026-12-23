@@ -909,11 +909,28 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
                 # Exact event only. Never copy another attempt from the visit,
                 # expose the journal, or infer physical access from recognition.
                 try:
-                    refused = {a["face_event_id"] for a in journal.visit_attempts(
-                        [r["event_id"] for r in result["events"]]) if a["state"] in {"blocked", "denied"}}
+                    latest = {}
+                    for attempt in journal.visit_attempts([r["event_id"] for r in result["events"]]):
+                        latest.setdefault(attempt["face_event_id"], attempt)
                     for row in result["events"]:
-                        if row["event_id"] in refused and not row["blocked"]:
+                        attempt = latest.get(row["event_id"])
+                        if not attempt:
+                            continue
+                        state = attempt["state"]
+                        if state in {"blocked", "denied"} and not row["blocked"]:
                             row["blocked"] = "access_denied"
+                        if state in {"blocked", "denied", "pending", "dispatched", "accepted", "cancelled",
+                                     "expired", "failed", "relay_activated", "completed", "unconfirmed", "expired_unconfirmed"}:
+                            row["access_state"] = state
+                            if state in {"relay_activated", "completed"}:
+                                try:
+                                    receipt = json.loads(attempt.get("result") or "null")
+                                except (TypeError, ValueError):
+                                    receipt = None
+                                if (isinstance(receipt, dict) and receipt.get("status") == state
+                                        and receipt.get("execution_confirmed") is True
+                                        and receipt.get("door_open_confirmed") is True):
+                                    row["door_open_confirmed"] = True
                 except (OSError, sqlite3.Error):
                     result["access_unavailable"] = True
             if not person or timeline:

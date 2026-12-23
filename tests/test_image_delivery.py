@@ -67,6 +67,14 @@ class ImageDeliveryTests(unittest.TestCase):
         self.assertEqual({r['event_id']:r['blocked'] for r in response.json()['events']},
                          {'a':'access_denied','b':None})
         read.assert_called_once()
+        read.return_value=[dict(face_event_id='a',state='relay_activated',
+            result='{"status":"relay_activated","execution_confirmed":true,"door_open_confirmed":true,"reason":"private"}'),
+            dict(face_event_id='b',state='relay_activated',result='{"status":"relay_activated","door_open_confirmed":true}')]
+        response=self.client.get(url)
+        self.assertNotIn('private',response.text)
+        events={r['event_id']:r for r in response.json()['events']}
+        self.assertTrue(events['a']['door_open_confirmed'])
+        self.assertNotIn('door_open_confirmed',events['b'])
 
     def test_passage_profile_lookup_skips_all_person_statistics_and_coaching(self):
         self.gallery.persons = Mock(return_value={'alex': {'name':'Alex','count':2,'files':['private.jpg']}})

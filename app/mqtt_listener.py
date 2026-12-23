@@ -1831,7 +1831,8 @@ class EventProcessor:
                          qualifying_samples=st['liveness'].get('live_frames'),
                          required_samples=st['liveness'].get('required_frames'),
                          reason='before_subject_binding')
-            if self.audit:
+            if self.audit and not (stream and liveness_mode == "required" and st.get("door_camera")
+                                   and st["liveness"]["state"] == "live"):
                 self._audit_later(self.audit.update_liveness, eid, dict(st["liveness"]), _key=("liveness", eid))
             if liveness_mode == "required" and not st["liveness"]["confirmed"]:
                 state = st["liveness"]["state"]
@@ -1947,6 +1948,9 @@ class EventProcessor:
             st['stream_liveness'] = (qualified_live_consensus(liveness_service, history, st['stream_required'])
                                      if liveness_service else {})
             st['stream_samples'] = len(history)
+            if self.audit and liveness_mode == "required" and st.get("door_camera"):
+                self._audit_later(self.audit.update_liveness, eid, dict(st["stream_liveness"]),
+                                  _key=("liveness", eid))
             st['stream_reason'] = ('same_subject_live' if history else 'identity_unconfirmed' if liveness_frame.get('live')
                                    else 'liveness_' + str(liveness_frame.get('state', 'unavailable')))
             if not history:st.pop('stream_deadline', None)
@@ -2404,6 +2408,8 @@ class EventProcessor:
                     capture_emit(self, eid, st["camera"], "access1_skipped", reason="liveness_unconfirmed",
                                  qualifying_samples=st.get("stream_samples", 0), required_samples=st.get("stream_required", 3))
                     if self.audit:
+                        if not (st.get("stream_liveness") or {}).get("confirmed"):
+                            self.audit.update_liveness(eid, {"state": "entry_incomplete"})
                         self.audit.observation(eid, st["attempts"], "door_request_not_sent",
                                                score=float(st["best_score"]), source=STREAM_SOURCE)
                 final_status = None

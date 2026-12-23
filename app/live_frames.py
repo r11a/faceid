@@ -313,8 +313,10 @@ class LiveFrameReader:
         """Wake the scheduler on a new decode. No image or evidence is returned."""
         with self._decoded_changed:
             self._decoded_changed.wait_for(
-                lambda: self.decoded is None or self.stopped.is_set() or
-                (self.decoded['generation'], self.decoded['sequence']) != key,
+                lambda: self.stopped.is_set() or
+                (self.decoded is None and key is not None) or
+                (self.decoded is not None and
+                 (self.decoded['generation'], self.decoded['sequence']) != key),
                 timeout=timeout)
 
     def frame_record(self):

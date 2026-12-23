@@ -119,6 +119,22 @@ class PadSchedulingTests(doors.DoorCamera, unittest.TestCase):
         self.assertEqual([c[2] for c in self.checks], [False, True, False])
         self.assertEqual([e['liveness_frames'] for e in self.queued()], [3])
 
+    def test_fast_entry_prioritizes_last_independent_sample_only(self):
+        self.w.fast_recognition = True
+        self.step(True)
+        self.step(True)
+        self.assertFalse(self.queued())
+        self.step(True)
+        self.assertEqual([c[2] for c in self.checks], [False, True, True])
+        self.assertEqual([e['liveness_frames'] for e in self.queued()], [3])
+
+    def test_fast_final_turn_never_converts_a_spoof_to_a_proof(self):
+        self.w.fast_recognition = True
+        for live in (True, True, False, True):
+            self.step(live)
+        self.assertFalse(self.queued())
+        self.assertEqual([c[2] for c in self.checks], [False, True, True, False])
+
     def test_cpu_keeps_regular_live_reservation(self):
         self.engine.native_device = 'CPU'
         self.step(True)
@@ -145,6 +161,11 @@ class PadSchedulingTests(doors.DoorCamera, unittest.TestCase):
     def test_reader_wakeup_never_grants_a_second_sample(self):
         from app.live_frames import LiveFrameReader
         reader = LiveFrameReader("rtsp://example.invalid/door")
+        with patch.object(reader._decoded_changed, 'wait') as wait:
+            wait.side_effect = lambda timeout: setattr(reader, 'decoded', dict(generation=1, sequence=1))
+            reader.wait_for_change(None, .125)
+            wait.assert_called_once()
+        self.assertFalse(self.queued())
         reader.decoded = dict(generation=1, sequence=4)
         with patch.object(reader._decoded_changed, 'wait') as wait:
             reader.wait_for_change((1, 3), .125)

@@ -464,6 +464,11 @@ class Gallery:
 
     # ---------- Personen ----------
 
+    def has_person(self, slug):
+        """Check the same membership as persons() without loading trim logs."""
+        with self._lock:
+            return slug in self._cache
+
     def persons(self):
         with self._lock:
             people = {

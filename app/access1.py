@@ -607,7 +607,10 @@ class Access1Integration:
 
     def person_id(self,slug,*,create=True):
         with self.gallery.assignment_lock:
-            if create and slug not in self.gallery.persons():raise ValueError('Person unavailable')
+            if create:
+                present = (self.gallery.has_person(slug) if hasattr(type(self.gallery), 'has_person')
+                           else slug in self.gallery.persons())
+                if not present:raise ValueError('Person unavailable')
             root=self.gallery.persons_dir.resolve();folder=(root/slug).resolve()
             if folder.parent!=root or not folder.is_dir():raise ValueError('Person unavailable')
             path=folder/'access1-identity.json'
@@ -943,8 +946,11 @@ class Access1Integration:
                 return {'state':'blocked', 'reason':reason, 'request_id':request_id}
             self._capture(event,'access1_post_started',state='submitting')
             self._release_post_gate(event)
+            sent=time.perf_counter()
             try:result=transport.call('POST',request_id,payload)
             except Exception as exc:failure_reason=self._result_failure(exc)
+            received=time.perf_counter()
+        self._timing(event,'access1_post_http',sent)
         self._timing(event,'access1_post',started)
         if failure_reason in ('access1_http_401','access1_http_422'):
             return self._refused(event,request_id,transport,failure_reason)
@@ -954,7 +960,7 @@ class Access1Integration:
              'failure_reason':failure_reason,'transport':transport,
              'deadline':min(expires_at,time.time()+8),
              'monotonic_deadline':time.monotonic()+max(0,min(expires_at-time.time(),8)),
-             'started':started}
+             'started':started,'pending_since':received if self._pending(result) else None}
         if defer and self._pending(result):
             try:
                 self._result_queue.put_nowait(job)
@@ -1022,6 +1028,9 @@ class Access1Integration:
             job['failure_reason']=self._result_failure(exc)
             return self._finish_result(job)
         finally:self._timing(job['event'],'access1_get',started)
+        reply=job['result']
+        self._capture(job['event'],'access1_poll_response',
+                      state=reply.get('status') if isinstance(reply,dict) else 'unconfirmed')
         return None if self._pending(job['result']) else self._finish_result(job)
 
     def _result_worker(self):
@@ -1046,6 +1055,8 @@ class Access1Integration:
 
     def _finish_result(self,job):
         result,request_id,failure_reason=job['result'],job['request_id'],job['failure_reason']
+        if job.get('pending_since') is not None:
+            self._timing(job['event'],'access1_pending_wait',job['pending_since'])
         self._timing(job['event'],'access1_result_total',job['started'])
         state=result.get('status') if result else 'unconfirmed'
         if state in ('pending','dispatched'):state='unconfirmed'
