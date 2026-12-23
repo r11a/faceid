@@ -156,10 +156,14 @@ class PadSchedulingTests(doors.DoorCamera, unittest.TestCase):
         self.assertFalse(self.queued())
 
     def test_unchanged_door_frame_waits_without_reusing_it(self):
+        from app.live_frames import LiveFrameReader
         self.step(True)
         self.w.stop_event.clear()
-        with patch.object(type(self.reader), 'frame_key', create=True, return_value=self.w.last_frame), \
-             patch.object(type(self.reader), 'wait_for_change', create=True) as wait, \
+        reader = LiveFrameReader("rtsp://example.invalid/door")
+        with patch.object(LiveFrameReader, 'gpu_decoding', True), \
+             patch.object(self.w, 'reader', reader), \
+             patch.object(reader, 'frame_key', return_value=self.w.last_frame), \
+             patch.object(reader, 'wait_for_change') as wait, \
              patch.object(self.w.stop_event, 'wait', return_value=False):
             self.w._wait_next(self.w.source.clock(), self.w.source.clock)
             wait.assert_called_once_with(self.w.last_frame, .125)
