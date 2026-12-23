@@ -1,3 +1,10 @@
+## 7.9.11 - Optional Home Assistant receipts for Access1
+
+- Off by default. The add-on option `access1_ha_receipts` accepts one exact camera and an ordered list of existing FaceID slugs, for example `entry:alice,bob`. A paired, assigned door and existing Access1 identity IDs are required.
+- Listen for `faceid_access1_receipts_ready` on startup to verify the sender and pin the scope. Changing the door binding, pairing or membership requires verifying the new scope. Member numbers start at 1 in configured order.
+- `faceid_access1_relay_confirmed` reports a current, matched Access1 output receipt after a native live request. No pending, replayed or generic mobile events. No images, names or credentials. Suppression windows are 8 seconds per camera and 30 seconds per member. No retries.
+- A receipt does not prove physical passage. The add-on never calls a switch service. Event data alone is not authentication. Verify the originating HA context, scope, member, expiry and hardware interlocks before using any notification. No changes to recognition, liveness or Access1 policy.
+
 ## 7.9.10 - Entry image selection and GPU scheduling
 
 - On fast GPU entry streams, prioritize a subject-bound liveness follow-up over routine pending detection. Existing handoffs, due continuity deadlines, deferred waiters and the number of priority turns stay in effect.
