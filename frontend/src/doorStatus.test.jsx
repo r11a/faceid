@@ -19,6 +19,16 @@ it("keeps an earlier relay result separate from the displayed failed follow-up",
   expect(html).toContain("לא נאספו מספיק תמונות חיות");
 });
 
+it("labels receipt latency separately from physical opening", () => {
+  const result = {faceid_timing_ms:{first_response:96,last_response:3470},door_open_confirmed:false};
+  const row = {...earlier,face_event_id:"repeat",result};
+  const html = display({attempts:[row]});
+  expect(html).toContain("96 מ״ש");
+  expect(html).toContain("3.47 שנ׳");
+  expect(html).toContain("פתיחת הדלת לא אומתה");
+  expect(display({attempts:[{...row,state:"denied"}]})).not.toContain("3.47");
+});
+
 it("never borrows a relay from a global log or stale response", () => {
   expect(display({attempts:[earlier]})).not.toContain("ממסר");
   expect(display({visit_count:2,attempts:[earlier]}, new Error())).not.toContain("ממסר");

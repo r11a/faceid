@@ -960,7 +960,9 @@ class Access1Integration:
              'failure_reason':failure_reason,'transport':transport,
              'deadline':min(expires_at,time.time()+8),
              'monotonic_deadline':time.monotonic()+max(0,min(expires_at-time.time(),8)),
-             'started':started,'pending_since':received if self._pending(result) else None}
+             'started':started,'pending_since':received if self._pending(result) else None,
+             'sent':sent,'first_response':received if result is not None else None}
+        self._observe_reply(job,received)
         if defer and self._pending(result):
             try:
                 self._result_queue.put_nowait(job)
@@ -1007,6 +1009,18 @@ class Access1Integration:
         if getattr(self.processor,'timing_diagnostics',False) is True:
             log.info('timing event=%s stage=%s elapsed_ms=%.1f',event.get('event_id'),stage,seconds*1000)
 
+    def _observe_reply(self,job,received):
+        """Time what this connector actually observed, never infer contact or pulse times."""
+        reply=job.get('result')
+        if not isinstance(reply,dict) or 'sent' not in job:return
+        job['last_response']=received
+        for name,seen in (('dispatch',reply.get('status')=='dispatched'),
+                          ('execution',reply.get('execution_confirmed') is True)):
+            if seen and name not in job:
+                job[name]=received
+                self._capture(job['event'],'access1_first_'+name+'_report',
+                              duration_ms=max(0,received-job['sent'])*1000)
+
     def _poll_result(self,job):
         if not self._pending(job['result']):return self._finish_result(job)
         # Reconciliation is GET-only and bound to the original connector.
@@ -1029,6 +1043,7 @@ class Access1Integration:
             return self._finish_result(job)
         finally:self._timing(job['event'],'access1_get',started)
         reply=job['result']
+        self._observe_reply(job,time.perf_counter())
         self._capture(job['event'],'access1_poll_response',
                       state=reply.get('status') if isinstance(reply,dict) else 'unconfirmed')
         return None if self._pending(job['result']) else self._finish_result(job)
@@ -1060,6 +1075,12 @@ class Access1Integration:
         self._timing(job['event'],'access1_result_total',job['started'])
         state=result.get('status') if result else 'unconfirmed'
         if state in ('pending','dispatched'):state='unconfirmed'
+        if (state in ('relay_activated','completed') and 'last_response' in job
+                and job.get('first_response') is not None):
+            # Persist receipt timing locally, never in the authorization payload.
+            result=dict(result, faceid_timing_ms={
+                name:round(max(0,job[name]-job['sent'])*1000)
+                for name in ('first_response','dispatch','execution','last_response') if name in job})
         self.journal.update(request_id,state,result)
         if result and result.get('reason') in OUTDATED_REASONS:self.sync_now()
         if failure_reason=='access1_http_401':

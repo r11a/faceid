@@ -1,5 +1,7 @@
 """Native required-PAD work gets a bounded GPU turn, never extra evidence."""
 import time
+import threading
+from contextlib import nullcontext
 import unittest
 from unittest.mock import patch
 
@@ -118,6 +120,90 @@ class PadSchedulingTests(doors.DoorCamera, unittest.TestCase):
             self.step(True)
         self.assertEqual([c[2] for c in self.checks], [False, True, False])
         self.assertEqual([e['liveness_frames'] for e in self.queued()], [3])
+
+    def test_early_turn_is_bounded_and_keeps_three_live_frames(self):
+        self.w.fast_recognition = True
+        for live,px in [(None,55),(None,60),(True,82),(True,89)]:
+            self.step(live,px)
+        self.assertFalse(self.queued())
+        self.step(True,95)
+        self.assertEqual([c[2] for c in self.checks], [False,True,False,True,True])
+        self.assertEqual([e['liveness_frames'] for e in self.queued()], [3])
+
+    def enable_fast(self):
+        self.profiles.update('front', min_face_px=48, role='entry', fast_recognition=True,
+                             liveness_mode='required', observation_source='frigate_restream',
+                             trust_local_video_network=True)
+        self.w.fast_recognition=True
+        self.engine.liveness_work=lambda service:nullcontext()
+
+    def test_cpu_pad_runs_during_embedding_and_cannot_rescue_a_spoof(self):
+        self.enable_fast()
+        self.step(True)
+        entered=threading.Event()
+        embed=self.engine.embed_face
+        def overlap(image,face):
+            self.assertTrue(entered.wait(1))
+            return embed(image,face)
+        def cpu(service):
+            entered.set()
+            return nullcontext()
+        with patch.object(self.p.liveness,'providers',return_value=['CPUExecutionProvider']), \
+             patch.object(self.engine,'liveness_work',side_effect=cpu) as work, \
+             patch.object(self.engine,'embed_face',side_effect=overlap):
+            self.step(False)
+            work.assert_called_once()
+        self.step(True)
+        self.assertFalse(self.queued())
+
+    def test_parallel_path_requires_three_results_and_never_counts_small_frames(self):
+        self.enable_fast()
+        with patch.object(self.p.liveness,'providers',return_value=['CPUExecutionProvider']), \
+             patch.object(self.engine,'liveness_work',return_value=nullcontext()) as work, \
+             patch.object(self.p,'record_timing',wraps=self.p.record_timing) as timings:
+            self.step(None,55)
+            self.step(None,63)
+            work.assert_not_called()
+            self.step(True,70)
+            self.step(True,85)
+            self.assertFalse(self.queued())
+            self.step(True,100)
+            self.assertEqual(work.call_count,3)
+            self.assertEqual(sum(c.args[0]=='entry_pad_join' for c in timings.call_args_list),3)
+        self.assertEqual([e['liveness_frames'] for e in self.queued()],[3])
+
+    def test_busy_worker_and_fallback_use_regular_pad(self):
+        self.enable_fast()
+        self.step(True)
+        with patch.object(self.m._pad_worker,'submit',side_effect=AssertionError('unexpected job')), \
+             patch.object(self.p.liveness,'providers',return_value=['CPUExecutionProvider']) as providers:
+            with self.m._pad_slot:
+                self.step(True)
+            providers.return_value=['OpenVINOExecutionProvider']
+            self.step(True)
+        self.assertEqual([e['liveness_frames'] for e in self.queued()],[3])
+
+    def test_prepared_result_bound_to_one_frame_track_and_subject_history(self):
+        from app.stream_observation import _FramePad
+        from concurrent.futures import Future
+        self.step(True)
+        session=self.m.sessions[self.w.active]
+        st=session['st']
+        record=self.reader.record
+        face=self.faces[0]
+        def prepare():
+            job=_FramePad(session,record,face,self.p.liveness)
+            job.future=Future()
+            job.future.set_result({'live':True})
+            return job
+        args=(record['image'],face,self.p.liveness)
+        for change in ({'frame_key':(1,55)}, {'decision':object()}, {'stream_proof':{}},
+                       {'stream_proof':dict(st['stream_proof'],track='other')}):
+            self.assertIsNone(prepare().take(dict(st,**change),*args))
+        self.assertIsNone(prepare().take(st,record['image'].copy(),face,self.p.liveness))
+        job=prepare()
+        self.assertTrue(job.take(st,*args)['live'])
+        self.assertIsNone(job.take(st,*args))
 
     def test_fast_entry_prioritizes_last_independent_sample_only(self):
         self.w.fast_recognition = True
