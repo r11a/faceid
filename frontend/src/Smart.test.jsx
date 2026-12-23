@@ -60,6 +60,11 @@ it("opens grouped events including ties and starts playback only for a selected 
   await mount(<LiveGallery/>);
   await click("ציר זמן");
   expect(renderer.root.findAllByType("video")).toHaveLength(0);
+  const rail=renderer.root.findByProps({className:"ft-rail"});
+  expect(words(rail)).toBe(words(rail.findByProps({className:"ft-cursor"})));
+  const list=renderer.root.findByProps({className:"ft-rows"});
+  expect(list.findAllByType("i")).toHaveLength(0);
+  expect(words(list.findByProps({className:"ft-marker"}))).toBe("42");
   await act(()=>renderer.root.findByProps({className:"ft-marker"}).props.onClick());
   for (let i=0;i<2;i++) await act(()=>renderer.root.findAllByType("button").find(b=>words(b)==="הבא").props.onClick());
   const group=renderer.root.findAllByProps({className:"ft-rows"}).at(-1);
