@@ -1,3 +1,9 @@
+## 7.9.13 - Optional delivery for each confirmed Access1 request
+
+- Enable `access1_ha_each_grant` with an existing `access1_ha_receipts` binding to report each distinct verified Access1 grant immediately. This removes the 8-second camera and 30-second person notification windows and the extra reporting limit for continuous visits. Existing installations keep their original behavior by default.
+- Native door claims, live evidence, final execution confirmation, scope and freshness checks still apply. The same request cannot be sent twice. Separate grants can occur during one visit. Only use this mode with an automation that checks the switch and avoids extending an active pulse.
+- No changes to recognition thresholds or relay configuration. A notification is not confirmation of physical movement.
+
 ## 7.9.12 - Bounded Access1 result checks and visit deduplication
 
 - The optional HA receipt bridge checks pending results sooner near short controller pulses and counts time spent waiting in the results queue. Only GET requests are repeated. Other requests keep the normal polling schedule.
