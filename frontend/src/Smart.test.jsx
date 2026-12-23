@@ -14,7 +14,7 @@ vi.mock("./hooks.js",()=>({
   useImageRetry:url=>({url}),
   useResource:(path)=>({reload:fixtures.reload,data:path.startsWith("entry-review?")?fixtures.review(path):path==="setup/walk-test"?fixtures.test:
     path.startsWith("acquisition-")?{cameras:["Door"],active:[],recent:[{event_id:"abc",camera:"Door",samples:2,timeline:[{stage:"qualifying_sample",elapsed_ms:85}]}]}:
-    {events:fixtures.rows,cameras:["Door","Lobby"]}})
+    {events:path.includes("timeline=true")?fixtures.rows.filter(r=>!path.includes("person=")||r.person==="Anna").slice().reverse():fixtures.rows,cameras:["Door","Lobby"]}})
 }));
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
 let renderer;
@@ -36,9 +36,38 @@ it("renders tiles, goes from a name to its history and keeps different identitie
   expect(words(button("Anna"))).toContain("0.76");
   expect(button("לא מזוהה")).toBeDefined();
   await click("Anna");
+  await click("ציר הזמן של");
+  expect(words(renderer.root)).toContain("ציר אישי");
+  expect(words(renderer.root.findByProps({className:"ft-rows"}))).not.toContain("Door");
+  await click("היסטוריית מעברים");
   expect(renderer.root.findByProps({className:"fi-history"}).findAllByType("button")).toHaveLength(1);
   await click("חזרה לחי");
   expect(button("Anna")).toBeDefined();
+});
+it("assigns the exact unknown event and does not write from a viewer session",async()=>{
+  fixtures.api.mockResolvedValue({ok:true});
+  await mount(<LiveGallery/>);
+  await click("לא מזוהה");
+  await act(()=>renderer.root.findByProps({"aria-label":"בחירת אדם"}).props.onChange({target:{value:"Anna"}}));
+  await click("שמירת שיוך");
+  expect(fixtures.api).toHaveBeenCalledWith("audit/b/ground-truth",{method:"POST",body:JSON.stringify({label:"Anna"})});
+  await act(()=>renderer.update(<LiveGallery session={{data:{enforced:true,role:"viewer",tabs:["activity"]}}}/>));
+  await click("לא מזוהה");
+  expect(renderer.root.findByType("event-modal").props.readOnly).toBe(true);
+});
+it("opens grouped events including ties and starts playback only for a selected thumbnail",async()=>{
+  fixtures.rows=Array.from({length:42},(_,i)=>({...fixtures.rows[0],event_id:"e"+i,start_ts:Date.now()/1000}));
+  await mount(<LiveGallery/>);
+  await click("ציר זמן");
+  expect(renderer.root.findAllByType("video")).toHaveLength(0);
+  await act(()=>renderer.root.findByProps({className:"ft-marker"}).props.onClick());
+  for (let i=0;i<2;i++) await act(()=>renderer.root.findAllByType("button").find(b=>words(b)==="הבא").props.onClick());
+  const group=renderer.root.findAllByProps({className:"ft-rows"}).at(-1);
+  expect(group.findAllByProps({className:"fi-thumb"})).toHaveLength(2);
+  await act(()=>group.findAllByProps({className:"fi-thumb"})[1].props.onClick());
+  expect(renderer.root.findByType("video").props.src).toContain("activity/e0/clip");
+  await act(()=>renderer.root.findByProps({"aria-label":"אירוע קודם"}).props.onClick());
+  expect(renderer.root.findAllByType("video")).toHaveLength(0);
 });
 it("holds the visual order during pause and catches up on resume",async()=>{
   await mount(<LiveGallery/>);
@@ -53,7 +82,8 @@ it("requests separate returns only for the person view and opens each shot indep
   fixtures.rows.push({...fixtures.rows[0],event_id:"again",start_ts:35,occurrence:"presence_update"});
   await mount(<LiveGallery/>);
   expect(query).not.toHaveBeenCalledWith(expect.objectContaining({include_presence_updates:true}));
-  await click("Anna");
+  await act(()=>renderer.root.findAllByProps({"aria-label":"ציר זמן אישי של Anna"})[0].props.onClick());
+  await click("היסטוריית מעברים");
   expect(query).toHaveBeenCalledWith(expect.objectContaining({person:"Anna",wall:true,status:"recognized",include_presence_updates:true}));
   const rows=renderer.root.findByProps({className:"fi-history"}).findAllByType("button");
   expect(rows).toHaveLength(2);

@@ -877,12 +877,21 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
 
     @app.get("/api/activity")
     def activity(
+        request: Request,
         limit: int = 100, offset: int = 0, status: str | None = None,
         person: str | None = None, camera: str | None = None,
         date_from: float | None = None, date_to: float | None = None,
         q: str | None = None, include_presence_updates: bool = False,
-        wall: bool = False,
+        wall: bool = False, timeline: bool = False,
+        before_ts: float | None = None, before_id: str | None = None,
     ):
+        if timeline:
+            # Half-open local day, allowing the extra hour at a DST transition.
+            if (date_from is None or date_to is None or not 0 < date_to - date_from <= 25 * 3600
+                    or offset or (before_ts is None) != (before_id is None)
+                    or (before_ts is not None and not date_from <= before_ts < date_to)):
+                raise HTTPException(400, "Invalid timeline window or cursor")
+            wall = True
         if processor.audit is None:
             return {"events": [], "scenarios": []}
         if wall:
@@ -892,8 +901,22 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
                 wall=True, limit=limit, offset=offset, person=person, camera=camera,
                 status=status, date_from=date_from, date_to=date_to,
                 passages=bool(person) and status == "recognized" and include_presence_updates,
+                timeline=timeline, before_ts=before_ts, before_id=before_id,
             )
-            if not person:
+            session = getattr(request.state, "faceid_session", {})
+            journal = getattr(getattr(processor, "access1", None), "journal", None)
+            if timeline and journal and result["events"] and session.get("role") == "admin":
+                # Exact event only. Never copy another attempt from the visit,
+                # expose the journal, or infer physical access from recognition.
+                try:
+                    refused = {a["face_event_id"] for a in journal.visit_attempts(
+                        [r["event_id"] for r in result["events"]]) if a["state"] in {"blocked", "denied"}}
+                    for row in result["events"]:
+                        if row["event_id"] in refused and not row["blocked"]:
+                            row["blocked"] = "access_denied"
+                except (OSError, sqlite3.Error):
+                    result["access_unavailable"] = True
+            if not person or timeline:
                 profiles = getattr(processor, "camera_profiles", None)
                 result["cameras"] = sorted(set(profiles.all() if profiles else ()) |
                                            set(getattr(processor, "cameras", ()) or ()) |

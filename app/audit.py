@@ -703,14 +703,22 @@ class AuditStore:
         date_to: float | None = None, query: str | None = None,
         include_presence_updates: bool = False,
         confirmed_identity: bool = False, identity_names: list[str] | None = None,
-        wall: bool = False, passages: bool = False,
+        wall: bool = False, passages: bool = False, timeline: bool = False,
+        before_ts: float | None = None, before_id: str | None = None,
     ):
         # Dashboard filters describe confirmed people, not recognition candidates.
         identity = "CASE WHEN ground_truth IS NOT NULL THEN NULLIF(ground_truth, '__unknown__') WHEN status='recognized' THEN person END"
         clauses, params = [], []
+        if timeline:
+            # One marker per observation, including repeats within a visit. A
+            # rejected candidate must never become a personal timeline entry.
+            wall = include_presence_updates = True
         if wall:
             confirmed_identity = True
-            clauses.append("(status IN ('recognized','unknown','ambiguous') OR ground_truth IS NOT NULL)")
+            visible = "status IN ('recognized','unknown','ambiguous') OR ground_truth IS NOT NULL"
+            if timeline:
+                visible += " OR status IN ('spoof_suspected','liveness_unconfirmed')"
+            clauses.append(f"({visible})")
         if not include_presence_updates:
             clauses.append(_visit_visible(date_to is not None, passages=passages))
             if date_to is not None:
@@ -742,8 +750,11 @@ class AuditStore:
             clauses.append("COALESCE(start_ts, updated_ts)>=?")
             params.append(float(date_from))
         if date_to is not None:
-            clauses.append("COALESCE(start_ts, updated_ts)<=?")
+            clauses.append("COALESCE(start_ts, updated_ts)<?" if timeline else "COALESCE(start_ts, updated_ts)<=?")
             params.append(float(date_to))
+        if timeline and before_ts is not None:
+            clauses.append("(COALESCE(start_ts, updated_ts), event_id) < (?, ?)")
+            params.extend((before_ts, before_id))
         if query:
             like = f"%{query.strip()}%"
             if confirmed_identity:
@@ -758,7 +769,9 @@ class AuditStore:
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         if wall:
             # Never send a proposed identity or the score of a corrected match.
-            size = max(1, min(int(limit), 60))
+            size = max(1, min(int(limit), 500 if timeline else 60))
+            extra = ("CASE WHEN status IN ('spoof_suspected','liveness_unconfirmed') THEN status END AS blocked"
+                     if timeline else f"liveness_status, confirmations, occurrence, visit_event_id, {_VISIT_COUNT}")
             # A single WAL snapshot needs no application write lock. Even a
             # rarely seen person's history must not queue a recognition.
             with self._connection() as con:
@@ -767,7 +780,7 @@ class AuditStore:
                           ({identity}) AS person,
                           CASE WHEN status='recognized' AND person=({identity}) THEN score END AS score,
                           CASE WHEN ground_truth IS NOT NULL THEN 1 ELSE 0 END AS verified,
-                          liveness_status, confirmations, occurrence, visit_event_id, {_VISIT_COUNT}
+                          {extra}
                           FROM events{where}
                           ORDER BY COALESCE(start_ts,updated_ts) DESC, event_id DESC
                           LIMIT ? OFFSET ?""", [*params, size + 1, max(0, int(offset))]).fetchall()

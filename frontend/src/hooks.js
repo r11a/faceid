@@ -39,7 +39,7 @@ export function resourceState(state, path, enabled) {
   return { data: state.data, error: state.error, loading: state.loading };
 }
 
-export function useResource(path, { poll = 0, enabled = true, realtime = false } = {}) {
+export function useResource(path, { poll = 0, enabled = true, realtime = false, fetchResource = api } = {}) {
   const [state, setState] = useState({ path, enabled, data: null, error: null, loading: enabled });
   const request = useRef(null);
   const load = useCallback(() => request.current?.load(false), []);
@@ -51,7 +51,7 @@ export function useResource(path, { poll = 0, enabled = true, realtime = false }
     const update = change => setState(current => ({
       ...(typeof change === "function" ? change(current) : change), path, enabled,
     }));
-    const loader = createResourceLoader(path, update);
+    const loader = createResourceLoader(path, update, fetchResource);
     request.current = loader;
     update({ data: null, error: null, loading: true });
     load();
@@ -66,7 +66,7 @@ export function useResource(path, { poll = 0, enabled = true, realtime = false }
       window.clearInterval(timer); unsubscribe?.();
       if ((poll || realtime) && typeof document !== "undefined") document.removeEventListener?.("visibilitychange", shown);
     };
-  }, [path, enabled, load, poll, realtime]);
+  }, [path, enabled, load, poll, realtime, fetchResource]);
   return { ...resourceState(state, path, enabled), reload: load,
     setData: (data) => setState({ path, enabled, data, error: null, loading: false }) };
 }
