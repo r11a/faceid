@@ -73,6 +73,9 @@ class DoorTests(loop.DoorCamera, unittest.TestCase):
     def look(self, seconds, *people, video=True):
         """Four pictures per second of (name, place, live); returns who Access1 was asked for."""
         before = len(self.requests)
+        # Required PAD needs an actual 80 px sample. Scale the entire scene so
+        # the relative distance between two walkers never changes.
+        scale = 2 if self.w.pad_required else 1
         for _ in range(int(seconds * 4)):
             self.clock += .25
             if not video:
@@ -83,12 +86,11 @@ class DoorTests(loop.DoorCamera, unittest.TestCase):
             for name, x, live in people:
                 vector = np.zeros(4, np.float32)
                 vector[self.WHO[name]], vector[3] = 1, self.sequence % 90 / 400
-                # Match the 80 px PAD sample returned by the simulated camera above.
-                faces.append(SimpleNamespace(bbox=np.array([x, 10, x + 80, 90], np.float32), det_score=.99, live=live,
+                faces.append(SimpleNamespace(bbox=np.array([x, 20, x + 40, 70], np.float32) * scale, det_score=.99, live=live,
                                              normed_embedding=vector / np.linalg.norm(vector)))
             self.reader.record = {'sequence': self.sequence, 'generation': 1, 'arrived': self.clock,
                                   'pts_ms': self.clock * 1000,
-                                  'image': np.full((100, 900, 3), [*divmod(self.sequence, 250), 0], np.uint8)}
+                                  'image': np.full((100 * scale, 900 * scale, 3), [*divmod(self.sequence, 250), 0], np.uint8)}
             self.w._dispatch_detection(self.reader.record, faces, 0, self.engine, self.clock)
             self.m.tick()
             for eid, st in list(self.p.events.items()):             # FaceID's sampler saves what had to wait
