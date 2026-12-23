@@ -1,3 +1,10 @@
+## 7.9.10 - Entry image selection and GPU scheduling
+
+- On fast GPU entry streams, prioritize a subject-bound liveness follow-up over routine pending detection. Existing handoffs, due continuity deadlines, deferred waiters and the number of priority turns stay in effect.
+- Recheck the native-resolution search window after waiting for the GPU. If a full scan is due or input continuity is uncertain, search the whole scene. Never upscale a small face to satisfy liveness.
+- Prefer a live, well-exposed, detailed native crop of the same identity for the gallery. Image ranking is independent of recognition, liveness and access decisions.
+- No changes to thresholds, required samples, reader assignments, Access1 commands, relay timing or door permissions. A controller receipt measures report arrival only.
+
 ## 7.9.9 - Early entry frames and concurrent liveness
 
 - A fast GPU entry stream with one approaching face can request one earlier check after an undersized frame. The early frame earns no liveness credit. Existing admission checks and GPU fairness limits remain in force.

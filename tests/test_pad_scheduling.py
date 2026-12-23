@@ -205,6 +205,54 @@ class PadSchedulingTests(doors.DoorCamera, unittest.TestCase):
         self.assertTrue(job.take(st,*args)['live'])
         self.assertIsNone(job.take(st,*args))
 
+    def test_entry_turn_requires_a_live_subject_and_resets(self):
+        self.w.fast_recognition = True
+        turns = []
+        def detect(*args, **kwargs):
+            turns.append(getattr(self.lock._local, 'entry', False))
+            return self.detect(*args, **kwargs)
+        self.engine.detect_frame_record = detect
+        for sample, px in [(None, 55), (True, 80), (True, 90), (True, 100)]:
+            self.step(sample, px)
+            self.assertFalse(self.lock._local.entry)
+        self.assertEqual(turns, [False, False, True, True])
+        self.assertEqual(len(self.queued()), 1)
+
+    def test_entry_cannot_jump_an_urgent_deferred_or_embedding_turn(self):
+        routine = dict(kind=CONFIRMATION, arrived=1, pending=True, urgent_at=2)
+        entry = dict(kind=CONFIRMATION, arrived=1, pending=True, entry=True)
+        self.lock._queue = {1: routine, 2: entry}
+        self.assertEqual(self.lock._priority(1.5), 2)
+        self.assertEqual(self.lock._priority(2), 1)
+        for option in ({'deferred': True}, {'pair': object()}):
+            with patch.dict(routine, option):
+                self.assertEqual(self.lock._priority(1.5), 1)
+        with patch.dict(entry, pending=False):
+            self.assertEqual(self.lock._priority(1.5), 1)
+
+    def test_entry_region_rechecks_scene_after_queueing(self):
+        self.w.fast_recognition = True
+        self.step(True)
+        frame = dict(self.reader.record, sequence=2, pts_ms=1300, arrived=self.w.last_frame_at + .15)
+        with patch.object(self.w.source, 'clock', return_value=self.w.searched_at + .01) as clock:
+            boxes, whole = self.w._entry_region(frame)
+            self.assertEqual(len(boxes), 1)
+            self.assertFalse(whole)
+            self.assertEqual(self.w._entry_region(dict(frame, generation=2)), ((), True))
+            self.assertEqual(self.w._entry_region(dict(frame, image=frame['image'][:100])), ((), True))
+            self.assertTrue(self.w._entry_region(dict(frame, pts_ms=None))[1])
+            clock.return_value += 1
+            self.assertEqual(self.w._entry_region(frame), (boxes, True))
+        self.assertFalse(self.queued())
+
+    def test_actual_live_capture_replaces_undersized_gallery_crop(self):
+        self.step(None, 58)
+        self.step(True, 88)
+        st = self.m.sessions[self.w.active]['st']
+        self.assertEqual(int(st['best_recognized']['alice']['crop'][0, 0, 0]), 2)
+        self.assertEqual(st['stream_samples'], 1)
+        self.assertFalse(self.queued())
+
     def test_fast_entry_prioritizes_last_independent_sample_only(self):
         self.w.fast_recognition = True
         self.step(True)

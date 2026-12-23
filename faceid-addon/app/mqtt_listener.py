@@ -26,7 +26,7 @@ from . import access1_sightings
 from .engine import FaceEngine, crop_face
 from .hires import upgrade_face
 from .decision import DecisionAccumulator, DecisionPolicy
-from .quality import measure_face_quality
+from .quality import measure_face_quality, picture_rank
 from .face_tracks import FaceTracker
 from .subject_association import single_anchor, mutual_assignments, overlapping_indices, usable_faces
 from .liveness import LivenessDetector, MIN_PAD_FACE_PX, qualified_live_consensus
@@ -2021,16 +2021,25 @@ class EventProcessor:
         if decision.status in ("recognized_candidate", "recognized"):
             evidence = st.setdefault("best_recognized", {})
             previous = evidence.get(slug)
+            crop = None
             if stream and liveness_mode == "required" and quality:
                 # Rank only the gallery crop. A silhouette or a face washed
                 # out by a hallway light can still have strong sharp edges.
                 # Leave quality gates, embeddings, PAD and all votes untouched.
                 light = quality_data.get("illumination", 1.0)
                 frontal = quality_data.get("frontal", 1.0)
-                evidence_rank = (evidence_rank[0] * (0.6 + 0.25 * light + 0.15 * frontal),
-                                 *evidence_rank[1:])
+                # Compare actual native crops at equal scale. Prefer a live
+                # picture over a distant candidate, then use bounded detail
+                # so high-frequency noise cannot dominate the quality score.
+                crop = crop_face(img, face.bbox)
+                detail = picture_rank(crop, frontal)
+                visual = evidence_rank[0] * (0.6 + 0.25 * light + 0.15 * frontal)
+                evidence_rank = (liveness_frame.get('live') is True,
+                                 visual * (1 + 0.25 * detail / (100 + detail)), *evidence_rank[1:])
             if previous is None or evidence_rank > previous["rank"]:
-                evidence[slug] = {"rank": evidence_rank, "crop": crop_face(img, face.bbox).copy(),
+                if crop is None:
+                    crop = crop_face(img, face.bbox)
+                evidence[slug] = {"rank": evidence_rank, "crop": crop.copy(),
                                   "frontal": quality_data.get("frontal", 0.0), "taken": st.get("sighting_frame_ts")}
         if pending_live_identity and not (stream_review and decision.status in ('unknown','ambiguous')
                                           and liveness_frame.get('state') != 'spoof'):
