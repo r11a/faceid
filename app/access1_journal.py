@@ -267,8 +267,8 @@ class RequestJournal:
                 log.warning("Access1 request journal busy; outcome of %s not recorded", request_id)
                 return False
 
-    def reserve_receipt(self, request_id, camera, slug, *, visit=None):
-        """Consume before reporting. Suppress a split track even across a restart."""
+    def reserve_receipt(self, request_id, camera, slug, *, visit=None, each_grant=False):
+        """Consume once before reporting. Optional per-grant delivery has no time-based cooldown."""
         with self._session(0.15) as con:
             if con is None:
                 return False
@@ -280,20 +280,26 @@ class RequestJournal:
                 return False
             key = 'ha_receipt:' + camera
             last = _meta(con, key) or {}
-            if now - last.get('at', 0) < 8 or now - last.get('people', {}).get(slug, 0) < 30:
+            # Only a fresh Access1 transaction can be reported. Keep every consumed
+            # ID for its entire eligibility period, including interleaved grants.
+            sent = {rid: ts for rid, ts in last.get('sent', {}).items() if now - ts < 10}
+            if request_id in sent:
                 return False
+            if not each_grant and (now - last.get('at', 0) < 8 or now - last.get('people', {}).get(slug, 0) < 30):
+                return False
+            sent[request_id] = row[0]
             people = {name: at for name, at in last.get('people', {}).items() if now - at < 30}
             people[slug] = now
             # A renewed door claim need not mean a new visit. Consume at most once
             # per continuous visit even after the time windows expire or HA times out.
-            if visit is not None:
+            if visit is not None and not each_grant:
                 if not isinstance(visit, str) or not visit or len(visit) > 256:
                     return False
                 visit_key = 'ha_last_visit:' + json.dumps([camera, slug])
                 if _meta(con, visit_key) == visit:
                     return False
                 _set_meta(con, visit_key, visit)
-            _set_meta(con, key, {'at': now, 'people': people})
+            _set_meta(con, key, {'at': now, 'people': people, 'sent': sent})
             con.execute("COMMIT")
             return True
 

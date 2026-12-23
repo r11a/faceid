@@ -143,6 +143,42 @@ class Access1Tests(unittest.TestCase):
         self.assertFalse(c.journal.reserve_receipt(result['request_id'],'front','alice'))
         self.assertEqual(post.call_count,1)
 
+    @patch('app.access1_receipts._post')
+    def test_each_grant_requires_new_authorization_but_no_cooldown(self, post):
+        from app.access1_receipts import configured
+        c,e=self._receipt_setup()
+        with patch.dict('os.environ',{'FACEID_ADDON':'1','SUPERVISOR_TOKEN':'test-only',
+                        'FACEID_HA_RECEIPTS':'front:alice','FACEID_HA_EACH_GRANT':'true'},clear=True):
+            c.ha_receipts=configured()
+            c.ha_receipts.ready(c)
+        post.reset_mock()
+        e['path_visit']='continuous-history'
+        self.assertEqual(c.present(e)['state'],'relay_activated')
+        self.assertEqual(c.present(e)['state'],'duplicate')
+        self.assertEqual(post.call_count,1)
+        # Current physical state can prevent an HA action. A new door claim with
+        # fresh live evidence must not be lost to the previous notification.
+        c.journal.release_later('front','alice')
+        self.assertEqual(c.present(dict(e,event_id='reentry'))['state'],'relay_activated')
+        self.assertEqual(post.call_count,2)
+        self.assertNotEqual(*[args.args[1]['event_id'] for args in post.call_args_list])
+
+    def test_each_grant_replay_protection_survives_other_people_and_restart(self):
+        from app.access1_journal import RequestJournal
+        j=self.integration.journal
+        for rid,slug in [('a','alice'),('b','bob'),('a2','alice')]:
+            self.assertEqual(j.reserve(rid,rid,{},camera='front',slug=slug,seconds=1,claim=False),'reserved')
+            self.assertFalse(j.reserve_receipt(rid,'front',slug,each_grant=True))
+            self.assertTrue(j.update(rid,'relay_activated',{}))
+            self.assertTrue(j.reserve_receipt(rid,'front',slug,each_grant=True))
+        other=RequestJournal(j.path)
+        try:
+            self.assertFalse(other.reserve_receipt('a','front','alice',each_grant=True))
+            self.assertFalse(other.reserve_receipt('b','front','bob',each_grant=True))
+            self.assertFalse(other.reserve_receipt('a2','front','alice',each_grant=True))
+        finally:
+            other._con.close()
+
     def test_receipt_camera_window_survives_restart(self):
         from app.access1_journal import RequestJournal
         j=self.integration.journal

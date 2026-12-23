@@ -159,6 +159,7 @@ chmod 600 /opt/faceid/config.yaml
 mkdir -p /data/faceid /data/model-cache
 ln -sfn /data/faceid /opt/faceid/data
 export FACEID_ADDON=1
+export FACEID_HA_EACH_GRANT="$(jq -r '.access1_ha_each_grant == true' "${OPT}")"
 export FACEID_HA_RECEIPTS="$(jq -r '.access1_ha_receipts // ""' "${OPT}")"
 export HOME=/data/model-cache
 

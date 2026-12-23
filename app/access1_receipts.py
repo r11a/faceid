@@ -42,11 +42,12 @@ def configured():
             or not all(re.fullmatch(r"[a-z0-9-]{1,100}", name) for name in slugs)):
         log.warning("HA receipts disabled: invalid scope or Supervisor unavailable")
         return None
-    return Receipts(camera, tuple(slugs))
+    return Receipts(camera, tuple(slugs), each_grant=os.environ.get("FACEID_HA_EACH_GRANT") == "true")
 
 
 class Receipts:
-    def __init__(self, camera, slugs):
+    def __init__(self, camera, slugs, *, each_grant=False):
+        self.each_grant = each_grant
         self.camera, self.slugs = camera, slugs
         self.pins = None
 
@@ -76,6 +77,8 @@ class Receipts:
             # A distinct readiness event permits sender verification without a simulated grant.
             _post(READY, {"scope": pins[0], "camera": self.camera, "members": len(self.slugs)})
             self.pins = pins
+            if self.each_grant:
+                log.info("HA receipts: one per authorized request, no receipt cooldown")
             log.info("HA receipts ready for %s (%d members), scope %s", self.camera, len(self.slugs), pins[0])
         except Exception:
             log.warning("HA receipt setup failed; no receipt will be sent")
@@ -118,8 +121,10 @@ class Receipts:
                         and 0 <= time.perf_counter() - job["last_response"] < 1)
             if not fresh():
                 return
-            if not service.journal.reserve_receipt(rid, self.camera, slug, visit=event.get("path_visit")):
-                log.info("HA Access1 receipt suppressed by duplicate, cooldown or journal guard")
+            if not service.journal.reserve_receipt(rid, self.camera, slug, visit=event.get("path_visit"),
+                                                   each_grant=self.each_grant):
+                log.info("HA Access1 receipt suppressed by duplicate or journal guard" if self.each_grant else
+                         "HA Access1 receipt suppressed by duplicate, cooldown or journal guard")
                 return
             with service._lock:
                 if (service.transport is not job["transport"] or service.not_ready() is not None
