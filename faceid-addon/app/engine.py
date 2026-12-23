@@ -188,13 +188,14 @@ class InferenceLock:
             # after continuity deadlines. Never chain past a deferred waiter.
             pending = [t for t, w in self._queue.items() if w.get('pending')]
             if pending:
-                # Closest continuity deadline first among real votes. An
-                # embedding already in progress needs no second detector.
+                # Preserve in-flight embeddings. A subject-bound entry vote
+                # wins a tie before a routine follow-up, never a due
+                # deadline, handoff or previously deferred camera.
                 def due(t):
                     w = self._queue[t]
                     deadline = w.get('urgent_at')
                     return (w.get('speculative', False), w.get('pair') is None,
-                            deadline if deadline is not None else float('inf'), t)
+                            not w.get('entry', False), deadline if deadline is not None else float('inf'), t)
                 return min(pending, key=due)
         best = None
         for ticket, waiter in self._queue.items():
@@ -243,6 +244,7 @@ class InferenceLock:
                 waiter['motion'] = getattr(self._local, 'motion', False)
             if call in ('detect', 'embed') and kind == CONFIRMATION:
                 waiter['pending'] = getattr(self._local, 'pending', False)
+                waiter['entry'] = getattr(self._local, 'entry', False)
             if call == 'detect' and kind == CONFIRMATION:
                 waiter['urgent_at'] = getattr(self._local, 'urgent_at', None)
             if call == 'embed' and kind == CONFIRMATION:
@@ -365,11 +367,12 @@ class InferenceLock:
             raise RuntimeError("inference_backend_changed")
 
     @contextmanager
-    def local_gpu_work(self, *, continuity_in=None, pending=False, motion=False):
+    def local_gpu_work(self, *, continuity_in=None, pending=False, motion=False, entry=False):
         """Prefer a pending identity sample, never hold the mutex over tracking or I/O."""
         token = object()
         self._local.trial = token
         self._local.motion = motion
+        self._local.entry = entry and pending
         self._local.pending = pending
         self._local.urgent_at = None if continuity_in is None else _clock() + continuity_in
         try:
@@ -378,6 +381,7 @@ class InferenceLock:
         finally:
             self._local.trial = None
             self._local.motion = False
+            self._local.entry = False
             self._local.pending = False
             self._local.speculative = False
             self._local.urgent_at = None
@@ -919,8 +923,8 @@ class FaceEngine:
     def live_activity(self):
         return self._lock.live_activity()
 
-    def local_gpu_work(self, *, continuity_in=None, pending=False, motion=False):
-        return self._lock.local_gpu_work(continuity_in=continuity_in, pending=pending, motion=motion)
+    def local_gpu_work(self, *, continuity_in=None, pending=False, motion=False, entry=False):
+        return self._lock.local_gpu_work(continuity_in=continuity_in, pending=pending, motion=motion, entry=entry)
 
     def prefer_local_embedding(self):
         self._lock.prefer_local_embedding()

@@ -853,6 +853,17 @@ class Watcher:
             return full
         return (person.bbox,), False
 
+    def _entry_region(self, record):
+        # Select the native-pixel square *after* the GPU wait. Never use a
+        # stale box as the only view of the scene, even after a queue stall.
+        if (not self.last_frame or self.last_frame_at is None
+                or self.last_backend_generation != getattr(self.source.processor.engine, 'backend_generation', 0)
+                or record['generation'] != self.last_frame[0]
+                or self._vote_shape != record['image'].shape[:2]):
+            return (), True
+        selection = self._selection(True)
+        return selection.get('around', ()), selection.get('whole', True) or not self._follows_last(record)
+
     def _detect(self, engine, *, confirming=False):
         backend_generation = None
         held, self._approach_frame = self._approach_frame, None
@@ -893,6 +904,10 @@ class Watcher:
                 if (confirming and not selection and getattr(engine, 'supports_region_selection', False) is True
                         and self._gpu_trial()):
                     selection = {'select_region': self._local_region}
+                elif (confirming and self.pad_required and self.fast_recognition and not self.shadow
+                      and not self.local_only and self._on_gpu() and selection.get('whole') is False
+                      and getattr(engine, 'supports_region_selection', False) is True):
+                    selection = {'select_region': self._entry_region}
                 record, faces = detect_record(self.reader, admit=admit, **selection)
             else:
                 record = self.reader.frame_record()
@@ -1110,6 +1125,8 @@ class Watcher:
                             if confirming and self.fast_recognition and not candidates:
                                 approach = self._pad_followup(approaching=True)
                             options = {'continuity_in':continuity_in} if self.fast_recognition else {}
+                            if self.fast_recognition and candidates:
+                                options['entry'] = True
                             pad_turn = schedule(pending=bool(candidates or approach), motion=self._motion_wake,
                                                 **options)
                 with work, pad_turn:
