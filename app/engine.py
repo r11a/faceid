@@ -54,7 +54,8 @@ def _percentile(samples, q):
 
 # 7.10.1: seconds after which a call counts as stuck (a live call takes under one second, a
 # picture with many faces several; a device change compiles models) and when a device is tried again.
-CALL_LIMIT, PICTURE_LIMIT, DEVICE_CHANGE_LIMIT = 15, 30, 180
+CALL_LIMIT, PICTURE_LIMIT = 15, 30
+DEVICE_CHANGE_LIMIT = 180
 RETURN_AFTER, RETURN_AGAIN = 300, 86400
 
 
