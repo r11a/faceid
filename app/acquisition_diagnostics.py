@@ -290,7 +290,9 @@ def register_acquisition_routes(app, processor, static_dir):
         def timeline(rows):
             return [{key: row[key] for key in fields if key in row} for row in rows]
         streams = sorted(name for name, source in sources.items() if source != 'snapshots')
-        return JSONResponse({'cameras': sorted(names), 'streams': streams,
+        # 7.10.0: without Frigate there are no recordings to review.
+        recordings = bool(getattr(getattr(processor, 'frigate', None), 'base', ''))
+        return JSONResponse({'cameras': sorted(names), 'streams': streams, 'recordings': recordings,
                              'active': timeline(active), 'recent': timeline(recent)},
                             headers={'Cache-Control': 'private, no-store'})
 

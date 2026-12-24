@@ -122,6 +122,10 @@ export function HealthPage({ session } = {}) {
       : r.frigate?.error || (r.frigate?.http_status ? `Frigate HTTP ${r.frigate.http_status}` : "החיבור לא אומת")],
     ["Home Assistant / MQTT", mqttOk, mqttOptional ? "אופציונלי · לא הוגדר" : mqttOk ? "מחובר לברוקר; רישום הישויות נבדק ב־Home Assistant" : r.mqtt?.connected === false ? "אין חיבור פעיל לברוקר" : "מצב החיבור לא דווח"],
     ["מנוע זיהוי", Boolean(activeBackend || provider || h.backend), activeBackend || provider || h.backend || "לא דווח"],
+    ...(h.watchdog?.checks?.device_recovery?.stalled ? [["התאוששות המאיץ", false, "הכנת המודלים מתעכבת. הזיהוי ממשיך במצב גיבוי"]] : []),
+    ...(h.watchdog?.checks?.device_recovery?.overlap_lost ? [["שיתוף GPU", false, "בדיקת העיבוד המקביל נכשלה. המצלמות מעובדות בזו אחר זו"]] : []),
+    ...(h.watchdog?.checks?.device_recovery?.degraded || hardware?.fallback_reason?.endsWith("_runtime_failed") ? [["מאיץ הזיהוי", false, "המאיץ נכשל ו־FaceID פועל לאט יותר. ינסה לחזור אליו לבד כשאין אדם מול המצלמות"]] : []),
+    ...(h.watchdog?.checks?.self_restart ? [["הפעלה מחדש אוטומטית", false, `מנוע הזיהוי נתקע ו־FaceID הופעל מחדש לבד (${new Date(h.watchdog.checks.self_restart * 1000).toLocaleString("he-IL")})`]] : []),
     ...(h.damaged_people?.length ? [["גלריית האנשים", false, `תיקיות פגומות שאינן משתתפות בזיהוי: ${h.damaged_people.join(", ")}. מיזוג של גיבוי מחזיר אותם`]] : []),
     ...(h.camera_settings_damaged ? [["הגדרות מצלמות", false, "הקובץ פגום ולכן אי אפשר לשמור. מיזוג של גיבוי מחזיר את ההגדרות, או התחילו מחדש"]] : []),
   ];

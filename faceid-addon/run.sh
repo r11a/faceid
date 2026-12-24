@@ -80,6 +80,7 @@ faceid:
   cpu_threads: $(cfg_json '.cpu_threads')
   cpu_allow_spinning: $(cfg_json '.cpu_allow_spinning')
   openvino_gpu_precision: $(cfg_json '.openvino_gpu_precision')
+  openvino_gpu_overlap: $(cfg_json 'if .openvino_gpu_overlap == null then true else .openvino_gpu_overlap end')
   stream_warm_seconds: $(cfg_json '.stream_warm_seconds // 0')
   stream_decode_threads: $(cfg_json '.stream_decode_threads // 2')
   stream_gpu_decode: $(cfg_json 'if .stream_gpu_decode == null then true else .stream_gpu_decode end')

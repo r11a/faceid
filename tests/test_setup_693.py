@@ -175,7 +175,7 @@ def addon_config():
 def test_short_options_page_preserves_defaults_except_connection_and_automatic_cpu_tuning():
     old = json.loads((ROOT / "tests/fixtures/addon-options-6.9.2.json").read_text())
     config = addon_config()
-    assert set(config["schema"]) == set(old) | {"openvino_gpu_precision", "access1_ha_receipts", "access1_ha_each_grant"}
+    assert set(config["schema"]) == set(old) | {"openvino_gpu_precision", "openvino_gpu_overlap", "access1_ha_receipts", "access1_ha_each_grant"}
     assert config["schema"]["access1_ha_each_grant"] == "bool?"
     assert "access1_ha_each_grant" not in config["options"]
     assert '.access1_ha_each_grant == true' in (ADDON / "run.sh").read_text(encoding="utf-8")

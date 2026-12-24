@@ -133,12 +133,23 @@ def prune_backups(backup_dir: Path, keep: int):
         old.unlink(missing_ok=True)
 
 
-def start_auto_backup(cfg_faceid: dict, data_dir: Path):
+def start_auto_backup(cfg_faceid: dict, data_dir: Path, clean=None):
     """Täglicher Backup-Thread, wenn faceid.backup_enabled gesetzt ist.
-    Liest die Config bei jedem Tick neu (Settings-Tab wirkt live)."""
+    Liest die Config bei jedem Tick neu (Settings-Tab wirkt live).
+    7.10.1: `clean` removes expired history once a day at the same hour, before the backup;
+    the start of FaceID has already done it for today."""
     def loop():
         last_day = None
+        cleaned = time.strftime("%Y-%m-%d")
         while True:
+            try:
+                now = time.localtime()
+                day = time.strftime("%Y-%m-%d", now)
+                if clean is not None and day != cleaned and now.tm_hour >= int(cfg_faceid.get("backup_hour", 3)):
+                    cleaned = day
+                    clean()
+            except Exception:
+                log.exception("daily history clean-up failed")
             try:
                 if cfg_faceid.get("backup_enabled"):
                     hour = int(cfg_faceid.get("backup_hour", 3))

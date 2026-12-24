@@ -19,7 +19,7 @@ def external_recorder() -> bool:
 
 # The application version stays the shared add-on version (app.VERSION); this label
 # names the standalone package built on it.
-STANDALONE_BUILD = "7.6.21-s6.0"
+STANDALONE_BUILD = "7.10.3-s6.0"
 
 
 def build() -> str:

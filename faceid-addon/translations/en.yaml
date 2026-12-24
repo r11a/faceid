@@ -53,6 +53,9 @@ configuration:
   openvino_gpu_precision:
     name: Engine and stream · OpenVINO GPU precision
     description: Defaults to f16 on FP16-capable GPUs, otherwise f32. Set f32 to override. Runtime failure retries f32 before CPU fallback.
+  openvino_gpu_overlap:
+    name: Engine and stream · Two cameras share the GPU
+    description: On by default. Detects a face on one camera while naming a face from another. Switch off to compare; restart afterwards.
   cpu_allow_spinning:
     name: Engine and stream · Cpu allow spinning
     description: Measured on the installation; change only with a walk test afterwards.

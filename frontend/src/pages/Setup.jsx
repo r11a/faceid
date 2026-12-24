@@ -337,6 +337,7 @@ export function SetupPage({ navigate, session }) {
   const readiness = useResource("setup/readiness", { poll: 5000 });
   const [trustFrigate, setTrustFrigate] = useState(false);
   const [acknowledge, setAcknowledge] = useState(false);
+  const [backup, setBackup] = useState(true);
   const walkTest = useResource("setup/walk-test", { poll: 2000 });
   const [busy, run] = useAction();
   const query = new URLSearchParams((globalThis.location?.hash || "").split("?")[1] || "");
@@ -411,6 +412,7 @@ export function SetupPage({ navigate, session }) {
       {readiness.data.blockers.map((item, index) => <p key={index}>{item.camera ? `${item.camera}: ` : ''}{{camera_not_ready:'המצלמה דורשת הגדרה',walk_test_needed:'נדרשת בדיקת זיהוי',no_camera:'לא הוגדרה מצלמה',people_needed:'נדרש אדם עם לפחות שלוש תמונות'}[item.reason] || item.reason}</p>)}
       <label><input type="checkbox" checked={acknowledge} onChange={event => setAcknowledge(event.target.checked)} />הבנתי שהבדיקות לא הושלמו; סיום ההגדרה אינו אישור שהזיהוי או בקרת הכניסה מוכנים.</label>
     </Panel>}
-    {status.data.state !== "completed" && <div className="button-row"><button className="button primary" disabled={busy || !readiness.data || (!readiness.data.can_finish && !acknowledge)} onClick={() => run(async () => { await setupApi("complete", acknowledge ? { acknowledge_incomplete: true } : {}); status.reload(); navigate("home"); })}>סיום הגדרה</button></div>}
+    {status.data.state !== "completed" && <Panel><label><input type="checkbox" checked={backup} onChange={event => setBackup(event.target.checked)} />גיבוי אוטומטי בכל לילה (מומלץ). נשמרים 7 הגיבויים האחרונים, ואפשר לשנות זאת בהגדרות.</label></Panel>}
+    {status.data.state !== "completed" && <div className="button-row"><button className="button primary" disabled={busy || !readiness.data || (!readiness.data.can_finish && !acknowledge)} onClick={() => run(async () => { await api("settings", { method: "POST", body: JSON.stringify({ backup_enabled: backup }) }); await setupApi("complete", acknowledge ? { acknowledge_incomplete: true } : {}); status.reload(); navigate("home"); })}>סיום הגדרה</button></div>}
   </section>;
 }

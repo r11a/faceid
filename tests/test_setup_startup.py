@@ -43,7 +43,7 @@ def start(root, *, processor_start=None, engine_factory=None):
             patch.object(main_module.EventProcessor, "start") as started, \
             patch("app.access1.Access1Integration") as connector, \
             patch.object(setup.GeometryMonitor, "start"), \
-            patch.object(main_module, "start_auto_backup"), \
+            patch.object(main_module, "start_auto_backup"), patch.object(main_module, "EngineWatch"), \
             patch.object(main_module.uvicorn, "run") as serve, \
             patch.object(main_module.log, "info") as info:
         connector.return_value.status.return_value = {

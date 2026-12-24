@@ -1,3 +1,32 @@
+## 7.10.3 - Camera and GPU recovery with Access1 per-grant receipts
+
+- Integrate the 7.10.2 reader fix, camera supervision, inference watchdog, daily maintenance and optional GPU sharing with the 7.9.12 and 7.9.13 Access1 delivery path.
+- Show degraded device, stalled recovery and unavailable GPU sharing in health. Bound stalled recovery restarts and validate replacement GPU sessions before restoring overlap.
+- Preserve existing thresholds, three independent live frames, confirmed Access1 transactions, request deduplication and the optional per-grant setting. No change to physical output configuration.
+
+## 7.10.2 - Faster entry from 7.9.11
+
+- FaceID 7.9.5 to 7.9.11 on top of 7.10.1, in one source for both editions: faster checks of a person approaching a door, Access1 results and times for each visit, better gallery pictures and the timeline. The faster checks apply to a camera with fast recognition, required liveness and recognition on the GPU.
+- After a video restart, a picture that could not be used kept a CPU core busy for up to a second. The camera now waits for the next picture; a new picture is still used at once.
+- The Home Assistant receipts of 7.9.11 stay off by default. Standalone does not have them.
+- Thresholds, three live pictures, liveness, models and door rules are those of 7.10.1, and so is the recovery without a person.
+
+## 7.10.1 - Recovery without a person
+
+- A camera whose video reader or checking task stops on an unexpected error starts again within 10 seconds. Before, it stayed off until a restart.
+- A live model call that does not return for 15 seconds (30 for a whole uploaded or snapshot picture) restarts FaceID by itself, in both editions. Before, one such call silenced every camera while the health page reported no problem. The health page names the restart for a day and the log shows where the call was stuck.
+- After a fault of the GPU, FaceID returns to it by itself: five minutes later at the earliest, only while nobody is being recognized, and once a day at most. The models are prepared beside the running ones. Until then the health page says that recognition runs slower. After such a return two cameras share the GPU again only after a restart.
+- Expired history is removed every night at the backup hour, not only when FaceID starts.
+- Standalone: the logs of FaceID, Frigate and the broker are limited to 5 files of 10 MB each.
+- Setup asks about a nightly backup; the answer is on unless it is switched off. A site that finished setup keeps its choice.
+- Two cameras share the GPU by default again, as in 7.9.4. `openvino_gpu_overlap: false` switches it off to compare.
+- Recognition, thresholds, liveness, tracking and door rules are those of 7.10.0.
+
+## 7.10.0 - One source for both editions
+
+- FaceID 7.9.4 and the Access1 Standalone edition in one source. Recognition, thresholds, liveness, door rules and the Access1 connection are those of 7.9.4, which left the last four as they were in 7.6.21.
+- Two cameras no longer share the GPU by themselves. `openvino_gpu_overlap` switches it on for a measurement; it is off by default.
+- The review of recordings is offered only where FaceID uses Frigate.
 ## 7.9.13 - Optional delivery for each confirmed Access1 request
 
 - Enable `access1_ha_each_grant` with an existing `access1_ha_receipts` binding to report each distinct verified Access1 grant immediately. This removes the 8-second camera and 30-second person notification windows and the extra reporting limit for continuous visits. Existing installations keep their original behavior by default.

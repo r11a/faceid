@@ -1,5 +1,5 @@
 name: FaceID
-version: "7.9.13"
+version: "7.10.3"
 slug: faceid
 description: Face recognition for Frigate — trainable gallery, clustered unknown review, HA sensors
 url: https://github.com/r11a/faceid
@@ -13,7 +13,7 @@ init: false
 video: true
 ingress: true
 ingress_port: 8600
-ingress_entry: ui-7.9.13
+ingress_entry: ui-7.10.3
 panel_icon: mdi:face-recognition
 panel_title: FaceID
 ports:
@@ -67,6 +67,7 @@ schema:
   cpu_threads: int(0,16)?
   cpu_allow_spinning: bool?
   openvino_gpu_precision: list(f32|f16)?
+  openvino_gpu_overlap: bool?
   timing_diagnostics: bool?
   # Recognition
   match_threshold: float(0.2,0.9)?

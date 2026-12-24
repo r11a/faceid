@@ -169,6 +169,22 @@ it("requires explicit acknowledgement before finishing incomplete checks", async
   await click("סיום הגדרה");
   expect(api).toHaveBeenCalledWith("setup/complete", expect.objectContaining({body: JSON.stringify({acknowledge_incomplete:true})}));
 });
+it.each([true, false])("saves the answer about a nightly backup when setup ends (%s)", async wanted => {
+  resources["setup/readiness"] = resource({ can_finish: true, blockers: [], cameras:[] });
+  await mount();
+  const choice = renderer.root.findAllByType("label").find(n => text(n).includes("גיבוי אוטומטי")).findByType("input");
+  expect(choice.props.checked).toBe(true);
+  if (!wanted) await act(() => choice.props.onChange({target:{checked:false}}));
+  await click("סיום הגדרה");
+  expect(api.mock.calls.map(call => call[0])).toEqual(["settings", "setup/complete"]);
+  expect(JSON.parse(api.mock.calls[0][1].body)).toEqual({ backup_enabled: wanted });
+});
+it("does not end setup when the backup answer was not saved", async () => {
+  resources["setup/readiness"] = resource({ can_finish: true, blockers: [], cameras:[] });
+  api.mockRejectedValueOnce(new Error("disk"));
+  await mount(); await click("סיום הגדרה");
+  expect(api.mock.calls.map(call => call[0])).toEqual(["settings"]);
+});
 it("offers both bounded shadow durations", async () => {
   await mount("native");
   const choice = renderer.root.findByProps({"aria-label":"התעוררות ב־Enterance"});

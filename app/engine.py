@@ -10,6 +10,7 @@ from copy import deepcopy
 from hashlib import file_digest
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -49,6 +50,12 @@ _clock = time.perf_counter   # waits, overlaps and the wake-up limit: fine-grain
 
 def _percentile(samples, q):
     return round(float(np.percentile(samples, q)), 1) if samples else None
+
+
+# 7.10.1: seconds after which a call counts as stuck (a live call takes under one second, a
+# picture with many faces several; a device change compiles models) and when a device is tried again.
+CALL_LIMIT, PICTURE_LIMIT, DEVICE_CHANGE_LIMIT = 15, 30, 180
+RETURN_AFTER, RETURN_AGAIN = 300, 86400
 
 
 class SchedulerStats:
@@ -291,7 +298,7 @@ class InferenceLock:
                 gap = waited - sum(blocked.values())
                 if gap >= 1:            # the engine was free but this call yielded its turn
                     blocked["yielded"] = gap
-                holder = {"label": f"{label}@{camera}", "camera": camera, "kind": kind,
+                holder = {"label": f"{label}@{camera}", "call": call, "camera": camera, "kind": kind,
                           "lane": waiter.get("lane"), "started": now, "waited": waited, "blocked": blocked}
                 if self._holders:
                     self._holders[0]["paired"] = holder["paired"] = True
@@ -329,6 +336,8 @@ class InferenceLock:
             if owner and owner.get("cancelled"):
                 return False  # both calls failed; let the first one recover
             self._overlap = False
+            if owner:
+                owner["changing"] = True
             for other in self._holders:
                 if other is not owner:
                     other["cancelled"] = True
@@ -336,6 +345,14 @@ class InferenceLock:
             while any(other is not owner for other in self._holders):
                 self._condition.wait()
             return True
+
+    def running(self):
+        """7.10.1: ((name, start), longest plausible seconds) of the calls that hold the engine."""
+        with self._condition:
+            return [((holder["label"], holder["started"]),
+                     DEVICE_CHANGE_LIMIT if holder.get("changing")
+                     else CALL_LIMIT if holder["call"] in ("detect", "embed", "liveness") else PICTURE_LIMIT)
+                    for holder in self._holders]
 
     def _release(self, *, failed=False):
         with self._condition:
@@ -509,13 +526,20 @@ class FaceEngine:
     supports_embedding_timing = True
     AROUND_FACES = 2.6        # 7.6.7: side of the square searched around a followed face, in face sizes
     _around_detector = None   # set while OpenVINO runs; without it the whole picture is searched
+    _liveness_started = None  # 7.10.1: the liveness call that runs now
+    _home = None              # 7.10.1: (device, precision, fallback reason) FaceID started with
+    _return_at = None         # when to try that device again after a fault (monotonic)
+    _last_return = -float("inf")
+    _return_started = None    # compilation and validation only, never waiting for an idle camera
+    _home_overlap = False     # restore only a mode that passed the startup probe
 
     @property
     def supports_region_selection(self):
         return self._around_detector is not None
 
     def __init__(self, det_size: int = 640, providers=None, backend: str = "auto",
-                 cpu_threads: int | None = None, cpu_allow_spinning: bool | None = None, native_cache_dir=None, gpu_precision: str = "f16"):
+                 cpu_threads: int | None = None, cpu_allow_spinning: bool | None = None, native_cache_dir=None, gpu_precision: str = "f16",
+                 gpu_overlap: bool = True):
         from insightface.app import FaceAnalysis
         import onnxruntime as ort
 
@@ -633,9 +657,11 @@ class FaceEngine:
             self._select_native(native_devices)
             if self.native_device is not None:
                 self._release_onnx_copies()
-                if self.native_precision == "f16" and self.native_device.startswith("GPU"):
+                self._home = (self._native_requested, self.gpu_precision, self.fallback_reason)
+                if gpu_overlap and self.native_precision == "f16" and self.native_device.startswith("GPU"):
                     from .native_openvino import prepare_overlap
                     self._lock._overlap = prepare_overlap(self.app.models, self._around_detector)
+                    self._home_overlap = self._lock._overlap
                     log.info("OpenVINO cross-camera detection/embedding overlap enabled=%s", self._lock._overlap)
         if self.native_device is None:
             self._prepare_embedding()
@@ -644,7 +670,7 @@ class FaceEngine:
                  backend, self.active_backend, self.providers, self.fallback_reason, self.startup_seconds)
 
     def _select_native(self, devices, *, precision=None):
-        from .native_openvino import PROVIDER, prepare_sessions
+        from .native_openvino import prepare_sessions
 
         for device in devices:
             try:
@@ -655,19 +681,7 @@ class FaceEngine:
                 self.fallback_reason = f"openvino_{device.split('.')[0].lower()}_setup_failed"
                 log.warning("Native OpenVINO %s startup failed (%s)", device, type(error).__name__)
                 continue
-            self.native_device = sessions["detection"].device
-            self._native_requested = device
-            self.native_precision = getattr(sessions["detection"], "precision", "f32")
-            self.providers = [PROVIDER]
-            if hasattr(self, "_native_detector_static_shapes"):
-                # SCRFD would otherwise derive an ORT session for the input
-                # resolution. The native session is already compiled for it.
-                self.app.models["detection"].static_shape_sessions = False
-            for task, session in sessions.items():
-                self.app.models[task].session = session
-                self.models[task]["providers"] = [PROVIDER]
-                session.on_failure = self._native_failed
-            self.embedding_warmup = {"state": "ready", "elapsed_ms": warm_ms}
+            self._use_native(device, sessions, warm_ms)
             self._prepare_around(device, precision or self.gpu_precision)
             log.info("Native OpenVINO selected device=%s precision=%s setup_ms=%s warmup_ms=%s around_face=%s",
                      self.native_device, self.native_precision, setup_ms, warm_ms,
@@ -675,20 +689,41 @@ class FaceEngine:
             return
         log.warning("Using ONNX Runtime CPU after native OpenVINO setup failed")
 
+    def _use_native(self, device, sessions, warm_ms):
+        from .native_openvino import PROVIDER
+
+        self.native_device = sessions["detection"].device
+        self._native_requested = device
+        self.native_precision = getattr(sessions["detection"], "precision", "f32")
+        self.providers = [PROVIDER]
+        if hasattr(self, "_native_detector_static_shapes"):
+            # SCRFD would otherwise derive an ORT session for the input
+            # resolution. The native session is already compiled for it.
+            self.app.models["detection"].static_shape_sessions = False
+        for task, session in sessions.items():
+            self.app.models[task].session = session
+            self.models[task]["providers"] = [PROVIDER]
+            session.on_failure = self._native_failed
+        self.embedding_warmup = {"state": "ready", "elapsed_ms": warm_ms}
+
     def _prepare_around(self, device, precision):
+        self._around_detector = None
+        self._around_detector = self._compile_around(device, precision)
+
+    def _compile_around(self, device, precision):
         from .native_openvino import AROUND_SIZE, prepare_around
 
-        self._around_detector = None
         if self.det_size <= AROUND_SIZE:
-            return
+            return None
         try:
             detector = prepare_around(self.app.models["detection"], device, self._native_cache_dir,
                                       cpu_threads=self.cpu_threads, precision=precision)
             detector.session.on_failure = self._native_failed
-            self._around_detector = detector
+            return detector
         except Exception as error:
             # Only a shortcut: every check then searches the whole picture, as before 7.6.7.
             log.warning("Search around a followed face is unavailable on %s (%s)", device, type(error).__name__)
+            return None
 
     def _release_onnx_copies(self):
         # 6.12.0: OpenVINO runs and passed its warm-up. The ONNX Runtime copies
@@ -724,7 +759,11 @@ class FaceEngine:
         # change. When needed, take the scheduler first to keep one lock order.
         with nullcontext() if parallel else self._lock("liveness"):
             with self._liveness_lock:
-                yield
+                self._liveness_started = time.perf_counter()
+                try:
+                    yield
+                finally:
+                    self._liveness_started = None
 
     def wakeup_work(self, *, shadow=False):
         """6.12.1: FaceID's own wake-up checks (after recognition) and shadow measurements (last)."""
@@ -742,6 +781,7 @@ class FaceEngine:
         scheduler = getattr(self, "_lock", None)
         if scheduler and not scheduler.drain_on_failure():
             return
+        self._return_at = max(time.monotonic() + RETURN_AFTER, self._last_return + RETURN_AGAIN)
         requested_device = getattr(self, "_native_requested", None) or failed_device
         failed_precision = getattr(self, "native_precision", None)
         for model in self.app.models.values():
@@ -786,6 +826,67 @@ class FaceEngine:
         self.backend_generation += 1
         log.info("Recognition fallback device=%s precision=%s generation=%s",
                  self.native_device or "ONNX Runtime CPU", self.native_precision, self.backend_generation)
+
+    def return_due(self):
+        return self._home is not None and self._return_at is not None and time.monotonic() >= self._return_at
+
+    def recovery_status(self):
+        started = self._return_started
+        seconds = max(0, time.monotonic() - started) if started is not None else 0
+        pending = self._return_at is not None
+        return {"degraded": pending, "preparing_seconds": int(seconds),
+                "stalled": seconds >= DEVICE_CHANGE_LIMIT,
+                "overlap_lost": not pending and self._home_overlap and not self._lock._overlap}
+
+    def return_to_start_device(self, idle):
+        """Prepare and probe detached sessions. Publish only a complete, current generation."""
+        from .native_openvino import prepare_sessions, prepare_overlap
+
+        device, precision, reason = self._home
+        generation = self.backend_generation
+        self._last_return = time.monotonic()
+        self._return_at = self._last_return + RETURN_AGAIN
+        self._return_started = self._last_return
+        try:
+            sessions, _, warm_ms = prepare_sessions(
+                self.app.models, device, self.det_size, self._native_cache_dir,
+                cpu_threads=self.cpu_threads, precision=precision)
+            around = self._compile_around(device, precision)
+            overlap = self._home_overlap and prepare_overlap(
+                {task: SimpleNamespace(session=session) for task, session in sessions.items()}, around)
+        except Exception as error:
+            log.warning("OpenVINO %s is still unavailable (%s); trying again in a day", device, type(error).__name__)
+            return False
+        finally:
+            self._return_started = None
+        while True:
+            while not idle():
+                time.sleep(1)
+            try:
+                with self.background_work(timeout=1), self._lock("return"):
+                    if self.backend_generation != generation:
+                        return False            # another fault meanwhile
+                    for model in self.app.models.values():
+                        if hasattr(model.session, "on_failure"):
+                            model.session.on_failure = None
+                    self._use_native(device, sessions, warm_ms)
+                    self._around_detector = around
+                    self._lock._overlap = overlap
+                    self.fallback_reason = reason
+                    self._return_at = None
+                    self.backend_generation += 1
+                    self._native_originals = None
+                break
+            except TimeoutError:
+                continue                        # a live call came first
+        gc.collect()
+        log.warning("Recognition returned to device=%s precision=%s after a fault", self.native_device, self.native_precision)
+        return True
+
+    def running_calls(self):
+        """7.10.1: the model calls that run now, for the stall watch."""
+        started = self._liveness_started
+        return self._lock.running() + ([(("liveness", started), CALL_LIMIT)] if started is not None else [])
 
     def _prepare_embedding(self):
         """One CPU inference before event processing; never creates face evidence."""
