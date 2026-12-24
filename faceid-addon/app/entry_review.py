@@ -100,7 +100,7 @@ def register_entry_review(app, processor, stream_clip):
         if (not camera or camera in (".", "..") or "/" in camera or "\\" in camera or not profiles
                 or not profiles.all().get(camera, {}).get("enabled")):
             raise HTTPException(404, "המצלמה אינה פעילה")
-        if processor.audit is None or processor.frigate is None:
+        if processor.audit is None or not getattr(processor.frigate, "base", ""):
             raise HTTPException(503, "יומן הזיהוי או Frigate אינם זמינים")
 
     def listed(camera, clip_id):

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LiveGallery, lastRoute, matchLabel } from "./pages/LiveGallery.jsx";
 import { MonitorPage } from "./pages/Monitor.jsx";
 
-const fixtures = vi.hoisted(()=>({ rows:[], test:{}, setup:vi.fn(), reload:vi.fn(), api:vi.fn(), review:vi.fn() }));
+const fixtures = vi.hoisted(()=>({ rows:[], test:{}, setup:vi.fn(), reload:vi.fn(), api:vi.fn(), review:vi.fn(), recordings:true }));
 vi.mock("./api.js",()=>({api:fixtures.api,assetUrl:s=>s, query:vi.fn(args=>new URLSearchParams(args).toString())}));
 import { query } from "./api.js";
 vi.mock("./pages/Daily.jsx",()=>({EventModal:"event-modal"}));
@@ -13,7 +13,7 @@ vi.mock("./hooks.js",()=>({
   eventImageUrl:(row,options)=>row.event_id+(options.tile?"-tile":""),
   useImageRetry:url=>({url}),
   useResource:(path)=>({reload:fixtures.reload,data:path.startsWith("entry-review?")?fixtures.review(path):path==="setup/walk-test"?fixtures.test:
-    path.startsWith("acquisition-")?{cameras:["Door"],active:[],recent:[{event_id:"abc",camera:"Door",samples:2,timeline:[{stage:"qualifying_sample",elapsed_ms:85}]}]}:
+    path.startsWith("acquisition-")?{recordings:fixtures.recordings,cameras:["Door"],active:[],recent:[{event_id:"abc",camera:"Door",samples:2,timeline:[{stage:"qualifying_sample",elapsed_ms:85}]}]}:
     {events:path.includes("timeline=true")?fixtures.rows.filter(r=>!path.includes("person=")||r.person==="Anna").slice().reverse():fixtures.rows,cameras:["Door","Lobby"]}})
 }));
 globalThis.IS_REACT_ACT_ENVIRONMENT=true;
@@ -25,6 +25,7 @@ const click=async label=>act(async()=>{await button(label).props.onClick()});
 beforeEach(()=>{
   fixtures.rows=[{event_id:"a",person:"Anna",camera:"Lobby",score:.762,start_ts:100},{event_id:"b",person:null,camera:"Door",start_ts:50}];
   fixtures.test={active:false};
+  fixtures.recordings=true;
   vi.clearAllMocks();
   vi.stubGlobal("window",{ addEventListener:vi.fn(), removeEventListener:vi.fn() });
   vi.stubGlobal("location",{hash:""});
@@ -134,6 +135,12 @@ it("keeps recording review private to admins and never loads clips in the backgr
   expect(button("כניסות מהקלטות")).toBeUndefined();
   expect(fixtures.review).not.toHaveBeenCalled();
   expect(renderer.root.findAllByType("video")).toHaveLength(0);
+});
+it("offers no recording review where FaceID runs without Frigate",async()=>{
+  fixtures.recordings=false;
+  await mount(<MonitorPage session={admin}/>);
+  expect(button("כניסות מהקלטות")).toBeUndefined();
+  expect(button("התחלת בדיקה")).toBeDefined();
 });
 it("reviews a recording without a FaceID event and counts explicit entries only",async()=>{
   await review([clip]);

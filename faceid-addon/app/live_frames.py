@@ -310,7 +310,7 @@ class LiveFrameReader:
             return self.decoded['generation'], self.decoded['sequence']
 
     def wait_for_change(self, key, timeout):
-        """Wake the scheduler on a new decode. No image or evidence is returned."""
+        """Wake the scheduler on a new decode. Returns which one, no image or evidence."""
         with self._decoded_changed:
             self._decoded_changed.wait_for(
                 lambda: self.stopped.is_set() or
@@ -318,6 +318,7 @@ class LiveFrameReader:
                 (self.decoded is not None and
                  (self.decoded['generation'], self.decoded['sequence']) != key),
                 timeout=timeout)
+            return self.decoded and (self.decoded['generation'], self.decoded['sequence'])
 
     def frame_record(self):
         """Internal bounded BGR evidence, never a capture-time claim."""
@@ -501,8 +502,11 @@ class LiveFrameReader:
                         self.publish(jpeg.tobytes(), frame.shape[1], frame.shape[0])
                         last_published = now
                         delay = 1.0
-            except (cv2.error, OSError, ValueError):
+            except Exception as error:
                 end_reason = 'decoder_error'  # Never log private stream URLs.
+                if not isinstance(error, (cv2.error, OSError, ValueError)):
+                    # 7.10.1: any other error ended this thread and with it the camera.
+                    _LOGGER.warning('Stream reader failed unexpectedly (%s); reopening', type(error).__name__)
             finally:
                 with self.lock:
                     self._capture = None
@@ -522,6 +526,11 @@ class LiveFrameReader:
             if self.stopped.wait(delay):
                 break
             delay = min(delay * 2, 30.0)
+
+
+def ended(thread):
+    """7.10.1: this thread was started and is no longer running."""
+    return thread is not None and not thread.is_alive()
 
 
 class LiveFramePool:
@@ -559,7 +568,7 @@ class LiveFramePool:
             reader = self.readers.get(camera)
             if camera in self.observation_sources and self.observation_sources[camera] != url:
                 return None
-            if reader is not None and reader.url == url:
+            if reader is not None and reader.url == url and not ended(reader.thread):
                 return reader
             if reader is not None:
                 self._retire(camera)

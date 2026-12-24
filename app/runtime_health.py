@@ -6,6 +6,8 @@ import time
 import uuid
 from pathlib import Path
 
+from .engine_watch import last_restart
+
 
 class RuntimeHealth:
     def __init__(self, data_dir: Path, processor):
@@ -33,6 +35,18 @@ class RuntimeHealth:
             "open_events": len(self.processor.events),
             "pending_jobs": len(self.processor.audit.pending_jobs()) if self.processor.audit else 0,
         }
+        restarted = checks["self_restart"] = last_restart(self.data_dir)
+        if restarted:
+            warnings.append("a model call got stuck and FaceID restarted itself in the last day")
+        engine = getattr(self.processor, "engine", None)
+        recovery = engine.recovery_status() if hasattr(type(engine), "recovery_status") else {}
+        checks["device_recovery"] = recovery
+        if recovery.get("stalled"):
+            warnings.append("device recovery stalled while preparing replacement sessions")
+        if recovery.get("overlap_lost"):
+            warnings.append("GPU sharing validation failed after recovery, running serial inference")
+        if recovery.get("degraded") or str(getattr(engine, "fallback_reason", "")).endswith("_runtime_failed"):
+            warnings.append("the recognition device failed; FaceID runs slower until it returns to it")
         frigate = getattr(self.processor, "frigate", None)
         if frigate is not None:
             checks["frigate_security"] = {

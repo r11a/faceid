@@ -45,7 +45,7 @@ class StartupConfigTests(unittest.TestCase):
                  patch.object(main_module, 'FaceEngine', return_value=SimpleNamespace(faces=lambda image: [], cpu_threads=2, cpu_allow_spinning=False)), \
                  patch.object(main_module.EventProcessor, 'start', autospec=True, side_effect=verify_start), \
                  patch.object(main_module, 'build_app', side_effect=verify_build), \
-                 patch.object(main_module, 'start_auto_backup'), \
+                 patch.object(main_module, 'start_auto_backup'), patch.object(main_module, 'EngineWatch'), \
                  patch.object(main_module.uvicorn, 'run'):
                 main_module.main()
             self.assertEqual(len(started), 1)
@@ -67,7 +67,7 @@ class StartupConfigTests(unittest.TestCase):
                          patch.object(main_module,'FaceEngine',return_value=SimpleNamespace(faces=lambda image:[], cpu_threads=2, cpu_allow_spinning=False)), \
                          patch.object(main_module.EventProcessor,'start') as start, \
                          patch('app.access1.Access1Integration') as connector, \
-                         patch.object(main_module,'start_auto_backup'), \
+                         patch.object(main_module,'start_auto_backup'), patch.object(main_module,'EngineWatch'), \
                          patch.object(main_module.uvicorn,'run') as serve:
                         main_module.main()
                     self.assertTrue(serve.called)

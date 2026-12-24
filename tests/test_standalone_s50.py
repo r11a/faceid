@@ -59,7 +59,7 @@ def start(root, env):
             patch.object(real_processor, "start"), \
             patch("app.access1.Access1Integration"), \
             patch.object(setup.GeometryMonitor, "start"), \
-            patch.object(main_module, "start_auto_backup"), \
+            patch.object(main_module, "start_auto_backup"), patch.object(main_module, "EngineWatch"), \
             patch("app.keep_open.KeepOpen.start"), \
             patch("app.standalone_auth.serve") as serve, \
             patch.object(main_module.os, "_exit", side_effect=SystemExit(0)) as leave, \

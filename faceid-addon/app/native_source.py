@@ -330,6 +330,7 @@ class Watcher:
         self.skipped = 0
         self.missing_frame = False
         self.last_frame = None      # (generation, sequence)
+        self._woken_by = None       # 7.10.2: the decode that last ended a wait without a last_frame
         self.last_pts = None
         self.last_backend_generation = None
         self.last_frame_at = None
@@ -1210,7 +1211,9 @@ class Watcher:
                 and self.last_frame is None and hasattr(type(self.reader), 'wait_for_change')):
             # After an invalidated decoder clock wake on the first new decode.
             # The observer still starts over and validates the new generation.
-            self.reader.wait_for_change(None, max(0.0, deadline - clock()))
+            # 7.10.2: once for each decode. A picture that cannot be used (stale, damaged)
+            # would otherwise end every wait at once and keep a CPU core busy.
+            self._woken_by = self.reader.wait_for_change(self._woken_by, max(0.0, deadline - clock()))
             return
         if self._full_due is not None:
             deadline = min(deadline, self._full_due)
@@ -1398,6 +1401,10 @@ class NativeSource:
                     or float(profile.get('rewake_seconds') or 0) != watcher.rewake_seconds
                     or (profile.get('roi') or [0.0, 0.0, 1.0, 1.0]) != watcher.roi
                     or int(profile.get('min_face_px') or 0) != watcher.min_face_px):
+                self._stop(camera)
+            elif live_frames.ended(watcher.thread) or live_frames.ended(getattr(watcher.reader, 'thread', None)):
+                # 7.10.1: its loop or its video reader died; a new pair starts below.
+                log.error('Native trigger on %s stopped working; starting it again', camera)
                 self._stop(camera)
         for camera, (url, profile) in wanted.items():
             watcher = self.watchers.get(camera)

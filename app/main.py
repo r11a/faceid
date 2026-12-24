@@ -17,6 +17,7 @@ from .gallery import Gallery
 from .mqtt_listener import EventProcessor
 from .webui import build_app
 from .backup_util import start_auto_backup, validate_backup_dir
+from .engine_watch import EngineWatch
 from .audit import AuditStore
 from .alerting import AlertStore
 from .scenarios import ScenarioManager
@@ -144,6 +145,7 @@ def main():
         cpu_threads=cfg["faceid"].get("cpu_threads"),
         cpu_allow_spinning=cfg["faceid"].get("cpu_allow_spinning"),
         gpu_precision=cfg["faceid"].get("openvino_gpu_precision") or "f16",
+        gpu_overlap=cfg["faceid"].get("openvino_gpu_overlap") is not False,
         native_cache_dir=Path.home() / "openvino-cache",
     )
     gallery = Gallery(data_dir,
@@ -341,7 +343,12 @@ def main():
         processor.keep_open.start()
     log.info("effective configuration: %s", json.dumps(
         setup_wizard.effective_config(cfg, processor, engine, gallery), sort_keys=True, default=str))
-    start_auto_backup(cfg["faceid"], data_dir)
+    EngineWatch(engine, data_dir, idle=lambda: not recognition_active(processor)).start()
+
+    def clean_history():
+        audit.prune(int(cfg["faceid"].get("audit_retention_days", 90)))
+        audit._prune_current()
+    start_auto_backup(cfg["faceid"], data_dir, clean_history)
     app = build_app(cfg, engine, gallery, processor, data_dir, BASE / "static")
     if edition.standalone():
         # Standalone: the Access1 sign-in guards the whole UI (standalone_auth).

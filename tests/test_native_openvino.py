@@ -131,7 +131,8 @@ class AutoBackendTests(unittest.TestCase):
         def prepare(models, device, *args, **kw):
             if device in fails:
                 raise RuntimeError("local plugin failure")
-            return {name: SimpleNamespace(device=device, on_failure=None) for name in models}, 1, 2
+            precision = kw.get("precision", "f16") if device.startswith("GPU") else "f32"
+            return {name: SimpleNamespace(device=device, precision=precision, on_failure=None) for name in models}, 1, 2
         factory = Mock(side_effect=load)
         ort = SimpleNamespace(get_available_providers=lambda: list(available), SessionOptions=Mock)
         ov = Mock()
@@ -197,7 +198,7 @@ class AutoBackendTests(unittest.TestCase):
             self.assertIs(engine.app.models[name].session, original)
 
     def test_runtime_gpu_falls_back_to_detected_cpu_and_invalidates_previous_callbacks(self):
-        engine, _, _, _ = self.engine(devices=["GPU.1", "CPU"])
+        engine, _, _, _ = self.engine(devices=["GPU.1", "CPU"], gpu_precision="f32")
         old = engine.app.models["recognition"].session
         cpu_models = {name: SimpleNamespace(device="CPU", on_failure=None) for name in engine.app.models}
         with patch("app.native_openvino.prepare_sessions", return_value=(cpu_models, 0, 0)) as compiler:

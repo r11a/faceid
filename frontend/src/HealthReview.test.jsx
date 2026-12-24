@@ -160,9 +160,25 @@ describe("actual health contract", () => {
       fallback_reason: "openvino_gpu_runtime_failed",
     } } } });
     const html = renderToStaticMarkup(<HealthPage />);
-    for (const label of ["אוטומטי", "OpenVINO CPU", "4", "8", "GPU.0", "במהלך הזיהוי"]) {
+    for (const label of ["אוטומטי", "OpenVINO CPU", "4", "8", "GPU.0", "במהלך הזיהוי", "מאיץ הזיהוי"]) {
       expect(html).toContain(label);
     }
+  });
+  it("warns about a device fault and an automatic restart only when there was one", () => {
+    const page = (reason, at) => { resources({ health: { engine: { hardware: { active_backend: "openvino_gpu", fallback_reason: reason } },
+      watchdog: { checks: { self_restart: at } } } }); return renderToStaticMarkup(<HealthPage />); };
+    for (const reason of [null, "openvino_gpu_unavailable"]) expect(page(reason, null)).not.toMatch(/מאיץ הזיהוי|הפעלה מחדש אוטומטית/);
+    expect(page("openvino_gpu_runtime_failed", 1766480000)).toMatch(/מאיץ הזיהוי.*הפעלה מחדש אוטומטית/);
+  });
+  it("reports degraded recovery even after a second device setup error", () => {
+    const page = device_recovery => {
+      resources({ health: { engine: { hardware: { fallback_reason: "openvino_gpu_setup_failed" } },
+        watchdog: { checks: { device_recovery } } } });
+      return renderToStaticMarkup(<HealthPage />);
+    };
+    expect(page({ degraded: true, stalled: true })).toMatch(/התאוששות המאיץ.*מאיץ הזיהוי/);
+    expect(page({ overlap_lost: true })).toContain("שיתוף GPU");
+    expect(page({})).not.toContain("התאוששות המאיץ");
   });
   it("does not treat webhook statistics or missing status as a broker connection", () => {
     resources({ "system-report": { frigate: { reachable: false, http_status: 403 }, mqtt: { webhooks: 0, queued: 0 } } });
