@@ -1,5 +1,11 @@
 frontend/index.html text eol=lf
 faceid-addon/run.sh text eol=lf
+faceid-addon/fetch-models.sh text eol=lf
+faceid-addon/licenses/** text eol=lf
+faceid-addon/LICENSE text eol=lf
+scripts/sync-addon.sh text eol=lf
+scripts/entry_shadow/Apache-2.0.txt text eol=lf
+scripts/entry_shadow/Facenox-LICENSE.txt text eol=lf
 static/** text eol=lf
 faceid-addon/static/** text eol=lf
 

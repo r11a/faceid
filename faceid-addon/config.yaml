@@ -1,52 +1,45 @@
-name: FaceID
-version: "7.10.3"
-slug: faceid
-description: Face recognition for Frigate — trainable gallery, clustered unknown review, HA sensors
+name: FaceID 8 Private Door
+version: 8.0.1
+slug: faceid_door8
+description: Private Access1 candidate. Requires independent enrollment audit and
+  exclusive operation.
 url: https://github.com/r11a/faceid
 arch:
-  - amd64
-  - aarch64
+- amd64
 startup: application
 hassio_api: true
-boot: auto
+boot: manual
 init: false
 video: true
 ingress: true
 ingress_port: 8600
-ingress_entry: ui-7.10.3
+ingress_entry: ui-8.0.1
 panel_icon: mdi:face-recognition
-panel_title: FaceID
+panel_title: FaceID 8
 ports:
   8600/tcp: null
 ports_description:
   8600/tcp: Web UI without ingress (optional)
 backup_exclude:
-  - model-cache
-  - model-cache/**
+- model-cache
+- model-cache/**
 map:
-  - ssl:ro
-  - share:rw
+- ssl:ro
+- share:rw
 services:
-  - mqtt:want
+- mqtt:want
 options:
-  # Engine and stream
   backend: auto
-  # Liveness
   liveness_enabled: true
-  # Access1
   access_control_enabled: false
   access1_enabled: false
-  # Backup and retention
   backup_enabled: false
   backup_hour: 3
   backup_keep: 7
-  # Automations
   webhook_urls: []
-  # Cameras (legacy)
   cameras: []
   discovery_cameras: []
 schema:
-  # Connection
   frigate_url: url?
   frigate_username: str?
   frigate_password: password?
@@ -57,7 +50,6 @@ schema:
   mqtt_user: str?
   mqtt_password: password?
   mqtt_prefix: str?
-  # Engine and stream
   backend: list(auto|cpu|cuda|openvino|openvino_gpu|openvino_cpu)
   stream_gpu_decode: bool?
   stream_decode_width: int(0,4096)?
@@ -69,7 +61,6 @@ schema:
   openvino_gpu_precision: list(f32|f16)?
   openvino_gpu_overlap: bool?
   timing_diagnostics: bool?
-  # Recognition
   match_threshold: float(0.2,0.9)?
   unknown_threshold: float(0.1,0.8)?
   match_margin: float(0.0,0.5)?
@@ -78,11 +69,9 @@ schema:
   recognition_session_seconds: int(30,3600)?
   guest_match_threshold: float(0.5,0.9)?
   guest_match_margin: float(0.08,0.5)?
-  # Liveness
   liveness_enabled: bool
   liveness_threshold: float(0.0,1.0)?
   liveness_required_frames: int(2,8)?
-  # Access1
   access_control_enabled: bool
   access1_enabled: bool
   access1_ha_receipts: str?
@@ -94,7 +83,6 @@ schema:
   access1_directory_token: password?
   access1_tls_cert: str?
   access1_tls_key: str?
-  # Backup and retention
   backup_enabled: bool
   backup_hour: int(0,23)
   backup_keep: int(1,90)
@@ -107,7 +95,6 @@ schema:
   media_max_clip_mb: int(20,1000)?
   media_cache_mb: int(100,10000)?
   media_retention_hours: int(1,168)?
-  # Gallery and review
   max_faces_per_person: int(5,100)?
   trimmed_keep: int(0,100)?
   dedupe_threshold: float(0.50,0.95)?
@@ -119,7 +106,6 @@ schema:
   review_queue_max_per_cluster: int(3,50)?
   review_queue_retention_days: int(1,90)?
   review_queue_dedupe_days: int(1,30)?
-  # Clips
   clip_analysis: bool?
   clip_max_frames: int(4,120)?
   clip_max_samples: int(2,30)?
@@ -127,7 +113,6 @@ schema:
   clip_retry_seconds: int(1,120)?
   video_decode: list(auto|software|vaapi|cuda)?
   poll_interval: int(0,3600)?
-  # Site and tracking
   presence_window: int(10,3600)?
   visit_gap_minutes: int(2,120)?
   calibration_target_far: float(0.0,0.5)?
@@ -141,20 +126,16 @@ schema:
   body_confirmations: int(2,10)?
   body_consensus_window: int(30,1800)?
   vision_advisor_enabled: bool?
-  # Automations
   automation_cooldown: int(0,3600)?
   webhook_urls:
-    - url
+  - url
   set_sub_label: bool?
   ai_enabled: bool?
   ai_url: url?
   ai_vision_model: str?
   ai_embedding_model: str?
-  # Cameras (legacy)
   cameras:
-    - str
+  - str
   discovery_cameras:
-    - str
-
-# Access1 pairing verifies the current HA administrator.
+  - str
 homeassistant_api: true

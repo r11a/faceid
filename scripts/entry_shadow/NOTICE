@@ -1,0 +1,10 @@
+Metrika Labs FaceDetector-medium
+Copyright 2026 Metrika Labs
+
+Based on SCRFD (InsightFace) by Jia Guo, Jiankang Deng, Alexandros Lattas, and Stefanos Zafeiriou.
+
+Face detection training by Metrika Labs.
+Contributors: vladlinv
+
+Intel Open Model Zoo FP16 landmarks-regression-retail-0009 and face-reidentification-retail-0095.
+See MODEL_NOTICES.md for publisher attributions. Artifacts are renamed without modifying their contents.

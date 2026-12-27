@@ -16,6 +16,7 @@ from contextlib import nullcontext
 
 import cv2
 import numpy as np
+from . import FACE_VECTOR_SIZE
 from fastapi import HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 
@@ -53,8 +54,8 @@ def recognition_active(processor):
 
 def normalized_vector(value):
     vector = np.asarray(value, dtype=np.float32)
-    if vector.shape != (512,) or not np.isfinite(vector).all():
-        raise ValueError('Expected a finite 512-dimensional face vector')
+    if vector.shape != (FACE_VECTOR_SIZE,) or not np.isfinite(vector).all():
+        raise ValueError(f'Expected a finite {FACE_VECTOR_SIZE}-dimensional face vector')
     norm = float(np.linalg.norm(vector))
     if norm < 1e-8:
         raise ValueError('Face vector is empty')

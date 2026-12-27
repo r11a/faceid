@@ -212,7 +212,7 @@ class NativeCompatibility(unittest.TestCase):
             app = build_app({"faceid": {}}, SimpleNamespace(), SimpleNamespace(persons=lambda: {}),
                             processor, path, path)
             client = TestClient(app)
-            for setting, expected in (("standalone", "7.10.3-s6.0"), ("", "7.10.3")):
+            for setting, expected in (("standalone", "7.10.3-s6.0"), ("", "8.0.1")):
                 with self.subTest(edition=setting), patch.dict(os.environ, {"FACEID_EDITION": setting}):
                     self.assertEqual(edition.build(), expected)
                     response = client.get("/api/health")

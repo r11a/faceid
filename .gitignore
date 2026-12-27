@@ -17,3 +17,8 @@ node_modules/
 
 # Source integration backups can contain private configuration
 .access1-merge-backups/
+
+# Keep private model bundles and enrollment material out of source control.
+/faceid-addon/models/
+/faceid-addon/*.zip
+/faceid-addon/faceid8-door/

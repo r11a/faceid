@@ -36,7 +36,7 @@ from statistics import median
 import cv2
 import numpy as np
 
-from . import access1_sightings, event_sources, live_frames
+from . import ENTRY8, access1_sightings, event_sources, live_frames
 from .face_tracks import FaceTracker
 from .camera_profiles import MAX_NATIVE_CAMERAS, TRIGGER_FPS
 from .quality import picture_rank
@@ -307,6 +307,10 @@ class Watcher:
         self.local_only = profile.get("liveness_mode") == "local_only"
         self.pad_required = profile.get("liveness_mode") == "required"
         self.fast_recognition = bool(profile.get('fast_recognition'))
+        # Opt-in for the isolated 8.0.0 experiment. Never enabled by a camera
+        # profile or by the running service.
+        self.entry_sample_wake = False
+        self._entry_waited = None
         self._pad_finish_event = None
         self._approach_turn_event = None
         self.fps = float(profile.get('trigger_fps') or TRIGGER_FPS)
@@ -1218,6 +1222,18 @@ class Watcher:
         if self._full_due is not None:
             deadline = min(deadline, self._full_due)
             self._full_due = None
+        if (self.entry_sample_wake and self.fast_recognition and self.last_frame is not None
+                and self._entry_waited != self.last_frame and not self.stop_event.is_set()
+                and hasattr(type(self.reader), 'wait_for_change')
+                and self._door_burst(clock()) and self._pad_followup()):
+            # A 10 Hz decode can arrive before the normal 125 ms check. Only
+            # wake early on a pending, subject-bound proof turn. A damaged
+            # decode may wake us once per accepted frame, never in a loop.
+            # The scheduler still selects and validates the latest image.
+            self._entry_waited = self.last_frame
+            key = self.reader.wait_for_change(self.last_frame, max(0.0, deadline - clock()))
+            if key is not None and key != self.last_frame:
+                return
         # An isolated failed follow-up gets one quick replacement as well.
         # Probe metadata without copying or decoding; normal admission still
         # checks generation, freshness, sequence, PTS and the pixel digest.
@@ -1409,7 +1425,8 @@ class NativeSource:
         for camera, (url, profile) in wanted.items():
             watcher = self.watchers.get(camera)
             if watcher is None:
-                watcher = Watcher(self, camera, url, profile)
+                factory = self.processor.engine.watcher_factory if ENTRY8 else Watcher
+                watcher = factory(self, camera, url, profile)
                 with self.lock:
                     self.watchers[camera] = watcher
             else:

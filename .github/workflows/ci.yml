@@ -22,31 +22,6 @@ jobs:
           --entrypoint /opt/faceid/venv/bin/python
           faceid-ci:local /check_addon_image.py
 
-      - name: Restore pinned buffalo_l models
-        id: buffalo-l-models
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/faceid-models/models/buffalo_l
-          key: faceid-buffalo-l-v0.7-80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f
-
-      - name: Fetch and verify the official buffalo_l models
-        if: steps.buffalo-l-models.outputs.cache-hit != 'true'
-        run: |
-          archive="$RUNNER_TEMP/buffalo_l.zip"
-          curl --fail --location --retry 3 --output "$archive" \
-            https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip
-          python3 tests/check_real_models.py --model-root "$RUNNER_TEMP/faceid-models" --extract "$archive"
-
-      - name: Compare genuine SCRFD and ArcFace on packaged ORT and OpenVINO CPU
-        run: >-
-          docker run --rm --pull=never --network none --read-only
-          --tmpfs /tmp:rw,noexec,nosuid,size=128m
-          -e PYTHONDONTWRITEBYTECODE=1
-          -v "$PWD/tests/check_real_models.py:/check_real_models.py:ro"
-          -v "$RUNNER_TEMP/faceid-models:/acceptance-models:ro"
-          --entrypoint /opt/faceid/venv/bin/python
-          faceid-ci:local /check_real_models.py --model-root /acceptance-models
-
   smoke:
     runs-on: ubuntu-latest
     steps:
@@ -73,7 +48,7 @@ jobs:
 
       - name: Install dependencies
         # httpx is required by Starlette's TestClient, not by the FaceID runtime.
-        run: pip install -r requirements.txt httpx==0.28.1 pytest==8.4.2
+        run: pip install -r requirements.txt openvino==2025.4.1 httpx==0.28.1 pytest==8.4.2
 
       - name: Import smoke test (would have caught issue #1)
         run: python -c "import app.main; import app.backfill; import app.enroll"
@@ -82,7 +57,7 @@ jobs:
         run: python -m compileall -q app
 
       - name: Unit tests
-        run: python -m pytest -q tests
+        run: python -m pytest -q tests scripts/entry_shadow
 
       - name: Import-consistency check (local imports must exist in their module)
         run: |
@@ -116,6 +91,11 @@ jobs:
           def assert_synced(src, dst):
               dc = filecmp.dircmp(src, dst, ignore=["__pycache__"])
               problems = dc.diff_files + dc.left_only + dc.right_only
+              if src == "app":
+                  expected = Path("app/__init__.py").read_text().replace("ENTRY8 = False", "ENTRY8 = True").replace("ENTRY8_DOOR = False", "ENTRY8_DOOR = True")
+                  if expected != Path("faceid-addon/app/__init__.py").read_text():
+                      sys.exit("Entry 8 build constants differ")
+                  problems = [name for name in problems if name != "__init__.py"]
               for sub in dc.subdirs.values():
                   problems += sub.diff_files + sub.left_only + sub.right_only
               if problems:
@@ -184,9 +164,7 @@ jobs:
             current=$(git rev-parse HEAD)
             if [ "${tagged}" != "${current}" ]; then
               changed=$(git diff --name-only "${tag}"..HEAD -- \
-                app static requirements.txt faceid-addon/app faceid-addon/static \
-                faceid-addon/config.yaml faceid-addon/run.sh \
-                faceid-addon/Dockerfile faceid-addon/requirements.txt)
+                app static requirements.txt faceid-addon)
               if [ -n "${changed}" ]; then
                 echo "${tag} no longer points at the code shipped as ${version}:"
                 echo "${changed}"

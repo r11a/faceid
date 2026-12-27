@@ -17,7 +17,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
-from . import edition, restore, access1_receipts
+from . import ENTRY8_DOOR, edition, restore, access1_receipts
 from .access1_journal import FILE_NAME as JOURNAL_FILE, RequestJournal
 from .access1_sightings import door_event_id
 from .access1_transport import DoorListError, POOL_VERSION, Transport
@@ -26,6 +26,9 @@ from .recognition_capture import emit as capture_emit
 log=logging.getLogger('faceid.access1')
 # Result checks after a pending POST: reporting only, the door path does not wait on them.
 RESULT_POLL_SECONDS=(.1,.2,.3)
+# Offsets from the single POST for the private per-grant connector. Reserve
+# late checks too, so a slow controller does not exhaust fast polls at 1.5s.
+ENTRY8_RESULT_OFFSETS=(.16,.37,.68,.97,1.08,1.15,1.20,1.25,1.30,1.35,1.40,1.45,1.50,1.59,1.69,1.79,1.90,2.02)
 # 7.6.13: Access1 tells FaceID when a camera's door changes; this check is the backup.
 SYNC_SECONDS=6*3600
 POLL_SECONDS=10             # an Access1 that does not send changes is asked as before
@@ -43,6 +46,18 @@ def atomic(path,value):
             handle.flush();os.fsync(handle.fileno())
         os.replace(temporary,path)
     finally:temporary.unlink(missing_ok=True)
+
+
+def recognition_payload(instance_id,request_id,person_id,camera_id,evidence_ts,expires_at,event,binding):
+    """Build wire data only. Authorization and transport stay in the connector."""
+    stamp=lambda value:datetime.fromtimestamp(value,timezone.utc).isoformat()
+    payload={'schema_version':'1.0','instance_id':instance_id,'event_id':request_id,
+        'person_id':person_id,'camera_id':camera_id,'recognized_at':stamp(evidence_ts),'expires_at':stamp(expires_at),
+        'recognition':{'score':event.get('score'),'metric':'face_embedding_similarity'},
+        'liveness':{'status':'passed','method':'rgb_passive','score':event.get('liveness_score'),
+                    'confirmed_frames':event.get('liveness_frames',0)}}
+    payload['camera_binding']=binding
+    return payload
 
 
 class Access1Integration:
@@ -831,6 +846,17 @@ class Access1Integration:
     def _present(self,event,*,defer=False):
         prepare_started=time.perf_counter()
         stream = event.get('evidence_source') == 'bounded_local_stream'
+        if ENTRY8_DOOR:
+            bridge = self.ha_receipts
+            visit = event.get('path_visit')
+            frames = event.get('liveness_frames')
+            if (not stream or event.get('native') is not True or event.get('event_ended')
+                    or not event.get('stream_proof') or type(frames) is not int or frames < 3
+                    or not isinstance(visit, str) or not visit.strip() or len(visit) > 256
+                    or not bridge or not bridge.pins or event.get('camera') != bridge.camera
+                    or event.get('slug') not in bridge.slugs
+                    or bridge.pins[1].get(event['slug']) != event.get('person_id')):
+                return {'state':'blocked','reason':'entry8_door_scope'}
         if stream:
             manager=getattr(self.processor,'stream_observations',None)
             remaining,reason=manager.evidence(event) if manager else (None,'stream_observer_unavailable')
@@ -882,13 +908,8 @@ class Access1Integration:
             person_id=self.person_id(event.get('slug'))
             if person_id!=event.get('person_id'):return {'state':'blocked','reason':'identity_changed'}
             request_id=door_event_id(self.config['instance_id'],event['event_id'],person_id,camera_id)
-        stamp=lambda value:datetime.fromtimestamp(value,timezone.utc).isoformat()
-        payload={'schema_version':'1.0','instance_id':self.config['instance_id'],'event_id':request_id,
-            'person_id':person_id,'camera_id':camera_id,'recognized_at':stamp(evidence_ts),'expires_at':stamp(expires_at),
-            'recognition':{'score':event.get('score'),'metric':'face_embedding_similarity'},
-            'liveness':{'status':'passed','method':'rgb_passive','score':event.get('liveness_score'),
-                        'confirmed_frames':event.get('liveness_frames',0)}}
-        payload['camera_binding']=binding
+        payload=recognition_payload(self.config['instance_id'],request_id,person_id,camera_id,
+                                    evidence_ts,expires_at,event,binding)
         self._timing(event,'access1_pre_insert',prepare_started)
         insert_started=time.perf_counter()
         # WAL + NORMAL: atomic and crash-safe, no disk flush before the POST. Only a power cut at
@@ -896,7 +917,7 @@ class Access1Integration:
         # window; a stale request is refused anyway, so say why, now.
         reserved=self.journal.reserve(request_id,event['event_id'],payload,camera=event.get('camera'),
             slug=event.get('slug'),seconds=max(0.05,min(10.0,expires_at-time.time())),
-            claim=event.get('native',stream))
+            claim=event.get('native',stream), **({'visit': visit} if ENTRY8_DOOR else {}))
         self._timing(event,'access1_attempt_insert',insert_started)
         if reserved=='busy':return {'state':'blocked','reason':'database_busy'}
         if reserved=='duplicate':return {'state':'duplicate','request_id':request_id}
@@ -937,6 +958,9 @@ class Access1Integration:
                     if not evidence_ts<=time.time()<expires_at:
                         reason='evidence_expired' if stream else 'evidence_expired_or_missing'
                     elif self.transport is not transport:reason='access1_connector_changed'
+                    elif ENTRY8_DOOR and (self.ha_receipts is not bridge or not bridge.pins
+                                          or bridge._scope(self) != bridge.pins):
+                        reason='entry8_door_scope'
                     elif not unchanged:reason='mapping_or_camera_changed'
                     else:
                         reason=self.not_ready()
@@ -1032,11 +1056,18 @@ class Access1Integration:
                 and event.get('camera')==bridge.camera and event.get('slug') in bridge.slugs
                 and event.get('evidence_source')=='bounded_local_stream'
                 and event.get('liveness_confirmed') is True and not job.get('failure_reason')
-                and 'sent' in job and polls<18):
+                and 'sent' in job and polls<len(ENTRY8_RESULT_OFFSETS)):
             elapsed=now-job['sent']
+            if ENTRY8_DOOR and bridge.each_grant and elapsed>=0:
+                # Absolute offsets avoid accumulating GET and queue latencies.
+                # Skip missed slots instead of issuing a burst of catch-up GETs.
+                return next((t-elapsed for t in ENTRY8_RESULT_OFFSETS[polls:]
+                             if t>=elapsed+.015),delay)
             # Most receipts follow an integer-second pulse. Check near those boundaries
             # without raising the rate for the entire wait or adding extra workers.
             if 0<=elapsed<.25:delay=.08
+            elif ENTRY8_DOOR and 1.25 <= elapsed < 1.8:
+                delay=.08
             elif .25<=elapsed<3.4:
                 boundary=math.floor(elapsed+.16)
                 if boundary and elapsed-boundary<.28:delay=.08

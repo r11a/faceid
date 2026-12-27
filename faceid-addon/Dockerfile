@@ -8,17 +8,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/faceid
-RUN mkdir -p /opt/faceid/models \
-    && curl -fL --retry 3 -o /opt/faceid/models/dinov2-small.onnx \
-       https://huggingface.co/onnx-community/dinov2-small-ONNX/resolve/main/onnx/model.onnx \
-    && echo "6266c3cd72db6953cecdcbfeab9422a9f783d96f1a4e296ba70ffbac43b54a18  /opt/faceid/models/dinov2-small.onnx" | sha256sum -c -
-RUN curl -fL --retry 3 -o /opt/faceid/models/liveness.onnx \
-       https://raw.githubusercontent.com/facenox/face-antispoof-onnx/2d4b33a3c0ba6e27772ac3a9b48ec495bf5c1dad/models/best_model_quantized.onnx \
-    && echo "fde20585635cae62ed1d41796f76b6f8bc4b92cd91ec1cf0f1bc6485d2d587a9  /opt/faceid/models/liveness.onnx" | sha256sum -c -
+COPY licenses/ licenses/
+COPY LICENSE .
+COPY fetch-models.sh ./
+RUN sh fetch-models.sh && sha256sum -c licenses/manifest.sha256
 COPY requirements.txt .
 RUN python3 -m venv venv \
     && venv/bin/pip install --no-cache-dir --upgrade pip \
-    && venv/bin/pip install --no-cache-dir -r requirements.txt \
+    && venv/bin/pip install --no-cache-dir -r requirements.txt && venv/bin/python -c 'import sysconfig; from pathlib import Path; root=Path(sysconfig.get_path("purelib")); images=root/"insightface/data/images"; [p.unlink() for p in images.iterdir() if p.suffix.lower() in (".png",".jpg",".jpeg")]; (root/"insightface/data/objects/meanshape_68.pkl").unlink(missing_ok=True)' \
     && apt-get purge -y build-essential python3-dev && apt-get autoremove -y
 
 RUN if [ "$(dpkg --print-architecture)" = amd64 ]; then apt-get update \
@@ -26,9 +23,12 @@ RUN if [ "$(dpkg --print-architecture)" = amd64 ]; then apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && venv/bin/pip install --no-cache-dir openvino==2025.4.1; fi
 
+COPY addon_runtime.py independent.py candidate.py entry.py intel_identity.py gallery_audit.py ./
 COPY app app
 COPY static static
 COPY run.sh /
 RUN sed -i 's/\r$//' /run.sh && bash -n /run.sh && chmod a+x /run.sh
 
+RUN venv/bin/pip inspect --local > licenses/python-packages.json
+RUN dpkg-query -W -f='${binary:Package} ${Version}\n' > licenses/debian-packages.txt
 CMD ["/run.sh"]

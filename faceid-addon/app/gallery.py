@@ -19,6 +19,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from . import FACE_VECTOR_SIZE
 
 log = logging.getLogger(__name__)
 
@@ -134,6 +135,8 @@ def rank_candidates(cache, embedding, top_k, limit=2):
 
 
 class Gallery:
+    dimensions = FACE_VECTOR_SIZE
+
     def __init__(self, data_dir: Path, top_k: int = 3, max_per_person: int = 40):
         self.persons_dir = data_dir / "persons"
         self.unknown_dir = data_dir / "unknowns"
@@ -155,7 +158,7 @@ class Gallery:
         self.outdated = False   # 7.6.21: set by a restore that could not be undone completely
         self._cache = {}  # slug -> {"name":..., "emb": np.ndarray, "files": [...]}
         self._aside_logs = {}  # slug -> (file signature, entries); persons() asks on every page
-        self._ign_emb = np.zeros((0, 512), dtype=np.float32)
+        self._ign_emb = np.zeros((0, self.dimensions), dtype=np.float32)
         self._ign_ids: list[str] = []
         self._ign_groups: list[str] = []
         self.reload()
@@ -179,7 +182,7 @@ class Gallery:
                 try:
                     meta, emb = json.loads(meta_f.read_text(encoding="utf-8")), np.load(emb_f, allow_pickle=False)
                     if not (isinstance(meta, dict) and isinstance(meta.get("files", []), list) and emb.ndim == 2
-                            and emb.shape[1] == 512 and np.isfinite(emb).all()):
+                            and emb.shape[1] == self.dimensions and np.isfinite(emb).all()):
                         raise ValueError("unexpected content")
                 except (ValueError, OSError, EOFError, TypeError) as exc:
                     # 7.6.19: one damaged person no longer stops FaceID; the health page names the folder.
@@ -207,14 +210,14 @@ class Gallery:
                 try:
                     m = json.loads(jf.read_text(encoding="utf-8"))
                     vector = np.asarray(m["embedding"], dtype=np.float32)
-                    if vector.shape != (512,) or not np.isfinite(vector).all():
+                    if vector.shape != (self.dimensions,) or not np.isfinite(vector).all():
                         raise ValueError("unexpected content")
                 except (ValueError, OSError, KeyError, TypeError):
                     continue
                 embs.append(vector)
                 ids.append(jf.stem)
                 groups.append(m.get("group"))
-            ign_emb = np.stack(embs) if embs else np.zeros((0, 512), dtype=np.float32)
+            ign_emb = np.stack(embs) if embs else np.zeros((0, self.dimensions), dtype=np.float32)
             # Migration: Anker ohne Gruppe greedy zuordnen (ähnlich -> selbe Gruppe)
             for i, grp in enumerate(groups):
                 if grp:
@@ -370,7 +373,7 @@ class Gallery:
         log = self._aside_log(slug)
         with self._lock:
             entry = self._cache.get(slug)
-            act_emb = entry["emb"] if entry else np.zeros((0, 512), dtype=np.float32)
+            act_emb = entry["emb"] if entry else np.zeros((0, self.dimensions), dtype=np.float32)
             act_files = list(entry["files"]) if entry else []
         out = []
         for e in log:
@@ -566,7 +569,7 @@ class Gallery:
                     suffix += 1
             pdir = self.persons_dir / slug
             pdir.mkdir(exist_ok=True)
-            self._cache[slug] = {"name": name, "emb": np.zeros((0, 512), dtype=np.float32),
+            self._cache[slug] = {"name": name, "emb": np.zeros((0, self.dimensions), dtype=np.float32),
                                  "files": [], "favorite": False, "sources": {}}
             self._persist(slug)
         return slug
@@ -582,6 +585,8 @@ class Gallery:
         with self._lock:
             if slug not in self._cache:
                 raise KeyError(slug)
+            if embedding.shape != (self.dimensions,) or not np.isfinite(embedding).all():
+                raise ValueError("Incompatible face signature")
             entry = self._cache[slug]
             path = self.persons_dir / slug / f"{int(time.time() * 1000)}_{len(entry['files'])}.jpg"
             while path.exists():
@@ -1058,7 +1063,7 @@ class Gallery:
                 continue
             try:
                 embedding = np.asarray(m.get("embedding"), dtype=np.float32)
-                if embedding.shape != (512,) or not np.isfinite(embedding).all() or np.linalg.norm(embedding) < 1e-6:
+                if embedding.shape != (self.dimensions,) or not np.isfinite(embedding).all() or np.linalg.norm(embedding) < 1e-6:
                     embedding = None
             except (TypeError, ValueError):
                 embedding = None
@@ -1113,7 +1118,7 @@ class Gallery:
         try:
             embedding = np.asarray(embedding, dtype=np.float32)
             norm = float(np.linalg.norm(embedding))
-            if embedding.shape != (512,) or not np.isfinite(embedding).all() or not np.isfinite(norm) or norm < 1e-6:
+            if embedding.shape != (self.dimensions,) or not np.isfinite(embedding).all() or not np.isfinite(norm) or norm < 1e-6:
                 return None, "invalid_embedding"
             embedding = embedding / norm
         except (OSError, ValueError, TypeError, KeyError):
@@ -1183,7 +1188,7 @@ class Gallery:
                     continue
                 try:
                     embedding = np.asarray(m["embedding"], dtype=np.float32)
-                    if embedding.shape != (512,) or not np.isfinite(embedding).all():
+                    if embedding.shape != (self.dimensions,) or not np.isfinite(embedding).all():
                         continue
                 except (KeyError, TypeError, ValueError):
                     continue

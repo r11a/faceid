@@ -541,6 +541,9 @@ class FaceEngine:
     def __init__(self, det_size: int = 640, providers=None, backend: str = "auto",
                  cpu_threads: int | None = None, cpu_allow_spinning: bool | None = None, native_cache_dir=None, gpu_precision: str = "f16",
                  gpu_overlap: bool = True):
+        from . import ENTRY8
+        if ENTRY8:
+            raise RuntimeError("Legacy face models are unavailable in this image")
         from insightface.app import FaceAnalysis
         import onnxruntime as ort
 
@@ -629,26 +632,7 @@ class FaceEngine:
             }
             for task, model in self.app.models.items()
         }
-        # onnxruntime-Sessions sind nicht garantiert threadsafe bei parallelem run()
-        self._lock = InferenceLock()
-        self._liveness_lock = threading.Lock()
-        self._metrics_lock = threading.Lock()
-        self._inference_ms = deque(maxlen=256)
-        self._inference_calls = 0
-        self._inference_failures = 0
-        self._embedding_wait_ms = deque(maxlen=256)
-        self._embedding_compute_ms = deque(maxlen=256)
-        self._embedding_failures = 0
-        self._embedding_calls = 0
-        self._detection_wait_ms = deque(maxlen=256)
-        self._detection_compute_ms = deque(maxlen=256)
-        self._detection_calls = 0
-        self._detection_failures = 0
-        self._stream_frame_requests = 0
-        self._stream_frame_unavailable = 0
-        self._stream_frame_rejected = 0
-        self._stream_detection_reused = 0
-        self.embedding_warmup = {"state": "not_started", "elapsed_ms": None}
+        self._init_scheduler()
         if native_devices:
             self._native_originals = {task: model.session for task, model in self.app.models.items()}
             detector = self.app.models["detection"]
@@ -669,6 +653,28 @@ class FaceEngine:
         self.startup_seconds = time.perf_counter() - started
         log.info("Recognition backend requested=%s active=%s providers=%s fallback=%s startup=%.2fs",
                  backend, self.active_backend, self.providers, self.fallback_reason, self.startup_seconds)
+
+    def _init_scheduler(self):
+        # onnxruntime-Sessions sind nicht garantiert threadsafe bei parallelem run()
+        self._lock = InferenceLock()
+        self._liveness_lock = threading.Lock()
+        self._metrics_lock = threading.Lock()
+        self._inference_ms = deque(maxlen=256)
+        self._inference_calls = 0
+        self._inference_failures = 0
+        self._embedding_wait_ms = deque(maxlen=256)
+        self._embedding_compute_ms = deque(maxlen=256)
+        self._embedding_failures = 0
+        self._embedding_calls = 0
+        self._detection_wait_ms = deque(maxlen=256)
+        self._detection_compute_ms = deque(maxlen=256)
+        self._detection_calls = 0
+        self._detection_failures = 0
+        self._stream_frame_requests = 0
+        self._stream_frame_unavailable = 0
+        self._stream_frame_rejected = 0
+        self._stream_detection_reused = 0
+        self.embedding_warmup = {"state": "not_started", "elapsed_ms": None}
 
     def _select_native(self, devices, *, precision=None):
         from .native_openvino import prepare_sessions
@@ -974,7 +980,7 @@ class FaceEngine:
             "providers": self.providers,
             "available_providers": self.available_providers,
             "startup_seconds": round(self.startup_seconds, 3),
-            "model_pack": "buffalo_l",
+            "model_pack": getattr(self, "model_pack", "buffalo_l"),
             "det_size": self.det_size,
             "around_face": self._around_detector is not None,
             "runtime": dict(self.runtime),

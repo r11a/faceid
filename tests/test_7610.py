@@ -140,6 +140,26 @@ class VisitTests(Minutes, unittest.TestCase):
 
 
 class RenewalTests(Minutes, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.integration.journal._con.close)
+
+    @patch('app.mqtt_listener.ENTRY8_DOOR', True)
+    def test_return_needs_two_seconds_of_continuous_empty_frames(self):
+        with patch.object(self.integration, 'enqueue', wraps=self.integration.enqueue) as enqueue:
+            self.assertEqual(self.look(12, self.ALICE), ['alice'])
+            self.look(2)  # 8 samples at 4 Hz span only 1.75 seconds
+            self.assertEqual(self.look(3, self.ALICE), [])
+            self.look(1.5)
+            self.look(5, video=False)
+            self.look(1.5)
+            self.assertEqual(self.look(3, self.ALICE), [])
+            for _ in range(2):
+                self.look(2.25)  # nine samples spanning two full seconds
+                self.assertEqual(self.look(3, self.ALICE), ['alice'])
+            requests = [item.args[0] for item in enqueue.call_args_list]
+            self.assertEqual(len({event['path_visit'] for event in requests}), 3)
+
     def test_the_capture_says_why_a_person_may_ask_again(self):
         with patch('app.mqtt_listener.capture_emit') as emit:
             def renewed():

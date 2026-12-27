@@ -64,6 +64,7 @@ mqtt:
   user: $(jq -cn --arg value "${MQTT_USER}" '$value')
   password: $(jq -cn --arg value "${MQTT_PASSWORD}" '$value')
 faceid:
+  match_top_k: 1
   access1_connector:
     enabled: $(cfg_json '.access1_enabled // false')
     bind_address: $(cfg_json '.access1_bind_address // ""')
@@ -157,8 +158,10 @@ EOF
 chmod 600 /opt/faceid/config.yaml
 
 # Galerie + Modell-Cache im persistenten /data-Volume (überlebt Updates)
-mkdir -p /data/faceid /data/model-cache
-ln -sfn /data/faceid /opt/faceid/data
+test -f /data/faceid8-door/migration-report.json || exit 1
+test -f /data/faceid8-door/identity-space || exit 1
+mkdir -p /data/faceid8-door /data/model-cache
+ln -sfn /data/faceid8-door /opt/faceid/data
 export FACEID_ADDON=1
 export FACEID_HA_EACH_GRANT="$(jq -r '.access1_ha_each_grant == true' "${OPT}")"
 export FACEID_HA_RECEIPTS="$(jq -r '.access1_ha_receipts // ""' "${OPT}")"
