@@ -4,7 +4,6 @@ import test_access1 as baseline
 
 class CameraIdentityTests(unittest.TestCase):
     setUp = baseline.Access1Tests.setUp
-    _open_integration = baseline.Access1Tests._open_integration
 
     def ids(self):
         return {entry['name']: entry['id'] for entry in self.integration.directory()['cameras']}

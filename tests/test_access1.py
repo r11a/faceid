@@ -44,7 +44,8 @@ class Access1Tests(unittest.TestCase):
         self.processor.frigate._authenticated=True
         self.response=Mock(status_code=200);self.response.json.return_value={'cameras':{'front':{}}}
         self.processor.frigate.request.return_value=self.response;self.processor.camera_enabled.return_value=True
-        self.integration=self._open_integration(self.root,self.audit)
+        # Other suites reuse setUp on their own TestCase classes.
+        self.integration=Access1Tests._open_integration(self,self.root,self.audit)
     def _open_integration(self, root, audit):
         service=Access1Integration(root,audit,gallery=self.gallery,processor=self.processor)
         def close_journal():
