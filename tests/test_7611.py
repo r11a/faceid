@@ -239,6 +239,7 @@ class DoorRequestWithBusyHistoryTests(unittest.TestCase):
         native = Mock()
         self.processor.stream_observations.native = native
         again = Access1Integration(self.root, self.audit, gallery=self.gallery, processor=self.processor)
+        self.addCleanup(again.journal._con.close)
         again.restore_claims()
         native.restore_claims.assert_called_once_with([('front', 'alice')])
 

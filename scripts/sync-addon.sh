@@ -25,6 +25,11 @@ PYCHECK
 
 rm -rf faceid-addon/app faceid-addon/static
 cp -r app static requirements.txt CHANGELOG.md faceid-addon/
+# The shared backend also supports the legacy Standalone environment.
+sed -i 's/^ENTRY8 = False$/ENTRY8 = True/;s/^ENTRY8_DOOR = False$/ENTRY8_DOOR = True/' faceid-addon/app/__init__.py
+for module in addon_runtime candidate entry gallery_audit independent intel_identity; do
+    cp "scripts/entry_shadow/$module.py" faceid-addon/
+done
 echo "faceid-addon/ synced (incl. CHANGELOG.md)."
 echo "Release checklist: bump version in faceid-addon/config.yaml, add a CHANGELOG entry,"
 echo "commit, push, then: gh release create v<version> --title v<version> --notes-file <(latest changelog section)"

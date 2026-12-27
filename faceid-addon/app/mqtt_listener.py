@@ -22,7 +22,7 @@ import requests
 import cv2
 import numpy as np
 
-from . import access1_sightings
+from . import ENTRY8, ENTRY8_DOOR, access1_sightings
 from .engine import FaceEngine, crop_face
 from .hires import upgrade_face
 from .decision import DecisionAccumulator, DecisionPolicy
@@ -1705,8 +1705,13 @@ class EventProcessor:
                                   score=float(decision.score), source=source, _final=True)
             return None
         renewed = native.renewal(st["camera"], decision.slug) if claimed else None
+        door_visit = st.get("path_visit") if claimed else None
         if renewed:
             reason, seconds = renewed
+            # The gallery can merge a short return. Only a verified empty area
+            # releases a door claim early. Keep the history key on st unchanged.
+            if ENTRY8_DOOR and reason == "door_area_empty" and door_visit:
+                door_visit = eid
             log.info("event %s (%s): %s may ask again after %.1f s: %s", eid, st["camera"], decision.person, seconds, reason)
             capture_emit(self, eid, st["camera"], "access1_request_renewed", source=source, reason=reason,
                          interval_ms=seconds * 1000)
@@ -1728,7 +1733,7 @@ class EventProcessor:
             # 7.6.13: a claim needs a camera that sees people leave; the door these pictures were for.
             "native": claimed,
             # Local only. Never send the visit identifier to the controller.
-            "path_visit": st.get("path_visit") if claimed else None,
+            "path_visit": door_visit,
             **({"assignment": st["assignment"]} if "assignment" in st else {}),
         })
         if gate is None and claimed:
@@ -1824,6 +1829,9 @@ class EventProcessor:
                     with scheduled:
                         with timing_stage(self, eid, "liveness_inference"):
                             liveness_frame = liveness_service.analyze(img, face)
+            if ENTRY8 and liveness_mode == "required" and (stream or source == "secure_live_snapshot"):
+                from addon_runtime import distinct_live
+                liveness_frame = distinct_live(st, img, face, liveness_frame)
             capture_emit(self, eid, st['camera'], 'liveness_result', source=source,
                          liveness_state=liveness_frame.get('state'), liveness_score=liveness_frame.get('score'),
                          accepted=liveness_frame.get('live') is True, face_px=liveness_frame.get('face_px'),

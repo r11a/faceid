@@ -12,6 +12,7 @@ import threading
 
 import cv2
 import numpy as np
+from . import FACE_VECTOR_SIZE
 
 from .engine import crop_face
 from .gallery import KEEP_PER_CAMERA
@@ -105,7 +106,7 @@ def _build_report(gallery, people: dict) -> dict:
         try:
             embeddings = np.load(pdir / "embeddings.npy")
         except (OSError, ValueError):
-            embeddings = np.zeros((len(files), 512), dtype=np.float32)
+            embeddings = np.zeros((len(files), FACE_VECTOR_SIZE), dtype=np.float32)
         rows = []
         for index, file in enumerate(files):
             sharpness, illumination = _image_metrics(pdir / file)

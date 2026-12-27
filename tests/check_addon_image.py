@@ -108,6 +108,14 @@ import app.mqtt_listener
 from app.access1_setup import prepare_certificate
 from websockets.legacy.client import connect
 
+import addon_runtime
+from openvino import Core
+assert app.ENTRY8 and app.ENTRY8_DOOR and app.FACE_VECTOR_SIZE == 256
+assert not app.main.DIAGNOSTIC_ONLY
+core = Core()
+for model in ("met-medium.onnx", "point.xml", "retail.xml"):
+    graph = core.read_model(str(root / "models" / model))
+    assert core.compile_model(graph, "CPU").outputs
 assert Path(app.main.__file__).resolve().is_relative_to(root)
 index = (root / 'static/index.html').read_text()
 assets = re.findall(r'(?:src|href)=["\'](?:\./)?(assets/[^"\']+)["\']', index)

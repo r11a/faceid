@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 import uvicorn
 import yaml
 
-from . import edition, logbuffer
+from . import ENTRY8, ENTRY8_DOOR, edition, logbuffer
 from .diagnostic_mode import DIAGNOSTIC_ONLY, OPENVINO_TEST_BUILD, start_operational_services
 from .engine import FaceEngine
 from .frigate_api import FrigateAPI
@@ -106,6 +106,11 @@ def main():
     sys.setswitchinterval(0.0005)
     cfg = yaml.safe_load((BASE / "config.yaml").read_text())
     data_dir = BASE / "data"
+    if ENTRY8:
+        from addon_runtime import prepare_directory
+        if DIAGNOSTIC_ONLY == ENTRY8_DOOR or OPENVINO_TEST_BUILD != DIAGNOSTIC_ONLY or edition.standalone():
+            raise RuntimeError("Inconsistent Entry 8 build")
+        prepare_directory(data_dir)
     restore.recover(data_dir)       # 7.6.19: undo a restore that did not finish
     restore_audit(data_dir)
     # 6.9.0: undo a setup apply that did not finish, then record the setup state
@@ -138,19 +143,23 @@ def main():
         log.info("External recorder: Frigate and MQTT are not used on this server")
     if cfg["faceid"].get("backup_enabled") or cfg["faceid"].get("backup_dir"):
         validate_backup_dir(data_dir, Path(cfg["faceid"].get("backup_dir") or (data_dir / "backups")))
-    log.info("loading InsightFace (buffalo_l) …")
-    engine = FaceEngine(
-        det_size=int(cfg["faceid"].get("det_size", 640)),
-        backend=str(cfg["faceid"].get("backend", "auto")),
-        cpu_threads=cfg["faceid"].get("cpu_threads"),
-        cpu_allow_spinning=cfg["faceid"].get("cpu_allow_spinning"),
-        gpu_precision=cfg["faceid"].get("openvino_gpu_precision") or "f16",
-        gpu_overlap=cfg["faceid"].get("openvino_gpu_overlap") is not False,
-        native_cache_dir=Path.home() / "openvino-cache",
-    )
-    gallery = Gallery(data_dir,
-                      top_k=int(cfg["faceid"].get("match_top_k", 3)),
-                      max_per_person=int(cfg["faceid"].get("max_faces_per_person", 40)))
+    if ENTRY8:
+        from addon_runtime import load_runtime
+        engine, gallery = load_runtime(data_dir, BASE / "models", cfg["faceid"])
+    else:
+        log.info("loading InsightFace (buffalo_l) …")
+        engine = FaceEngine(
+            det_size=int(cfg["faceid"].get("det_size", 640)),
+            backend=str(cfg["faceid"].get("backend", "auto")),
+            cpu_threads=cfg["faceid"].get("cpu_threads"),
+            cpu_allow_spinning=cfg["faceid"].get("cpu_allow_spinning"),
+            gpu_precision=cfg["faceid"].get("openvino_gpu_precision") or "f16",
+            gpu_overlap=cfg["faceid"].get("openvino_gpu_overlap") is not False,
+            native_cache_dir=Path.home() / "openvino-cache",
+        )
+        gallery = Gallery(data_dir,
+                          top_k=int(cfg["faceid"].get("match_top_k", 3)),
+                          max_per_person=int(cfg["faceid"].get("max_faces_per_person", 40)))
     gallery.review_queue_max_total = int(cfg["faceid"].get("review_queue_max_total", 200))
     gallery.review_queue_max_per_cluster = int(cfg["faceid"].get("review_queue_max_per_cluster", 12))
     gallery.review_queue_retention_days = int(cfg["faceid"].get("review_queue_retention_days", 14))
@@ -301,6 +310,8 @@ def main():
         cpu_allow_spinning=engine.cpu_allow_spinning,
     )
     if processor.liveness.enabled and not processor.liveness.prepare():
+        if ENTRY8:
+            raise RuntimeError("Entry 8 requires verified liveness")
         log.warning("Liveness runtime unavailable at startup; required liveness remains blocking")
     processor.migration = migration
     processor.vision_advisor = vision_advisor

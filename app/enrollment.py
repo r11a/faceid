@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from io import BytesIO
 
 import numpy as np
+from . import FACE_VECTOR_SIZE
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,6 @@ def registration_photo(raw, engine, *, min_face_px=100, min_quality=.4):
     if not quality.usable:
         raise ValueError('התמונה מטושטשת, חשוכה או בזווית קשה; שלח תמונה ברורה יותר')
     embedding = np.asarray(selection.face.normed_embedding, dtype=np.float32)
-    if embedding.shape != (512,) or not np.isfinite(embedding).all():
+    if embedding.shape != (FACE_VECTOR_SIZE,) or not np.isfinite(embedding).all():
         raise ValueError('לא ניתן לחשב פנים מהתמונה; נסה תמונה אחרת')
     return crop_face(image, selection.face.bbox), embedding, quality.to_dict()

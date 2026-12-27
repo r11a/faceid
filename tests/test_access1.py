@@ -44,7 +44,26 @@ class Access1Tests(unittest.TestCase):
         self.processor.frigate._authenticated=True
         self.response=Mock(status_code=200);self.response.json.return_value={'cameras':{'front':{}}}
         self.processor.frigate.request.return_value=self.response;self.processor.camera_enabled.return_value=True
-        self.integration=Access1Integration(self.root,self.audit,gallery=self.gallery,processor=self.processor)
+        # Other suites reuse setUp on their own TestCase classes.
+        self.integration=Access1Tests._open_integration(self,self.root,self.audit)
+    def _open_integration(self, root, audit):
+        service=Access1Integration(root,audit,gallery=self.gallery,processor=self.processor)
+        def close_journal():
+            # Windows cannot remove a live SQLite file. Drain async releases first.
+            journal=service.journal
+            deadline=time.monotonic()+5
+            while True:
+                with journal._release_cond:
+                    if not journal._releases or journal._release_thread is None:
+                        break
+                if time.monotonic()>=deadline:
+                    self.fail("Journal release did not finish")
+                time.sleep(.01)
+            with journal._lock:
+                journal._con.close()
+        self.addCleanup(close_journal)
+        return service
+
     def event(self,**changes):
         return dict(event_id='frigate-event',slug='alice',camera='front',score=.8,evidence_ts=time.time(),
             evidence_source='secure_live_snapshot',liveness_confirmed=True,liveness_score=.9,liveness_frames=3,
@@ -162,6 +181,110 @@ class Access1Tests(unittest.TestCase):
         self.assertEqual(c.present(dict(e,event_id='reentry'))['state'],'relay_activated')
         self.assertEqual(post.call_count,2)
         self.assertNotEqual(*[args.args[1]['event_id'] for args in post.call_args_list])
+
+    @patch('app.access1.ENTRY8_DOOR', True)
+    @patch('app.access1_receipts._post')
+    def test_entry8_one_post_per_visit_without_cooldown(self, post):
+        c,e=self._receipt_setup()
+        c.ha_receipts.each_grant=True
+        post.reset_mock()
+        e['path_visit']='visit-1'
+        for update in (dict(path_visit=None),dict(native=False),dict(stream_proof={}),
+                       dict(liveness_frames=2),dict(liveness_frames=True),dict(event_ended=True),
+                       dict(camera='other'),dict(slug='other'),dict(evidence_source='secure_live_snapshot')):
+            self.assertEqual(c.present(dict(e,**update))['state'],'blocked')
+        c.transport.call.assert_not_called()
+        self.assertEqual(c.present(e)['state'],'relay_activated')
+        c.journal.release_later('front','alice')
+        self.assertEqual(c.present(dict(e,event_id='split'))['state'],'blocked')
+        self.assertEqual(c.present(dict(e,event_id='back',path_visit='visit-2'))['state'],'relay_activated')
+        c.journal.release_later('front','alice')
+        self.assertEqual(c.present(dict(e,event_id='late-split'))['state'],'blocked')
+        self.assertEqual(post.call_count,2)
+        self.assertEqual(c.transport.call.call_count,2)
+
+    @patch('app.access1.ENTRY8_DOOR', True)
+    @patch('app.access1_receipts._post')
+    def test_entry8_pending_dispatch_and_restart(self, post):
+        c,e=self._receipt_setup()
+        e['path_visit']='first-visit'
+        success=c.transport.call.side_effect
+        post.reset_mock()
+        def respond(method,rid,payload=None):
+            if method=='POST':
+                return {'status':'pending'}
+            if c.transport.call.call_count==2:
+                return {'status':'dispatched'}
+            post.assert_not_called()
+            return success(method,rid)
+        c.transport.call.side_effect=respond
+        self.assertEqual(c.present(e)['state'],'relay_activated')
+        self.assertEqual(post.call_count,1)
+        self.assertEqual([call.args[0] for call in c.transport.call.call_args_list],['POST','GET','GET'])
+        restarted=self._open_integration(self.root,self.audit)
+        restarted.journal.release_later('front','alice')
+        self.assertEqual(restarted.journal.reserve('new-id','event-2',{},camera='front',slug='alice',
+                         seconds=1,visit='first-visit'),'held')
+
+    @patch('app.mqtt_listener.ENTRY8_DOOR', True)
+    @patch('app.access1.ENTRY8_DOOR', True)
+    @patch('app.access1_receipts._post')
+    def test_entry8_empty_door_rearms_without_splitting_history(self, post):
+        from types import SimpleNamespace
+        from app.native_source import NativeSource
+        from app.mqtt_listener import EventProcessor, STREAM_SOURCE
+        c,e=self._receipt_setup()
+        c.ha_receipts.each_grant=True
+        post.reset_mock()
+        native=NativeSource(None,self.processor)
+        native.on_release=c.journal.release_later
+        p=SimpleNamespace(access1=c,stream_observations=SimpleNamespace(native=native),audit=None)
+        decision=SimpleNamespace(slug='alice',person='Alice',score=.9)
+
+        def submit(eid):
+            st=dict(camera='front',native_event=True,stream_proof=e['stream_proof'],
+                    access1_evidence_ts=time.time(),stream_liveness=dict(confirmed=True,live_frames=3,score=.9))
+            gate=EventProcessor._submit_access1(p,eid,st,decision,STREAM_SOURCE,lambda:True)
+            self.assertEqual(st['path_visit'],'first')
+            if gate is None:
+                self.assertTrue(c._queue.empty())
+                return None
+            return c._queue.get_nowait()
+
+        first=submit('first')
+        self.assertEqual(c.present(first)['state'],'relay_activated')
+        self.assertIsNone(submit('still-here'))
+        native.present('front',[],2)
+        native.release('front')
+        second=submit('return')
+        self.assertEqual(second['path_visit'],'return')
+        self.assertEqual(c.present(second)['state'],'relay_activated')
+        self.assertIsNone(submit('split'))
+        self.assertEqual(c.present(first)['state'],'blocked')
+        self.assertEqual(post.call_count,2)
+        self.assertEqual(c.transport.call.call_count,2)
+
+    @patch('app.access1.ENTRY8_DOOR', True)
+    @patch('app.access1_receipts._post')
+    def test_entry8_get_delay_and_controller_timeout(self, post):
+        c,e=self._receipt_setup()
+        e['path_visit']='visit-1'
+        post.reset_mock()
+        job=dict(event=e,sent=10,last_response=11.33,polls=7)
+        self.assertAlmostEqual(c._result_delay(job,11.33),.08)
+        c.ha_receipts.each_grant=True
+        self.assertAlmostEqual(c._result_delay(job,11.33),.02)
+        self.assertAlmostEqual(c._result_delay(dict(job,polls=5),11.12),.03)
+        self.assertAlmostEqual(c._result_delay(job,11.39),.06)
+        self.assertAlmostEqual(c._result_delay(dict(job,last_response=11.7),11.7),.09)
+        self.assertAlmostEqual(c._result_delay(dict(job,polls=18),11.33),.3)
+        self.assertAlmostEqual(c._result_delay(dict(job,event=dict(e,camera='other')),11.33),.3)
+        c.transport.call.side_effect=[{'status':'pending'},TimeoutError()]
+        self.assertEqual(c.present(e)['state'],'unconfirmed')
+        c.journal.release_later('front','alice')
+        self.assertEqual(c.present(dict(e,event_id='late'))['state'],'blocked')
+        post.assert_not_called()
+        self.assertEqual([call.args[0] for call in c.transport.call.call_args_list],['POST','GET'])
 
     def test_each_grant_replay_protection_survives_other_people_and_restart(self):
         from app.access1_journal import RequestJournal
@@ -360,13 +483,13 @@ class Access1Tests(unittest.TestCase):
 
     def test_security_persistence_reenable_and_corrupt_defaults(self):
         self.integration.set_security(False,True,'admin')
-        restarted=Access1Integration(self.root,self.audit,gallery=self.gallery,processor=self.processor)
+        restarted=self._open_integration(self.root,self.audit)
         self.assertFalse(restarted.secure)
         restarted.set_security(True,False,'admin')
-        self.assertTrue(Access1Integration(self.root,self.audit,gallery=self.gallery,processor=self.processor).secure)
+        self.assertTrue(self._open_integration(self.root,self.audit).secure)
         for content in ('{broken','[]','{"secure":false}','{"secure":false,"risk_acknowledged":true}'):
             self.integration.security_path.write_text(content)
-            self.assertTrue(Access1Integration(self.root,self.audit,gallery=self.gallery,processor=self.processor).secure)
+            self.assertTrue(self._open_integration(self.root,self.audit).secure)
 
     def test_security_api_admin_guard_ack_and_strict_boolean(self):
         from fastapi import FastAPI, HTTPException
@@ -640,7 +763,7 @@ class Access1Tests(unittest.TestCase):
         self.integration.transport.call.assert_not_called()
     def test_restart_does_not_replay(self):
         self.ready();self.integration.present(self.event())
-        restarted=Access1Integration(self.root,self.audit,gallery=self.gallery,processor=self.processor)
+        restarted=self._open_integration(self.root,self.audit)
         self.assertEqual(restarted.config['instance_id'],self.integration.config['instance_id'])
         self.assertEqual(restarted._queue.qsize(),0)
 
@@ -721,7 +844,7 @@ class Access1Tests(unittest.TestCase):
             con.execute('CREATE TABLE access1_attempts(request_id TEXT,face_event_id TEXT,user_id TEXT,reader_id TEXT,ts REAL,state TEXT)')
             con.execute("INSERT INTO access1_attempts VALUES('old','event','user','reader',1,'pending')")
         shutil.copytree(self.root/'persons',other/'persons')
-        migrated=Access1Integration(other,audit,gallery=self.gallery,processor=self.processor)
+        migrated=self._open_integration(other,audit)
         self.assertEqual(migrated.recent()[0]['state'],'historical')
         self.assertEqual(json.loads(migrated.recent()[0]['result'])['user_id'],'user')
 

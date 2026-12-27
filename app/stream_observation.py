@@ -1015,6 +1015,10 @@ class StreamObservations:
             # An isolated *crop* cannot establish that the entire scene has
             # one face. Keep the existing full-image night gates on that path.
             local_lighting=local_scene)
+        # The isolated entry watcher can request these counters for this decode
+        # only. Never use a hint as an observation or keep a frame in the hint.
+        if local_scene and isinstance(record.get('entry_quality'), dict):
+            record['entry_quality'].update(diagnostics)
         if trace_local and found:
             _LOGGER.info('Local input camera=%s sequence=%s minimum_px=%s largest_px=%s lit_night=%s buffered=%s night_gate=%s',
                          camera, record['sequence'], diagnostics.get('minimum_face_px'),

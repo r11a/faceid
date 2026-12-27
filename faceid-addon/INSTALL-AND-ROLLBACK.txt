@@ -1,1 +1,0 @@
-FaceID 6.9.2 Claude test build (Access1 connector active). Follow SHORT-TEST-GUIDE-EN.txt for this package. To roll back, reinstall the previous operational build with its existing persistent data.

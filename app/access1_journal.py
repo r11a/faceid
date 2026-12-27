@@ -208,7 +208,7 @@ class RequestJournal:
         self.ready = True
         return len(rows)
 
-    def reserve(self, request_id, face_event_id, payload, *, camera, slug, seconds, claim=True):
+    def reserve(self, request_id, face_event_id, payload, *, camera, slug, seconds, claim=True, visit=None):
         """'reserved', 'duplicate', 'held' or 'busy'. Waits at most `seconds` in all.
 
         7.6.12: the person's door claim at this camera is stored with the request.
@@ -222,6 +222,24 @@ class RequestJournal:
                 con.execute("BEGIN IMMEDIATE")
                 now = time.time()
                 claim = bool(claim and camera and slug)
+                if visit is not None:
+                    if not claim or not isinstance(visit, str) or not visit.strip() or len(visit) > 256:
+                        con.execute("ROLLBACK")
+                        return "held"
+                    # Keep the active visit across claim releases and the recent
+                    # ones while an interleaved submission could still be fresh.
+                    key = "entry8_visits:" + json.dumps([camera, slug])
+                    recent = _meta(con, key) or {}
+                    previous = recent.get(visit)
+                    if previous:
+                        row = con.execute("SELECT state FROM access1_attempts WHERE request_id=?",
+                                          (previous[0],)).fetchone()
+                        if not row or row[0] != "blocked":
+                            con.execute("ROLLBACK")
+                            return "held"
+                    recent = {v: item for v, item in recent.items() if now - item[1] < 10}
+                    recent[visit] = [request_id, now]
+                    _set_meta(con, key, recent)
                 con.execute("INSERT INTO access1_attempts VALUES(?,?,?,?,?,?,?,?)",
                             (request_id, face_event_id, now, "pending", json.dumps(payload), None,
                              camera, slug))

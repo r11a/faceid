@@ -1,0 +1,16 @@
+*.bin
+*.onnx
+*.xml
+*.mp4
+*.npy
+*.zip
+*.log
+*.txt
+!Apache-2.0.txt
+!Facenox-LICENSE.txt
+!InsightFace-MIT.txt
+!UI-LICENSES.txt
+!FACEPLUGIN-LICENSE.txt
+*.json
+*.csv
+!anchors.csv

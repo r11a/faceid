@@ -70,7 +70,7 @@ class EngineWatch:
         if self.returning is not None and self.returning.is_alive():
             # Only a wedged native compiler warrants a process replacement. An idle
             # wait has no deadline. Keep live inference on fallback while busy.
-            if hasattr(type(self.engine), "recovery_status"):
+            if getattr(type(self.engine), "restart_stalled_recovery", True) and hasattr(type(self.engine), "recovery_status"):
                 state = self.engine.recovery_status()
                 if (state["preparing_seconds"] >= 2 * DEVICE_CHANGE_LIMIT
                         and not calls and not last_restart(self.data_dir) and self.idle()
