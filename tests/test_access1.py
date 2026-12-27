@@ -54,7 +54,7 @@ class Access1Tests(unittest.TestCase):
             deadline=time.monotonic()+5
             while True:
                 with journal._release_cond:
-                    if not journal._releases:
+                    if not journal._releases or journal._release_thread is None:
                         break
                 if time.monotonic()>=deadline:
                     self.fail("Journal release did not finish")

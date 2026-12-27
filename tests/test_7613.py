@@ -208,6 +208,7 @@ class RecoveryTests(Connector):
                 c.journal.release_later('front', 'alice')
         self.assertEqual(c.journal.reserve('last', 'e', {}, camera='front', slug='alice', seconds=1), 'reserved')
         again = RequestJournal(c.journal.path)
+        self.addCleanup(again._con.close)
         again.migrate(None)
         with again._release_cond:
             self.assertGreater(again._next(), again._con.execute('SELECT MAX(ts) FROM door_claims').fetchone()[0])
@@ -272,6 +273,7 @@ class SyncTests(Connector):
         c = self.service()
         self.assertTrue(self.sync(self.front))
         again = Access1Integration(self.root, self.audit, gallery=self.gallery, processor=self.processor, options=dict(ACCESS1))
+        self.addCleanup(again.journal._con.close)
         again.connect(Mock())
         again.claims_ready = True
         self.assertEqual((again.door_camera('front'), again.not_ready()), (False, 'door_list_unconfirmed'))
@@ -480,7 +482,9 @@ class JournalTests(unittest.TestCase):
 
 class JournalStartTests(Connector):
     def again(self):
-        return Access1Integration(self.root, self.audit, gallery=self.gallery, processor=self.processor)
+        again = Access1Integration(self.root, self.audit, gallery=self.gallery, processor=self.processor)
+        self.addCleanup(again.journal._con.close)
+        return again
 
     def test_only_a_journal_that_was_there_can_be_lost(self):
         self.assertIsNone(self.integration.journal.recovering())            # a new installation

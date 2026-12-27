@@ -230,6 +230,7 @@ class Exchange(unittest.TestCase):
 
     def restarted(self, access1=None):
         again = Access1Integration(self.root, self.audit, gallery=self.gallery, processor=self.processor, options=dict(PAIRED))
+        self.addCleanup(again.journal._con.close)
         wire(again, self.profiles, access1 or self.a)
         return again
 
