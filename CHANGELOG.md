@@ -1,6 +1,7 @@
 ## 8.0.1 · Home Assistant
 
-**Field testing · AMD64 · Manual migration**  
+**Field testing · AMD64 · Manual migration**
+
 [Setup and verification](https://github.com/r11a/faceid/blob/v8.0.1/faceid-addon/DOCS.md) · [מדריך בעברית](https://github.com/r11a/faceid/blob/v8.0.1/docs/guide-he.md) · [7.x archive](https://github.com/r11a/faceid/tree/archive/7.x)
 
 ### What changed
